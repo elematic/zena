@@ -16,10 +16,10 @@ import { Set, HashMap, HashSet } from 'zena:collections';
 
 import { StringBuilder, growable } from 'zena:core';
 import {
-  getClassKey, getInterfaceKey, getClassMethodKey, getClassInterfaceKey, getClassInterfaceVTableName, getClassVTableName, getClassSingletonName, getInterfaceTrampolineName, getSignatureKey, collectMixinMembers, mixinScopeOfMember, mixinModelOfMember, getClassPrivateFieldKey, MixinKey, getFunctionAdaptationKey, ClassKey, ClassMethodKey, ExportKey, getTypeUniqueKey, getClosureSpecializationKey, isConcrete, getSpecializedName, containsErasedType, InterfaceKey, getMemberRootClass, declaringInterfaceOf, unwrapAliases, setStringClassSpecializationKey,
+  getClassKey, getInterfaceKey, getClassMethodKey, getClassInterfaceKey, declaredOverloadOf, overloadSlotName, getClassInterfaceVTableName, getClassVTableName, getClassSingletonName, getInterfaceTrampolineName, getSignatureKey, collectMixinMembers, mixinScopeOfMember, mixinModelOfMember, getClassPrivateFieldKey, MixinKey, getFunctionAdaptationKey, ClassKey, ClassMethodKey, ExportKey, getTypeUniqueKey, getClosureSpecializationKey, isConcrete, getSpecializedName, containsErasedType, InterfaceKey, getMemberRootClass, declaringInterfaceOf, unwrapAliases, setStringClassSpecializationKey,
 } from '../codegen-utils.zena';
 import {
-  allClassMembers, classHasActiveMemberInCodegen, classMemberNodeIsActiveInCodegen, typeToValType, getClosureStruct, getInterfaceMemberSignature, interfaceMethodOverloads, pushInterfaceMethodSlots, interfaceSlotOverload, interfaceOverloadSignature, InterfaceSlotOverload, mapReturnTypeToWasmResults, mapParamTypeToWasmParams, substituteTypeParamsInCodegen, getClassTypeParameters, scopedFieldTypesAt, getInterfaceTypeParameters, getCellStruct, substituteTypeParamsInClassContext, getGenericInterfaceMemberSignature, getGenericInterfaceMethodType, substituteThisTypeInCodegen, getNonNullableType, findImplementedInterfaceType,
+  allClassMembers, classHasActiveMemberInCodegen, classMemberNodeIsActiveInCodegen, typeToValType, getClosureStruct, getInterfaceMemberSignature, interfaceMethodOverloads, pushInterfaceMethodSlots, interfaceSlotOverload, interfaceOverloadSignature, interfaceCallOverload, interfaceOverloadSlotName, InterfaceSlotOverload, mapReturnTypeToWasmResults, mapParamTypeToWasmParams, substituteTypeParamsInCodegen, getClassTypeParameters, scopedFieldTypesAt, getInterfaceTypeParameters, getCellStruct, substituteTypeParamsInClassContext, getGenericInterfaceMemberSignature, getGenericInterfaceMethodType, substituteThisTypeInCodegen, getNonNullableType, findImplementedInterfaceType,
   isErrorClassInCodegen,
 } from '../type-mapping.zena';
 import { SymbolId, Symbol, noSymbolId } from '../../scope/symbol.zena';
@@ -1490,27 +1490,38 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
         this.symbolIdToModel[id] = model;
         this.symbolIdToDecl[id] = model.globalDeclarations[id];
         
-        let decl = model.globalDeclarations[id];
-        // Both `let f = <T>() => ...` and `function f<T>() { ... }` bind a
-        // FunctionExpression; either can be generic.
-        let initNode: Node | null = if (decl is VariableDeclaration) {
-          decl.init
-        } else if (decl is FunctionDeclaration) {
-          decl.func
-        } else {
-          null
-        };
-        if (initNode is FunctionExpression) {
-          // Read off the declaration rather than its checked type: a
-          // module whose bodies are deferred has not checked this
-          // declaration yet, and the index is built before the walk
-          // that would ask for it. The two agree — the checked
-          // signature's type parameters are the written ones.
-          let {typeParameters} = initNode;
-          let len = typeParameters?.length ?? 0;
-          if (len > 0) {
-            this.wasm.genericFunctions[id] = initNode;
-            this.wasm.genericFunctionModels[id] = model;
+        // A function with overloads has a declaration for each.
+        let decls = model.getGlobalDeclarations(id);
+        if (decls == null) {
+          continue;
+        }
+        for (let decl in decls) {
+          // Both `let f = <T>() => ...` and `function f<T>() { ... }` bind a
+          // FunctionExpression; either can be generic.
+          let initNode: Node | null = if (decl is VariableDeclaration) {
+            decl.init
+          } else if (decl is FunctionDeclaration) {
+            decl.func
+          } else {
+            null
+          };
+          if (initNode is FunctionExpression) {
+            // Read off the declaration rather than its checked type: a
+            // module whose bodies are deferred has not checked this
+            // declaration yet, and the index is built before the walk
+            // that would ask for it. The two agree — the checked
+            // signature's type parameters are the written ones.
+            let {typeParameters} = initNode;
+            let len = typeParameters?.length ?? 0;
+            if (len > 0) {
+              if (!this.wasm.genericFunctions.has(id)) {
+                this.wasm.genericFunctions[id] = initNode;
+                this.wasm.genericFunctionModels[id] = model;
+              }
+              if (decls.length > 1) {
+                this.wasm.overloadedGenericFunctions.add(id);
+              }
+            }
           }
         }
       }
@@ -3621,9 +3632,13 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
    * fixpoint, so a demand discovered in any round still gets its slot
    * and every already-built pair vtable is patched to cover it.
    */
-  demandGenericInterfaceMethod(it: InterfaceType, methName: String, typeArgs: Array<Type>, model: SemanticModel): void {
+  demandGenericInterfaceMethod(it: InterfaceType, methName: String, typeArgs: Array<Type>,
+      model: SemanticModel, chosen: FunctionType | null): void {
     let iKey = getInterfaceKey(it);
-    let slotName = getSpecializedName(methName, typeArgs);
+    let overload = interfaceCallOverload(this.wasm, it, methName, chosen);
+    let slotName = getSpecializedName(
+        if (overload == null) methName else interfaceOverloadSlotName(methName, overload),
+        typeArgs);
     let dedupKey = `${iKey as String}.${slotName}`;
     if (this.#genericInterfaceDemandsByKey.has(dedupKey)) {
       return;
@@ -3632,7 +3647,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
     for (let a in typeArgs) {
       this.typeLowerer.discoverType(a, model);
     }
-    let d = new GenericInterfaceMethodDemand(it, methName, slotName, typeArgs, model);
+    let d = new GenericInterfaceMethodDemand(it, methName, slotName, typeArgs, model, overload);
     this.#genericInterfaceDemandsByKey[dedupKey] = d;
     this.genericInterfaceMethodDemands.push(d);
   }
@@ -3815,7 +3830,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
         d.slotAdded = true;
         continue;
       }
-      let sig = getGenericInterfaceMemberSignature(this.wasm, d.interfaceType, d.methName, d.typeArgs);
+      let sig = getGenericInterfaceMemberSignature(this.wasm, d.interfaceType, d.methName, d.typeArgs, d.overload);
       vst.fields.push(new WasmField(d.slotName, new ValTypeRef(sig), false));
       d.slotAdded = true;
       changed = true;
@@ -3825,19 +3840,22 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
 
   /**
    * Records a virtual use of a generic class method: one demand per
-   * (hierarchy root class, method name, solved type-argument list).
-   * `#syncGenericClassSlots` appends the specialized slot name across
-   * the root class's hierarchy and specializes overrides on concrete
-   * subclasses.
+   * (hierarchy root class, method slot, solved type-argument list).
+   * `methodSlotName` is the method's name, with the signature key of
+   * the selected overload when the method is overloaded
+   * (`overloadSlotName`). `#syncGenericClassSlots` appends the
+   * specialized slot name across the root class's hierarchy and
+   * specializes overrides on concrete subclasses.
    */
   demandGenericClassMethod(
       classType: ClassType,
       methodName: String,
+      methodSlotName: String,
       typeArgs: Array<Type>,
       model: SemanticModel): void {
     let rootClass = getMemberRootClass(classType, methodName);
     let rootKey = getClassKey(rootClass);
-    let slotName = getSpecializedName(methodName, typeArgs);
+    let slotName = getSpecializedName(methodSlotName, typeArgs);
     let dedupKey = `${rootKey as String}.${slotName}`;
     if (this.#genericClassDemandsByKey.has(dedupKey)) {
       return;
@@ -3847,7 +3865,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
       this.typeLowerer.discoverType(typeArg, model);
     }
     let demand = new GenericClassMethodDemand(
-        rootClass, methodName, slotName, typeArgs, model);
+        rootClass, methodName, methodSlotName, slotName, typeArgs, model);
     this.#genericClassDemandsByKey[dedupKey] = demand;
     this.genericClassMethodDemands.push(demand);
   }
@@ -3968,6 +3986,11 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
       } else {
         null
       }) ?? this.getNodeModel(methodDecl, targetModel);
+      // Of an overloaded method, only the overload the demand is for.
+      if (overloadSlotName(nodeModel, classType, demand.methodName, methodDecl) !=
+          demand.methodSlotName) {
+        continue;
+      }
       let specializedFunc = this.specializer.instantiateGenericMethod(
           classType, classDecl, demand.methodName, methodDecl, demand.typeArgs, nodeModel);
       if (specializedFunc.classType == classType) {
@@ -4110,8 +4133,9 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
    * against, so the trampoline adaptation compares the interface view
    * to this.
    */
-  #implGenericMethodType(cType: ClassType, methName: String, typeArgs: Array<Type>): FunctionType | null {
-    var declared: FunctionType | null = null;
+  #implGenericMethodType(cType: ClassType, methName: String, typeArgs: Array<Type>,
+      overload: FunctionType | null): FunctionType | null {
+    var declared = overload;
     var declaring: ClassType | null = cType;
     while (declaring != null && declared == null) {
       let dc = declaring;
@@ -4302,8 +4326,17 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
    * than emit an invalid call.
    */
   #computeGenericTrampolineAdaptations(trampFunc: WasmFunction, cType: ClassType, iface: InterfaceType, d: GenericInterfaceMethodDemand): void {
-    let ifaceFt = getGenericInterfaceMethodType(this.wasm, iface, d.methName, d.typeArgs);
-    let implFtOpt = this.#implGenericMethodType(cType, d.methName, d.typeArgs);
+    let ifaceFt = getGenericInterfaceMethodType(this.wasm, iface, d.methName, d.typeArgs, d.overload);
+    // Of an overloaded method of the class, the overload the trampoline
+    // calls.
+    let target = trampFunc.interfaceTrampolineTarget;
+    let targetNode = target?.node;
+    let implOverload = if (target != null && targetNode is MethodDefinition) {
+      declaredOverloadOf(target.model, cType, d.methName, targetNode)
+    } else {
+      null
+    };
+    let implFtOpt = this.#implGenericMethodType(cType, d.methName, d.typeArgs, implOverload);
     if (implFtOpt == null) {
       throw new Error(`Internal error: no declared type for generic interface method ${cType.name}.${d.methName}`);
     }
@@ -4475,6 +4508,34 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
   }
 
   /**
+   * Whether `md`, a generic method of `cType` or of a class it extends,
+   * is what a class's trampoline calls for the demand `d`. Of an
+   * overloaded method of the class, only the overload with the
+   * signature of the interface's method does: the two are compared with
+   * the type arguments of the class and of the interface substituted.
+   */
+  #implementsDemand(cType: ClassType, d: GenericInterfaceMethodDemand,
+      md: MethodDefinition, mdModel: SemanticModel): boolean {
+    let declared = declaredOverloadOf(mdModel, cType, d.methName, md);
+    if (declared == null) {
+      return true;
+    }
+    var wanted: Type | null = d.overload;
+    if (wanted == null) {
+      let iface = d.interfaceType;
+      if (let (true, member) = iface.members.get(d.methName)) {
+        wanted = substituteTypeParamsInCodegen(this.wasm,
+            getInterfaceTypeParameters(iface), iface.typeArguments, member.type);
+      }
+    }
+    let inClass = substituteTypeParamsInClassContext(this.wasm, cType, declared as Type);
+    if (!(wanted is FunctionType) || !(inClass is FunctionType)) {
+      return true;
+    }
+    return getSignatureKey(inClass) == getSignatureKey(wanted);
+  }
+
+  /**
    * Builds the trampoline for one interface vtable slot of one class.
    * A generic slot (a recorded demand names it) first instantiates the
    * class's monomorphized copy — a class can join a demand's interface
@@ -4488,6 +4549,11 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
     }
     let fName = fldName;
     let demand = this.findGenericInterfaceDemand(iName as String, fName);
+    // The name the class registers the specialization for a demand
+    // under. It is the slot's name unless the class has overloads of the
+    // method and the interface has none, or the two write a parameter's
+    // type differently.
+    var classSlot: String | null = null;
     if (demand != null) {
       let d = demand;
       let unspecCdId = (cType.genericSource ?? cType).symbolId;
@@ -4495,8 +4561,14 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
       let targetModel = this.getClassModel(cType);
       for (let md in this.cha.findImplementingMethods(cType, d.methName)) {
         if (md.isStatic) { continue; }
-        let fn = this.specializer.instantiateGenericMethod(cType, cd, d.methName, md as Node, d.typeArgs, this.getNodeModel(md as Node, targetModel));
+        let mdModel = this.getNodeModel(md as Node, targetModel);
+        if (!this.#implementsDemand(cType, d, md, mdModel)) { continue; }
+        let fn = this.specializer.instantiateGenericMethod(cType, cd, d.methName, md as Node, d.typeArgs, mdModel);
         this.markFunctionReached(fn);
+        if (classSlot == null) {
+          classSlot = getSpecializedName(
+              overloadSlotName(mdModel, cType, d.methName, md), d.typeArgs);
+        }
       }
     }
     var foundFunc: WasmFunction | null = null;
@@ -4504,6 +4576,18 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
     // vtable slot.
     var foundName = fName;
     var currClass: ClassType | null = cType;
+    let registeredSlot = classSlot;
+    if (registeredSlot != null) {
+      var holder: ClassType | null = cType;
+      while (holder != null && foundFunc == null) {
+        if (let (true, method) = this.wasm.classMethodMap.get(
+            getClassMethodKey(getClassKey(holder), registeredSlot))) {
+          foundFunc = method;
+          foundName = registeredSlot;
+        }
+        holder = holder.superType;
+      }
+    }
     // A slot for one overload of an overloaded interface method: the class
     // registers each of its overloads under the name plus its signature
     // key, and a class with a single method of that name under the name.
@@ -4568,7 +4652,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
       throw new Error(`Internal error: class ${cName as String} does not implement interface method: ${fName}; chain: ${chain}`);
     }
     let trampSig = if (demand != null) {
-      getGenericInterfaceMemberSignature(this.wasm, iface, demand.methName, demand.typeArgs)
+      getGenericInterfaceMemberSignature(this.wasm, iface, demand.methName, demand.typeArgs, demand.overload)
     } else if (slotOverload != null) {
       interfaceOverloadSignature(this.wasm, slotOverload.overload)
     } else {

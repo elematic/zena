@@ -1930,32 +1930,47 @@ export function pushInterfaceMethodSlots(wasm: WasmModule, iface: InterfaceType,
 }
 
 /**
- * The vtable slot a use of interface method `name` goes through, given
- * the overload the checker chose for it (`getResolvedOverload`, null when
- * the method has one signature). The checker records the overload as
+ * The overload of interface method `name` that a use goes through, with
+ * the interface's type arguments substituted, given the overload the
+ * checker chose for the use (`getResolvedOverload`). Null when the
+ * method has one signature. The checker records the overload as
  * declared or with the receiver's type arguments substituted, so both
- * forms are matched.
+ * forms are matched. A generic overload may also be given with its own
+ * type arguments, as the type of the use has it.
  */
-export function interfaceCallSlotName(wasm: WasmModule, iface: InterfaceType,
-    name: String, chosen: FunctionType | null): String {
+export function interfaceCallOverload(wasm: WasmModule, iface: InterfaceType,
+    name: String, chosen: FunctionType | null): FunctionType | null {
   let overloads = interfaceMethodOverloads(wasm, iface, name);
   if (overloads == null) {
-    return name;
+    return null;
   }
   if (chosen == null) {
     throw new Error(`No overload was chosen for interface method ${name} of ${iface.name}`);
   }
-  let declaredKey = getSignatureKey(chosen);
+  let written = if (chosen.typeArguments != null) chosen.genericSource ?? chosen else chosen;
+  let declaredKey = getSignatureKey(written);
   let substituted = substituteTypeParamsInCodegen(wasm,
-      getInterfaceTypeParameters(iface), iface.typeArguments, chosen) as FunctionType;
+      getInterfaceTypeParameters(iface), iface.typeArguments, written) as FunctionType;
   let substitutedKey = getSignatureKey(substituted);
   if (let (true, overload) = overloads.find((overload) => {
     let key = getSignatureKey(overload);
     return key == substitutedKey || key == declaredKey;
   })) {
-    return interfaceOverloadSlotName(name, overload);
+    return overload;
   }
   throw new Error(`Interface method ${name} of ${iface.name} has no overload ${declaredKey}`);
+}
+
+/**
+ * The vtable slot a use of interface method `name` goes through, given
+ * the overload the checker chose for it (`interfaceCallOverload`). The
+ * slot of a use of a generic method has its type arguments after this
+ * name (`getSpecializedName`).
+ */
+export function interfaceCallSlotName(wasm: WasmModule, iface: InterfaceType,
+    name: String, chosen: FunctionType | null): String {
+  let overload = interfaceCallOverload(wasm, iface, name, chosen);
+  return if (overload == null) name else interfaceOverloadSlotName(name, overload);
 }
 
 /** An overloaded interface method's name and one of its overloads. */
@@ -2019,12 +2034,15 @@ export function substituteThisTypeInCodegen(receiverType: Type, t: Type): Type {
  * the method's own type parameters bound to `typeArgs`. This is the
  * type the checker gives the call site, so it is what the vtable
  * slot's signature — and any trampoline adaptation against an
- * implementing class's own view — derives from.
+ * implementing class's own view — derives from. `overload` is the
+ * overload the use goes through when the method is overloaded
+ * (`interfaceCallOverload`), and null otherwise.
  */
-export function getGenericInterfaceMethodType(wasm: WasmModule, it: InterfaceType, methName: String, typeArgs: Array<Type>): FunctionType {
+export function getGenericInterfaceMethodType(wasm: WasmModule, it: InterfaceType, methName: String,
+    typeArgs: Array<Type>, overload: FunctionType | null): FunctionType {
   let itParams = getInterfaceTypeParameters(it);
-  var resolvedFt: FunctionType | null = null;
-  if (it.members.has(methName)) {
+  var resolvedFt = overload;
+  if (resolvedFt == null && it.members.has(methName)) {
     let mi = it.members[methName];
     if (mi.type is FunctionType) {
       let ft = mi.type as FunctionType;
@@ -2047,8 +2065,9 @@ export function getGenericInterfaceMethodType(wasm: WasmModule, it: InterfaceTyp
  * generic interface method: anyref receiver plus the interface-view
  * parameter and result types at `typeArgs`.
  */
-export function getGenericInterfaceMemberSignature(wasm: WasmModule, it: InterfaceType, methName: String, typeArgs: Array<Type>): WasmSignature {
-  let rFt = getGenericInterfaceMethodType(wasm, it, methName, typeArgs);
+export function getGenericInterfaceMemberSignature(wasm: WasmModule, it: InterfaceType, methName: String,
+    typeArgs: Array<Type>, overload: FunctionType | null): WasmSignature {
+  let rFt = getGenericInterfaceMethodType(wasm, it, methName, typeArgs, overload);
   let params = growable<ValType>([new ValTypeAnyRef()]);
   for (let p in rFt.parameters) {
     mapParamTypeToWasmParams(wasm, p, params);

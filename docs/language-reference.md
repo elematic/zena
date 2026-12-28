@@ -2188,11 +2188,23 @@ f2(10, 20); // Returns 30
 
 ### Function Overloading
 
-Zena supports function overloading for declared external functions. This allows
-you to define multiple signatures for the same function name, provided they have
-different parameter lists.
+A top-level function, or a declared external function, can be declared more
+than once with the same name, provided the declarations have different
+parameter types or counts. Each declaration is an overload, and a call runs the
+one its argument types select:
 
 ```zena
+function describe(value: i32): String {
+  return `number ${value}`;
+}
+
+function describe(value: String): String {
+  return `text ${value}`;
+}
+
+describe(42); // Calls describe(i32)
+describe('hello'); // Calls describe(String)
+
 declare function print(val: i32): void;
 declare function print(val: f32): void;
 
@@ -2201,6 +2213,66 @@ print(3.14); // Calls print(f32)
 ```
 
 Overload resolution is performed based on the argument types at the call site.
+When several overloads fit a call, the one whose parameter types are the most
+specific is selected. If none of them is more specific than all the others, the
+call is an error. The order of the declarations does not matter.
+
+A second declaration with the same parameter types as an earlier one is an
+error, also when it has another result type:
+
+```zena
+function size(value: String): i32 { return 1; }
+function size(value: String): String { return value; } // Error
+```
+
+#### Generic Overloads
+
+An overload can have type parameters. It fits a call when its type arguments
+can be inferred from the call's arguments and satisfy their constraints:
+
+```zena
+class Box<T>(value: T)
+class Pair<A, B>(first: A, second: B)
+
+function slots<T>(holder: Box<T>): i32 {
+  return 1;
+}
+
+function slots<A, B>(holder: Pair<A, B>): i32 {
+  return 2;
+}
+
+slots(new Box(7)); // 1
+slots(new Pair(7, 'x')); // 2
+```
+
+A constraint can decide between two overloads. The first `kindOf` below does
+not fit a function that returns a `Future`, because a `Future` is not `Named`:
+
+```zena
+function kindOf<R extends Named>(make: () => R): i32 {
+  return 1;
+}
+
+function kindOf<R>(make: () => Future<R>): i32 {
+  return 2;
+}
+```
+
+Where an overload with type parameters and one without both fit a call with the
+same parameter types, the one without is selected. Where two overloads with
+type parameters do, the call is an error. Writing the type arguments selects
+one: a call with type arguments considers only the overloads that take that
+many, with those type arguments.
+
+Two overloads have to differ in the types of their parameters, and a type
+parameter counts as one type whatever its name and its constraint are. So
+`tag<T extends Named>(value: T)` and `tag<U extends Sized>(value: U)` are the
+same declaration twice, which is an error, while `tag<T>(value: Box<T>)` is
+another overload.
+
+The same rules apply to overloaded methods (see
+[Method Overloading](#method-overloading)).
 
 ### Generator Functions
 

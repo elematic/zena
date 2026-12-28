@@ -3,12 +3,13 @@ import { Expression, FunctionExpression, SourceLocation } from '../ast.zena';
 import {
   ClassType, FunctionType, InterfaceType, NeverType, Type, TypeParameterType,
   UnionType as UnionT, VoidType, instantiateFunctionType, isScopedType,
-  scopedInner, unwrapAliases
+  mentionsTypeParams, scopedInner, unwrapAliases
 } from '../types.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
+import { inferFromArgument } from './calls.zena';
 import { CheckerContext } from './context.zena';
 import { functionIdAccepts } from './function-id.zena';
-import { substituteTypeParams } from './generics.zena';
+import { satisfiesTypeConstraint, substituteTypeParams } from './generics.zena';
 import { argumentAdaptsToParameter } from './literals.zena';
 import { extractFutureValueType } from './protocols.zena';
 import { flowAdaptsToParameter } from './refinement-flow.zena';
@@ -35,13 +36,21 @@ import { isAssignableTo, typesEqual } from './relations.zena';
  * the declared signature to record the selection for codegen, and the
  * substituted one to compare specificity.
  */
-/** `ft` and each of its overloads: the candidates a selection runs over. */
+/**
+ * `ft` and each of its overloads: the candidates a selection runs over.
+ * A function's list of overloads has the function's own signature in
+ * it, as the same type or as another type with the same parameters
+ * (the type its declaration was checked to have). That is one
+ * candidate and not two.
+ */
 export function overloadCandidates(ft: FunctionType): GrowableArray<FunctionType> {
   let candidates = growable<FunctionType>([ft]);
   let {overloads} = ft;
   if (overloads != null) {
     for (let overload in overloads) {
-      candidates.push(overload);
+      if (overload !== ft && !hasSameSignature(overload, ft)) {
+        candidates.push(overload);
+      }
     }
   }
   return candidates;
@@ -124,6 +133,33 @@ export function hasSameSignature(a: FunctionType, b: FunctionType): boolean {
       return false;
     }
   }
+  return true;
+}
+
+/**
+ * Reports `signature`, a declaration of `name`, when `earlier`, another
+ * declaration of the name in the same scope or class, has the same
+ * parameter types. No call could choose between the two, and both would
+ * be one function in the module. Two generic signatures that differ
+ * only in the names or the constraints of their type parameters have
+ * the same parameter types (`hasSameSignature`). Returns whether it
+ * reported.
+ */
+export function rejectRepeatedSignature(
+  ctx: CheckerContext,
+  name: String,
+  signature: FunctionType,
+  earlier: FunctionType,
+  loc: SourceLocation | null
+): boolean {
+  if (earlier === signature || !hasSameSignature(earlier, signature)) {
+    return false;
+  }
+  ctx.error(
+    `Overload of '${name}' has the same parameter types as an earlier declaration.`,
+    DiagnosticCode.DuplicateDeclaration,
+    loc
+  );
   return true;
 }
 
@@ -260,6 +296,12 @@ function parameterAtLeastAsSpecific(
   return false;
 }
 
+/** Whether `candidate` has type parameters of its own. */
+function isGeneric(candidate: FunctionType) {
+  let {typeParameters} = candidate;
+  return typeParameters != null && typeParameters.length > 0;
+}
+
 /**
  * Overload selection (member-lookup.md §5.1): X is at least as
  * specific as Y, over the call's first argCount parameters, when
@@ -287,7 +329,10 @@ function atLeastAsSpecific(
  * Picks the most-specific applicable overload (member-lookup.md
  * §5.1): the unique applicable candidate at least as specific as
  * every other. Parameter-equivalent ties break toward the
- * exact-arity candidate; a set with no unique maximum is AMBIGUOUS —
+ * exact-arity candidate, and then toward a candidate that is not
+ * generic over one that is: `applicable` holds forms
+ * (`instantiateCandidates`), and `declared` the candidates they are
+ * forms of. A set with no unique maximum is AMBIGUOUS —
  * returns (first-declared, true) so the caller can report the error
  * and still recover deterministically.
  */
@@ -295,23 +340,40 @@ function pickMostSpecificOverload(
   ctx: CheckerContext,
   applicable: GrowableArray<FunctionType>,
   argCount: i32,
-  argTypes: Array<Type> | null = null
+  argTypes: Array<Type> | null = null,
+  declared: GrowableArray<FunctionType> | null = null
 ): (FunctionType, boolean) {
   var best = applicable[0];
+  var bestIndex = 0;
   for (var i = 1; i < applicable.length; i += 1) {
     let c = applicable[i];
     let cBeatsBest = atLeastAsSpecific(ctx, c, best, argCount, argTypes);
     let bestBeatsC = atLeastAsSpecific(ctx, best, c, argCount, argTypes);
     if (cBeatsBest && !bestBeatsC) {
       best = c;
-    } else if (cBeatsBest && bestBeatsC &&
-        c.parameters.length == argCount &&
-        best.parameters.length != argCount) {
-      best = c;
+      bestIndex = i;
+    } else if (cBeatsBest && bestBeatsC) {
+      let cExact = c.parameters.length == argCount;
+      let bestExact = best.parameters.length == argCount;
+      if ((cExact && !bestExact) ||
+          (cExact == bestExact && declared != null &&
+           isGeneric(declared[bestIndex]) && !isGeneric(declared[i]))) {
+        best = c;
+        bestIndex = i;
+      }
     }
   }
   for (var i = 0; i < applicable.length; i += 1) {
     if (!atLeastAsSpecific(ctx, best, applicable[i], argCount, argTypes)) {
+      return (applicable[0], true);
+    }
+    // Two generic candidates whose forms are the same for this call:
+    // which one is more specific as declared is not decided (#2024), so
+    // neither is selected over the other.
+    if (i != bestIndex && declared != null &&
+        isGeneric(declared[bestIndex]) && isGeneric(declared[i]) &&
+        (applicable[i].parameters.length == argCount) == (best.parameters.length == argCount) &&
+        atLeastAsSpecific(ctx, applicable[i], best, argCount, argTypes)) {
       return (applicable[0], true);
     }
   }
@@ -332,7 +394,8 @@ export function selectMostSpecificIndex(
   applicableRes: GrowableArray<FunctionType>,
   argCount: i32,
   loc: SourceLocation | null,
-  argTypes: Array<Type> | null = null
+  argTypes: Array<Type> | null = null,
+  applicableRaw: GrowableArray<FunctionType> | null = null
 ): i32 {
   if (applicableRes.length == 0) {
     return -1;
@@ -340,7 +403,8 @@ export function selectMostSpecificIndex(
   if (applicableRes.length == 1) {
     return 0;
   }
-  let (winner, ambiguous) = pickMostSpecificOverload(ctx, applicableRes, argCount, argTypes);
+  let (winner, ambiguous) =
+      pickMostSpecificOverload(ctx, applicableRes, argCount, argTypes, applicableRaw);
   if (ambiguous) {
     ctx.error(
       "Ambiguous overload call: multiple overloads match and none is most specific. Cast an argument to select one.",
@@ -357,8 +421,178 @@ export function selectMostSpecificIndex(
 }
 
 /**
+ * The form of each candidate that a call's arguments are judged
+ * against (member-lookup.md §5.1), in the candidates' order.
+ *
+ * A candidate without type parameters is its own form. A generic
+ * candidate is judged as the call would instantiate it: its type
+ * arguments are inferred from the arguments, and its parameters are
+ * written with them. Nothing is assignable to a bare `T`, so judged as
+ * declared a generic candidate is never applicable. A type parameter
+ * that no argument gives stays itself in the form.
+ *
+ * A form is null when an inferred type argument does not satisfy its
+ * type parameter's constraint. The candidate is then not applicable,
+ * which is how `run<R extends Sendable>(f: () => R)` leaves a call with
+ * a function that returns a `Future` to another overload.
+ *
+ * `deferred[i]` says that argument `i` is a closure whose type is not
+ * known yet (`checkCallExpressionInner`). `argTypes[i]` then holds the
+ * first candidate's declared parameter, so nothing is inferred from it,
+ * and a form keeps its declared parameter at that place.
+ */
+export function instantiateCandidates(
+  ctx: CheckerContext,
+  candidates: GrowableArray<FunctionType>,
+  argTypes: Array<Type>,
+  callerArgCount: i32,
+  deferred: GrowableArray<boolean>
+): GrowableArray<FunctionType | null> {
+  let forms = new GrowableArray<FunctionType | null>();
+  for (let candidate in candidates) {
+    forms.push(instantiateCandidate(ctx, candidate, argTypes, callerArgCount, deferred));
+  }
+  return forms;
+}
+
+function instantiateCandidate(
+  ctx: CheckerContext,
+  candidate: FunctionType,
+  argTypes: Array<Type>,
+  callerArgCount: i32,
+  deferred: GrowableArray<boolean>
+): FunctionType | null {
+  let typeParams = candidate.typeParameters;
+  if (typeParams == null || typeParams.length == 0) {
+    return candidate;
+  }
+  let {parameters} = candidate;
+  let inferred = new Map<TypeParameterType, Type>();
+  for (var i = 0; i < callerArgCount && i < parameters.length && i < argTypes.length; i += 1) {
+    if (deferred[i] || !mentionsTypeParams(parameters[i], typeParams)) {
+      continue;
+    }
+    inferFromArgument(ctx, parameters[i], argTypes[i], inferred);
+  }
+  if (inferred.size == 0) {
+    return candidate;
+  }
+  let typeArgs = new Array<Type>(typeParams.length);
+  for (let typeParam in typeParams) {
+    typeArgs.push(if (let (true, argument) = inferred.get(typeParam)) {
+      argument
+    } else {
+      typeParam as Type
+    });
+  }
+  for (var i = 0; i < typeParams.length; i += 1) {
+    let {constraint} = typeParams[i];
+    if (constraint == null || !inferred.has(typeParams[i])) {
+      continue;
+    }
+    // A constraint that names a type parameter no argument gave is
+    // left to the check of the selected signature, which infers from
+    // the expected type and the defaults too.
+    let expected = substituteTypeParams(typeParams, typeArgs, constraint);
+    if (!mentionsTypeParams(expected, typeParams) &&
+        !satisfiesTypeConstraint(ctx, typeArgs[i], expected)) {
+      return null;
+    }
+  }
+  let formParameters = new Array<Type>(parameters.length);
+  for (var i = 0; i < parameters.length; i += 1) {
+    formParameters.push(if (i < deferred.length && deferred[i]) {
+      parameters[i]
+    } else {
+      substituteTypeParams(typeParams, typeArgs, parameters[i])
+    });
+  }
+  return new FunctionType(formParameters, candidate.returnType, candidate.info, typeParams);
+}
+
+/**
+ * The form of each candidate for a call that writes its type arguments,
+ * `slots<i32, String>(pair)`, in the candidates' order.
+ *
+ * A generic candidate's form has the written type arguments in its
+ * parameters, with defaults for the type parameters the call leaves
+ * out. A form is null, and the candidate not applicable, when the
+ * candidate takes another number of type arguments or one of them does
+ * not satisfy its constraint. A candidate without type parameters takes
+ * no type arguments, so its form is null too, unless no candidate is
+ * generic: the call is then judged as before, and the check of the
+ * selected signature reports the type arguments.
+ */
+export function instantiateCandidatesWith(
+  ctx: CheckerContext,
+  candidates: GrowableArray<FunctionType>,
+  written: Array<Type>
+): GrowableArray<FunctionType | null> {
+  let forms = new GrowableArray<FunctionType | null>();
+  var anyGeneric = false;
+  for (let candidate in candidates) {
+    let typeParams = candidate.typeParameters;
+    if (typeParams == null || typeParams.length == 0) {
+      forms.push(null);
+    } else {
+      anyGeneric = true;
+      forms.push(candidateWith(ctx, candidate, typeParams, written));
+    }
+  }
+  if (!anyGeneric) {
+    for (var i = 0; i < candidates.length; i += 1) {
+      forms[i] = candidates[i];
+    }
+  }
+  return forms;
+}
+
+function candidateWith(
+  ctx: CheckerContext,
+  candidate: FunctionType,
+  typeParams: Array<TypeParameterType>,
+  written: Array<Type>
+): FunctionType | null {
+  if (written.length > typeParams.length) {
+    return null;
+  }
+  let typeArgs = new Array<Type>(typeParams.length);
+  for (let argument in written) {
+    typeArgs.push(argument);
+  }
+  for (var i = written.length; i < typeParams.length; i += 1) {
+    let {defaultType} = typeParams[i];
+    if (defaultType == null) {
+      return null;
+    }
+    typeArgs.push(substituteTypeParams(typeParams, typeArgs, defaultType));
+  }
+  for (var i = 0; i < typeParams.length; i += 1) {
+    let typeParam = typeParams[i];
+    let {constraint} = typeParam;
+    // A row parameter's argument is checked with the selected signature.
+    if (constraint == null || typeParam.isRecordRow || typeParam.isTupleRow) {
+      continue;
+    }
+    let expected = substituteTypeParams(typeParams, typeArgs, constraint);
+    if (!satisfiesTypeConstraint(ctx, typeArgs[i], expected)) {
+      return null;
+    }
+  }
+  let {parameters} = candidate;
+  let formParameters = new Array<Type>(parameters.length);
+  for (let parameter in parameters) {
+    formParameters.push(substituteTypeParams(typeParams, typeArgs, parameter));
+  }
+  return new FunctionType(formParameters, candidate.returnType, candidate.info, typeParams);
+}
+
+/**
  * The candidates a call's arguments are applicable to: right arity,
- * and every argument assignable to the parameter facing it.
+ * and every argument assignable to the parameter facing it, in the
+ * candidate's form (`instantiateCandidates`). A candidate is pushed to
+ * `applicableRaw` and its form to `applicableForms`, which the
+ * selection compares.
  *
  * `adaptLiterals` selects the second tier of call overload resolution.
  * With it off, each argument is judged by the type it already has in
@@ -377,13 +611,20 @@ export function selectMostSpecificIndex(
 export function collectApplicableOverloads(
   ctx: CheckerContext,
   candidates: GrowableArray<FunctionType>,
+  forms: GrowableArray<FunctionType | null>,
   args: GrowableArray<Expression>,
   argTypes: Array<Type>,
   callerArgCount: i32,
-  adaptLiterals: boolean
-): GrowableArray<FunctionType> {
-  let applicable = new Array<FunctionType>();
-  for (let candidate in candidates) {
+  adaptLiterals: boolean,
+  applicableRaw: GrowableArray<FunctionType>,
+  applicableForms: GrowableArray<FunctionType>
+): void {
+  for (var c = 0; c < candidates.length; c += 1) {
+    let candidate = candidates[c];
+    let form = forms[c];
+    if (form == null) {
+      continue;
+    }
     let expectedCount = candidate.parameters.length;
     var requiredCount = expectedCount;
     let optionals = candidate.optionalParameters;
@@ -399,7 +640,7 @@ export function collectApplicableOverloads(
     if (args.length >= requiredCount && args.length <= expectedCount) {
       var matchOk = true;
       for (var i = 0; i < args.length && i < expectedCount; i += 1) {
-        let param = candidate.parameters[i];
+        let param = form.parameters[i];
         if (!isAssignableTo(ctx, argTypes[i], param) &&
             !(i < callerArgCount &&
               asyncNeverClosureAdaptsTo(ctx, args[i], argTypes[i], param)) &&
@@ -411,11 +652,11 @@ export function collectApplicableOverloads(
         }
       }
       if (matchOk) {
-        applicable.push(candidate);
+        applicableRaw.push(candidate);
+        applicableForms.push(form);
       }
     }
   }
-  return applicable;
 }
 
 /**

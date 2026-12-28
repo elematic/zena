@@ -150,45 +150,6 @@ function foldStructuralRefinements(members: GrowableArray<Type>, ctx: CheckerCon
   return kept;
 }
 
-/**
- * Fold redundant string-pattern arms in a union containing at least one
- * `TemplateLiteralType`:
- *   String | `/${String}`            -> String
- *   `/${String}` | `/${String}.zena` -> `/${String}`
- *   `/${String}` | '/usr/bin'        -> `/${String}`
- */
-function foldTemplateUnionMembers(members: GrowableArray<Type>, ctx: CheckerContext) {
-  if (members.length < 2) { return members; }
-  var hasTemplate = false;
-  for (let m in members) {
-    if (unwrapAliases(m) is TemplateLiteralType) {
-      hasTemplate = true;
-      break;
-    }
-  }
-  if (!hasTemplate) { return members; }
-  let kept = new GrowableArray<Type>();
-  for (var i = 0; i < members.length; i += 1) {
-    let m = members[i];
-    var absorbed = false;
-    let um = unwrapAliases(m);
-    if (um is TemplateLiteralType || um is StringLiteralType) {
-      for (var j = 0; j < members.length; j += 1) {
-        if (i == j) { continue; }
-        let other = members[j];
-        if (templateUnionSubsumes(ctx, other, m)) {
-          if (!templateUnionSubsumes(ctx, m, other) || j < i) {
-            absorbed = true;
-            break;
-          }
-        }
-      }
-    }
-    if (!absorbed) { kept.push(m); }
-  }
-  return kept;
-}
-
 export function createUnionType(types: Array<Type>, ctx: CheckerContext | null = null, loc: SourceLocation | null = null): Type {
   if (ctx == null) {
     return normalizeUnionType(types);

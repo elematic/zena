@@ -77,9 +77,12 @@ export function getMemberRootClass(classType: ClassType, memberName: String): Cl
   var baseName = memberName;
   if (memberName.contains("_spec_")) {
     baseName = memberName.split("_spec_")[0];
-  } else if (!memberName.startsWith("get#") && !memberName.startsWith("set#") &&
-      memberName.contains("$")) {
-    let prefix = memberName.split("$")[0];
+  }
+  // A specialization of an overloaded generic method has both suffixes:
+  // `read$Box<erased>_spec_i32`.
+  if (!baseName.startsWith("get#") && !baseName.startsWith("set#") &&
+      baseName.contains("$")) {
+    let prefix = baseName.split("$")[0];
     if (prefix.length > 0) {
       baseName = prefix;
     }
@@ -207,8 +210,10 @@ export final class FunctionValueWrapperKey implements Hashable {
 /**
  * The key of a specialization in `WasmModule.specializedFunctions`. A
  * generic function is keyed by its symbol and the type arguments: two
- * libraries can each declare a function of one name. An interface
- * constructor has no symbol, and is keyed by `baseName`
+ * libraries can each declare a function of one name. For a function
+ * with several declarations, `baseName` is the signature key of the
+ * declaration the specialization is made from, and empty otherwise. An
+ * interface constructor has no symbol, and is keyed by `baseName`
  * (`getInterfaceConstructorBaseName`) and the type arguments.
  */
 export final class SpecializedFunctionKey implements Hashable {
@@ -959,9 +964,81 @@ export function getOverloadedFunctionKey(symId: SymbolId, funcType: FunctionType
   return `${i32ToString(symId as i32)}${getSignatureKey(funcType)}`;
 }
 
+/**
+ * The signature of the member type `member` that `declaration` declares:
+ * `member` itself or one of its `overloads`. Null when none of them
+ * records `declaration`.
+ */
+export function overloadDeclaredBy(member: FunctionType, declaration: Node): FunctionType | null {
+  if (member.info?.declaration === declaration) {
+    return member;
+  }
+  let overloads = member.overloads;
+  if (overloads != null) {
+    for (let overload in overloads) {
+      if (overload.info?.declaration === declaration) {
+        return overload;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * The overload that `declaration` declares, a method named `name` of
+ * `classType` or of a class it extends. Null when the member has one
+ * signature.
+ */
+export function declaredOverloadOf(
+    moduleModel: SemanticModel, classType: ClassType, name: String,
+    declaration: MethodDefinition): FunctionType | null {
+  var current: ClassType | null = classType;
+  while (current != null) {
+    let members = current.memberTable(declaration.isStatic);
+    if (let (true, info) = members.get(name)) {
+      let member = info.type;
+      if (member is FunctionType) {
+        if (member.overloads == null) {
+          if (overloadDeclaredBy(member, declaration as Node) != null) {
+            return null;
+          }
+        } else {
+          let declared = matchOverload(moduleModel, member, declaration);
+          if (declared != null) {
+            return declared;
+          }
+        }
+      }
+    }
+    current = current.superType;
+  }
+  return null;
+}
+
+/**
+ * The name of the slot of `declaration`, a method named `name` of
+ * `classType` or of a class it extends: `name`, followed by the
+ * signature key of the overload that `declaration` declares when the
+ * member is overloaded. Lowering writes the same name at a call
+ * (`propName + getSignatureKey(resolvedOverload)`).
+ */
+export function overloadSlotName(
+    moduleModel: SemanticModel, classType: ClassType, name: String,
+    declaration: MethodDefinition): String {
+  let declared = declaredOverloadOf(moduleModel, classType, name, declaration);
+  return if (declared == null) name else name + getSignatureKey(declared);
+}
+
 export function matchOverload(moduleModel: SemanticModel, ft: FunctionType, mDef: MethodDefinition): FunctionType | null {
   if (ft.overloads == null) {
     return null;
+  }
+  // The signature that records the declaration, when one does. The
+  // comparison of parameter types below is for a signature that records
+  // none.
+  let declared = overloadDeclaredBy(ft, mDef as Node);
+  if (declared != null) {
+    return declared;
   }
   let paramTypes = new Array<Type>();
   for (let p in mDef.params) {
@@ -1623,9 +1700,16 @@ export function getClassMethodKey(classKey: ClassKey, methodName: String): Class
   return new ClassMethodKey(classKey, methodName);
 }
 
-/** The key of the specialization of the generic function `symbolId` for `typeArgs`. */
-export function getSpecializedFunctionKey(symbolId: SymbolId, typeArgs: Array<Type>): SpecializedFunctionKey {
-  return new SpecializedFunctionKey(symbolId, "", typeArgs);
+/**
+ * The key of the specialization of the generic function `symbolId` for
+ * `typeArgs`. `overload` is the declared signature the specialization
+ * is made from when the function has several declarations
+ * (`WasmModule.genericOverloadOf`), and null otherwise.
+ */
+export function getSpecializedFunctionKey(symbolId: SymbolId, typeArgs: Array<Type>,
+    overload: FunctionType | null = null): SpecializedFunctionKey {
+  return new SpecializedFunctionKey(symbolId,
+      if (overload != null) getSignatureKey(overload) else "", typeArgs);
 }
 
 /**
@@ -1641,10 +1725,14 @@ export function getSpecializedConstructorKey(baseName: String, typeArgs: Array<T
  * for `typeArgs` in a key that is a string: the key of a function value's
  * wrapper, and the keys of the explosion pass. It has the symbol's id and
  * not the function's name, which another library's function can have too,
- * and it is never written to a module.
+ * and it is never written to a module. `overload` is as for
+ * `getSpecializedFunctionKey`.
  */
-export function getSpecializedFunctionKeyName(symbolId: SymbolId, typeArgs: Array<Type>): String {
-  return getSpecializedName(i32ToString(symbolId as i32), typeArgs);
+export function getSpecializedFunctionKeyName(symbolId: SymbolId, typeArgs: Array<Type>,
+    overload: FunctionType | null = null): String {
+  let id = i32ToString(symbolId as i32);
+  return getSpecializedName(
+      if (overload != null) id + getSignatureKey(overload) else id, typeArgs);
 }
 
 /**

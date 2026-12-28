@@ -1,0 +1,67 @@
+// @mode: run
+// @result: 121212
+
+// Generic overloads of a method are selected as generic overloads of a
+// function are (generic-overloads-by-inference.zena): by the type
+// arguments the call's arguments give, and their constraints.
+
+class Box<T>(value: T)
+
+class Pair<A, B>(first: A, second: B)
+
+interface Named {
+  name: String;
+}
+
+class Label(name: String) implements Named
+
+function makeLabel(): Label {
+  return new Label('a');
+}
+
+async function makeLabelLater(): Future<Label> {
+  return new Label('b');
+}
+
+class Reader {
+  read<T>(from: Box<T>): i32 {
+    return 1;
+  }
+
+  read<A, B>(from: Pair<A, B>): i32 {
+    return 2;
+  }
+
+  kindOf<R extends Named>(make: () => R): i32 {
+    return 1;
+  }
+
+  kindOf<R>(make: () => Future<R>): i32 {
+    return 2;
+  }
+
+  static first<T>(from: Box<T>): T {
+    return from.value;
+  }
+
+  static first<A, B>(from: Pair<A, B>): A {
+    return from.first;
+  }
+}
+
+export function main(): i32 {
+  return select([1, 2]);
+}
+
+function select(numbers: Array<i32>): i32 {
+  let box = new Box(numbers[0]);
+  let pair = new Pair(numbers[1], 'x');
+  let reader = new Reader();
+  var digits = reader.read(box);
+  digits = digits * 10 + reader.read(pair);
+  digits = digits * 10 + reader.kindOf(makeLabel);
+  digits = digits * 10 + reader.kindOf(makeLabelLater);
+  digits = digits * 10 + Reader.first(box);
+  digits = digits * 10 + Reader.first(pair);
+  return digits;
+}

@@ -4,7 +4,7 @@ import {
 import { SemanticModel, memberKeyOf } from '../../semantic-model.zena';
 import { Type, ClassType, InterfaceType, FunctionType, TypeParameterType, VoidType, BooleanType, I32Type, MethodInfo, FieldInfo, FunctionDeclInfo, AnyRefType, RecordType, releaseMemberOf, synthesizedRelease, isNullableType } from '../../types.zena';
 import {
-  Node, ClassDeclaration, FieldDefinition, MethodDefinition, hasEnsuresClause, hasTransparentDecorator, AccessorDeclaration, SetterInfo, VariableDeclaration, FunctionDeclaration, IdentifierPattern, Decorator, decoratorStringArg, Identifier, SymbolPropertyName, MemberExpression, TypeParameter, SealedVariant, InterfaceDeclaration, Expression, MixinDeclaration, BlockStatement, SuperInitializer, isSymbolFieldDeclaration,
+  Node, ClassDeclaration, FieldDefinition, MethodDefinition, hasEnsuresClause, hasTransparentDecorator, AccessorDeclaration, SetterInfo, VariableDeclaration, FunctionDeclaration, FunctionExpression, IdentifierPattern, Decorator, decoratorStringArg, Identifier, SymbolPropertyName, MemberExpression, TypeParameter, SealedVariant, InterfaceDeclaration, Expression, MixinDeclaration, BlockStatement, SuperInitializer, isSymbolFieldDeclaration,
 } from '../../ast.zena';
 import { WasmStruct, WasmField, WasmGlobal, WasmFunction, ClassCodegenInfo, isWasmConstGlobalInit, messageNumberField, singletonClassOfConstNew } from '../wasm-module.zena';
 import { WellKnown, isWellKnown } from '../../well-known.zena';
@@ -14,7 +14,7 @@ import {
 import { SymbolId, noSymbolId } from '../../scope/symbol.zena';
 import { Set } from 'zena:collections';
 
-import { getClassKey, getInterfaceKey, getInterfaceConstructorBaseName, getClassMethodKey, getClassInterfaceKey, getSignatureKey, matchOverload, collectMixinMembers, getMemberRootClass, getClassPrivateFieldKey, getSpecializedFunctionKey, getSpecializedConstructorKey, getSpecializedName, isConcrete, MixinKey, containsErasedType, findMixinDeclaration } from '../codegen-utils.zena';
+import { getClassKey, getInterfaceKey, getInterfaceConstructorBaseName, getClassMethodKey, getClassInterfaceKey, getSignatureKey, matchOverload, overloadDeclaredBy, overloadSlotName, collectMixinMembers, getMemberRootClass, getClassPrivateFieldKey, getSpecializedFunctionKey, getSpecializedConstructorKey, getSpecializedName, isConcrete, MixinKey, containsErasedType, findMixinDeclaration } from '../codegen-utils.zena';
 import { activeClassMembersInCodegen, allClassMembers, typeToValType, mapReturnTypeToWasmResults, mapParamTypeToWasmParams, substituteTypeParamsInCodegen, substituteTypeParamsInClassContext, getClassTypeParameters, getInterfaceTypeParameters, interfaceMethodOverloads, getClosureStruct } from '../type-mapping.zena';
 import { growable } from 'zena:core';
 
@@ -1241,20 +1241,23 @@ export final class Specializer implements SpecializerInterface {
               }
             }
           }
-          if (specIdx >= 0) {
-            baseName = methName.sliceBytes(0, specIdx);
+          // The name of the slot: what is before `_spec_`, the type
+          // arguments of a generic method's specialization. It ends in
+          // the signature key of an overload when the method is
+          // overloaded: `read$Box<erased>_spec_i32`.
+          let slotName = if (specIdx >= 0) methName.sliceBytes(0, specIdx) else methName;
+          var dollarIdx = -1;
+          for (var idx = 0; idx < slotName.length; idx += 1) {
+            if (slotName.getByteAt(idx) == 36) {
+              dollarIdx = idx;
+              break;
+            }
+          }
+          if (dollarIdx > 0 && !slotName.contains("get#") && !slotName.contains("set#")) {
+            baseName = slotName.sliceBytes(0, dollarIdx);
+            sigKey = slotName.sliceBytes(dollarIdx, slotName.length);
           } else {
-            var dollarIdx = -1;
-            for (var idx = 0; idx < methName.length; idx += 1) {
-              if (methName.getByteAt(idx) == 36) {
-                dollarIdx = idx;
-                break;
-              }
-            }
-            if (dollarIdx > 0 && !methName.contains("get#") && !methName.contains("set#")) {
-              baseName = methName.sliceBytes(0, dollarIdx);
-              sigKey = methName.sliceBytes(dollarIdx, methName.length);
-            }
+            baseName = slotName;
           }
 
           var currClass: ClassType | null = cType;
@@ -1266,7 +1269,14 @@ export final class Specializer implements SpecializerInterface {
                 let mInfo = ccMembers[baseName];
                 if (mInfo.type is FunctionType) {
                   let ft = mInfo.type as FunctionType;
-                  if (specIdx >= 0) {
+                  // The signature the method's own declaration declares
+                  // comes first: an override has the signature key of the
+                  // method it overrides and type parameters of its own,
+                  // which are the ones its body names.
+                  let own = if (methodNode != null) overloadDeclaredBy(ft, methodNode) else null;
+                  if (own != null && (sigKey == "" || getSignatureKey(own) == sigKey)) {
+                    methodTypeNode = own;
+                  } else if (specIdx >= 0 && sigKey == "") {
                     methodTypeNode = ft;
                   } else if (getSignatureKey(ft) == sigKey) {
                     methodTypeNode = ft;
@@ -2488,8 +2498,36 @@ export final class Specializer implements SpecializerInterface {
     return wasmFunc;
   }
 
-  instantiateGenericFunction(symId: SymbolId, typeArgs: Array<Type>): WasmFunction {
-    let funcExpr = this.pass.wasm.genericFunctions[symId];
+  /**
+   * The generic declaration of the function `symId` whose signature has
+   * the key `signatureKey`.
+   */
+  #genericDeclarationWith(symId: SymbolId, signatureKey: String,
+      model: SemanticModel): FunctionExpression {
+    let declarations = model.getGlobalDeclarations(symId);
+    if (declarations != null) {
+      for (let declaration in declarations) {
+        let func: Node | null = if (declaration is VariableDeclaration) {
+          declaration.init
+        } else if (declaration is FunctionDeclaration) {
+          declaration.func
+        } else {
+          null
+        };
+        if (func is FunctionExpression) {
+          let declared = model.getNodeType(func);
+          if (declared is FunctionType && func.typeParameters != null &&
+              getSignatureKey(declared) == signatureKey) {
+            return func;
+          }
+        }
+      }
+    }
+    throw new Error(`no generic declaration of function ${symId as i32} has the signature ${signatureKey}`);
+  }
+
+  instantiateGenericFunction(symId: SymbolId, typeArgs: Array<Type>,
+      overload: FunctionType | null): WasmFunction {
     let model = this.pass.wasm.genericFunctionModels[symId];
 
     // The signature below is read off the arrow's checked type, which
@@ -2498,6 +2536,19 @@ export final class Specializer implements SpecializerInterface {
     if (deferred != null) {
       deferred.checkGlobalBody(symId);
     }
+
+    let specKey = getSpecializedFunctionKey(symId, typeArgs, overload);
+    if (let (true, func) = this.pass.wasm.specializedFunctions.get(specKey)) {
+      this.pass.markFunctionReached(func);
+      return func;
+    }
+
+    let signatureKey = specKey.baseName;
+    let funcExpr = if (overload != null) {
+      this.#genericDeclarationWith(symId, signatureKey, model)
+    } else {
+      this.pass.wasm.genericFunctions[symId]
+    };
 
     // Determine target name
     var originalName = "";
@@ -2513,14 +2564,10 @@ export final class Specializer implements SpecializerInterface {
       originalName = "generic_func";
     }
     
-    let specKey = getSpecializedFunctionKey(symId, typeArgs);
-    let specName = getSpecializedName(originalName, typeArgs);
-    if (this.pass.wasm.specializedFunctions.has(specKey)) {
-      let func = this.pass.wasm.specializedFunctions[specKey];
-      this.pass.markFunctionReached(func);
-      return func;
-    }
-    
+    // An overload's signature is in its name, as it is for a function
+    // that is not generic: `slots$erased$erased_spec_i32`.
+    let specName = getSpecializedName(originalName + signatureKey, typeArgs);
+
     // Resolve the original generic FunctionType
     let funcTypeNode = model.getNodeType(funcExpr) as FunctionType;
     let typeParams = funcTypeNode.typeParameters;
@@ -2567,8 +2614,21 @@ export final class Specializer implements SpecializerInterface {
     return wasmFunc;
   }
 
+  /**
+   * The specialization of the generic method `methodNode`, named
+   * `methName`, of `ct` for `typeArgs`, registered on first demand. It
+   * is registered under the method's slot name (`overloadSlotName`) and
+   * the type arguments, so two generic overloads with the same type
+   * arguments are two functions: `read$Box<erased>_spec_i32` and
+   * `read$Pair<erased,erased>_spec_i32`.
+   */
   instantiateGenericMethod(ct: ClassType, cd: Node | null, methName: String, methodNode: Node, typeArgs: Array<Type>, model: SemanticModel): WasmFunction {
-    let specKey = getSpecializedName(methName, typeArgs);
+    let slotName = if (methodNode is MethodDefinition) {
+      overloadSlotName(model, ct, methName, methodNode)
+    } else {
+      methName
+    };
+    let specKey = getSpecializedName(slotName, typeArgs);
     let registeredKey = getClassMethodKey(getClassKey(ct), specKey);
     let isStatic = methodNode is MethodDefinition && methodNode.isStatic;
     let methodMap = this.pass.wasm.methodMap(isStatic);

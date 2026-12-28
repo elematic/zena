@@ -228,6 +228,44 @@ and classes:
   fields root-first so `#fillReachedSlots` and `#pruneUndispatchedSlots`
   treat the specialized slot identically to a non-generic method slot.
 
+## A Generic Overload Is Named by Its Signature and Its Type Arguments
+
+Two overloads can be called with the same type arguments:
+`slots<T>(holder: Box<T>)` and `slots<T>(holder: Shelf<T>)`, both with
+`i32`. Each is its own function, so everything that names a
+specialization of an overloaded function or method has the overload's
+signature key in it (`getSignatureKey`, which writes a type parameter
+as `erased`): `slots$Box<erased>_spec_i32`.
+
+- **Top-level functions.** `WasmModule.overloadedGenericFunctions` has
+  the symbols with several declarations of which one is generic.
+  `genericOverloadOf(symbolId, use)` gives the declared overload that a
+  use of such a symbol selected, from the use's function type
+  (`genericSource` of an instantiation), and null for any other symbol.
+  Every `instantiateGenericFunction`, `getSpecializedFunctionKey` and
+  `getSpecializedFunctionKeyName` takes that overload, in the visitor
+  and in `ir/open-specialize.zena` alike: a site that passes null where
+  the other passes the overload looks a function up under a key nobody
+  registered. `Specializer.instantiateGenericFunction` finds the
+  declaration to compile by the signature key
+  (`#genericDeclarationWith`); `genericFunctions` holds only the first
+  generic declaration of a symbol.
+- **Class receivers.** The slot is `overloadSlotName` of the declared
+  overload, with the type arguments after it. A subclass that overrides
+  one overload is compiled with the signature its own method node
+  declares (`overloadDeclaredBy` in `registerClassMethod`): the
+  inherited signature with the same key has the base class's type
+  parameter in it, which is not the one the subclass's body names.
+- **Interface receivers.** `GenericInterfaceMethodDemand.overload` is
+  the interface's declared overload (`interfaceCallOverload`), and the
+  slot is `interfaceOverloadSlotName` with the type arguments after it.
+  A class's method fills the slot when its signature key, with the
+  class's type arguments in it, is the demand's (`#implementsDemand`).
+
+A function value and a function id of an overloaded function are the
+first declaration (#2036), so those sites pass the type the checker
+gave the name.
+
 ## An Interface Slot Exists Only When Something Calls It
 
 An interface vtable struct starts empty. A member gets a slot when

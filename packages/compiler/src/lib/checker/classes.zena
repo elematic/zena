@@ -44,7 +44,8 @@ import {
 } from './members.zena';
 import { DeferredModule, prescanPendingFunctions } from './module.zena';
 import {
-  findMatchingOverload, functionSignatures, hasSameSignature, overloadCandidates, signaturesMayOverlap
+  findMatchingOverload, functionSignatures, hasSameSignature, overloadCandidates,
+  rejectRepeatedSignature, signaturesMayOverlap
 } from './overloads.zena';
 import {
   checkBorrowDerivation, checkReceiverDeclaration, declaresOwningReceiver,
@@ -1062,6 +1063,8 @@ export function registerClassDeclaration(ctx: CheckerContext, cd: ClassDeclarati
   // Track fields declared directly in this class body (not inherited).
   let ownFieldNames = new Set<String>();
   let ownMethodNames = new Set<String>();
+  // The signatures of the methods this class body declares.
+  let ownSignatures = new HashSet<Type>();
   let ownStaticFieldNames = new Set<String>();
   let ownStaticMethodNames = new Set<String>();
   let ownConstructorNames = new Set<String>();
@@ -1477,8 +1480,18 @@ export function registerClassDeclaration(ctx: CheckerContext, cd: ClassDeclarati
               existing.overloads = ovArray;
             }
             let ovs = existing.overloads as GrowableArray<FunctionType>;
+            // Only against this class's own declarations: a signature
+            // the class inherits and declares again is an override.
+            for (let earlier in ovs) {
+              if (ownSignatures.has(earlier) && rejectRepeatedSignature(
+                  ctx, displayMemberName(methodName), methodType, earlier, md.loc)) {
+                break;
+              }
+            }
             ovs.push(methodType);
+            ownSignatures.add(methodType);
           } else {
+            ownSignatures.add(methodType);
             let isPrivate = methodName.length > 0 && methodName.sliceBytes(0, 1) == "#";
             if (!isPrivate && members.has(methodName) && members[methodName] is MethodInfo) {
               let inheritedMethodInfo = members[methodName] as MethodInfo;

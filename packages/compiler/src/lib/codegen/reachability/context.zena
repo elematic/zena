@@ -34,7 +34,9 @@ export final class Referrer {
  * demand becomes one interface vtable slot, named with the same
  * specialized-name mangle the class-side monomorphized copies register
  * under, so the call site, the slot, and every implementing class's
- * trampoline agree on the name.
+ * trampoline agree on the name. The slot of an overloaded method has
+ * the overload's signature key before the type arguments:
+ * `read$Box<erased>_spec_i32`.
  */
 export final class GenericInterfaceMethodDemand {
   interfaceType: InterfaceType;
@@ -42,9 +44,15 @@ export final class GenericInterfaceMethodDemand {
   slotName: String;
   typeArgs: Array<Type>;
   model: SemanticModel;
+  /**
+   * The overload of the method that the use goes through, with the
+   * interface's type arguments substituted (`interfaceCallOverload`).
+   * Null for a method with one signature.
+   */
+  overload: FunctionType | null;
   /** Whether the slot field has been appended to the interface's vtable struct. */
   var slotAdded: boolean = false;
-  new(this.interfaceType, this.methName, this.slotName, this.typeArgs, this.model);
+  new(this.interfaceType, this.methName, this.slotName, this.typeArgs, this.model, this.overload);
 }
 
 /**
@@ -57,11 +65,18 @@ export final class GenericInterfaceMethodDemand {
 export final class GenericClassMethodDemand {
   rootClass: ClassType;
   methodName: String;
+  /**
+   * The method's slot name: `methodName`, with the signature key of the
+   * overload the demand is for when the method is overloaded.
+   */
+  methodSlotName: String;
+  /** The specialization's slot name: `methodSlotName` and the type arguments. */
   slotName: String;
   typeArgs: Array<Type>;
   model: SemanticModel;
   syncedClasses = new Set<String>();
-  new(this.rootClass, this.methodName, this.slotName, this.typeArgs, this.model);
+  new(this.rootClass, this.methodName, this.methodSlotName, this.slotName, this.typeArgs,
+      this.model);
 }
 
 /**
@@ -70,7 +85,15 @@ export final class GenericClassMethodDemand {
 export interface SpecializerInterface {
   instantiateClassType(classType: ClassType, model: SemanticModel): void;
   discoverStaticFields(classType: ClassType, cd: ClassDeclaration, model: SemanticModel): void;
-  instantiateGenericFunction(targetSymId: SymbolId, args: Array<Type>): WasmFunction;
+  /**
+   * The specialization of the generic function `targetSymId` for `args`,
+   * registered on first demand. `overload` is the declared signature to
+   * specialize when the function has several declarations
+   * (`WasmModule.genericOverloadOf`); with null it is the first generic
+   * declaration.
+   */
+  instantiateGenericFunction(targetSymId: SymbolId, args: Array<Type>,
+      overload: FunctionType | null): WasmFunction;
   /**
    * The function behind `new I<args>.name(...)` for an interface
    * constructor: one monomorphized copy per type-argument list, minted
@@ -388,16 +411,20 @@ export interface ReachabilityContext {
   /**
    * Demands for virtual generic-method slots, in discovery order.
    * `demandGenericInterfaceMethod` records one per (interface
-   * specialization, solved type-argument list); the class-interface
-   * vtable pass appends the slots and builds the trampolines.
+   * specialization, overload, solved type-argument list); the
+   * class-interface vtable pass appends the slots and builds the
+   * trampolines. `chosen` is the overload the checker chose for the
+   * use, null when the method has one signature.
    */
   genericInterfaceMethodDemands: GrowableArray<GenericInterfaceMethodDemand>;
-  demandGenericInterfaceMethod(it: InterfaceType, methName: String, typeArgs: Array<Type>, model: SemanticModel): void;
+  demandGenericInterfaceMethod(it: InterfaceType, methName: String, typeArgs: Array<Type>,
+      model: SemanticModel, chosen: FunctionType | null): void;
   findGenericInterfaceDemand(iKey: String, slotName: String): GenericInterfaceMethodDemand | null;
   genericClassMethodDemands: GrowableArray<GenericClassMethodDemand>;
   demandGenericClassMethod(
       classType: ClassType,
       methodName: String,
+      methodSlotName: String,
       typeArgs: Array<Type>,
       model: SemanticModel): void;
   mixinToClasses: HashMap<MixinKey, GrowableArray<ClassType>>;

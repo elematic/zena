@@ -26,7 +26,10 @@ import {
 } from './generics.zena';
 import { isContextTypedNumber } from './literals.zena';
 import { getMemberName } from './members.zena';
-import { overloadCandidates, collectApplicableOverloads, selectMostSpecificIndex } from './overloads.zena';
+import {
+  collectApplicableOverloads, instantiateCandidates, instantiateCandidatesWith, overloadCandidates,
+  selectMostSpecificIndex
+} from './overloads.zena';
 import {
   recordArgumentMove, rejectSecondClassFunctionTypeArgs, sharesArgument,
   scopedElementsExpected
@@ -547,12 +550,28 @@ function isContextSensitiveClosure(e: Expression): boolean {
 }
 
 /**
+ * The types of a call's written type arguments, for overload
+ * selection. Nothing is reported: the check of the selected signature
+ * resolves them again, and reports there.
+ */
+function writtenTypeArguments(ctx: CheckerContext, typeArguments: GrowableArray<TypeAnnotation>) {
+  let wasSuppressed = ctx.diagnosticsSuppressed;
+  ctx.setDiagnosticsSuppressed(true);
+  let written = new Array<Type>(typeArguments.length);
+  for (let typeArgument in typeArguments) {
+    written.push(resolveExplicitTypeArgument(ctx, typeArgument));
+  }
+  ctx.setDiagnosticsSuppressed(wasSuppressed);
+  return written;
+}
+
+/**
  * Infers type arguments from one argument's type. A function passed
  * for a `FunctionId<F>` parameter is read against `F`, the type its
  * name is then checked to have (`functionIdArgument`).
  */
-function inferFromArgument(ctx: CheckerContext, parameter: Type, argType: Type,
-    inferred: HashMap<TypeParameterType, Type>) {
+export function inferFromArgument(ctx: CheckerContext, parameter: Type, argType: Type,
+    inferred: HashMap<TypeParameterType, Type>): void {
   let ofId = functionIdTypeArgument(parameter);
   if (ofId != null && unwrapAliases(argType) is FunctionType) {
     inferTypeArg(ofId, argType, inferred, ctx);
@@ -798,14 +817,27 @@ function checkCallExpressionInner(
         // type from the parameter facing it, which is what resolves
         // `div(someU32, 10)`. The second tier can therefore only turn
         // a call that used to be an error into one that compiles.
+        //
+        // A generic candidate is judged in the form the call would
+        // instantiate it to: with the type arguments the call writes
+        // (`instantiateCandidatesWith`), or else with the ones its
+        // arguments give (`instantiateCandidates`).
         var bestMatch: FunctionType | null = null;
-        var applicable =
-            collectApplicableOverloads(ctx, candidates, args, argTypes, callerArgCount, false);
+        let forms = if (typeArguments == null) {
+          instantiateCandidates(ctx, candidates, argTypes, callerArgCount, deferredArgs)
+        } else {
+          instantiateCandidatesWith(ctx, candidates, writtenTypeArguments(ctx, typeArguments))
+        };
+        let applicable = new GrowableArray<FunctionType>();
+        let applicableForms = new GrowableArray<FunctionType>();
+        collectApplicableOverloads(ctx, candidates, forms, args, argTypes, callerArgCount,
+            false, applicable, applicableForms);
         if (applicable.length == 0) {
-          applicable =
-              collectApplicableOverloads(ctx, candidates, args, argTypes, callerArgCount, true);
+          collectApplicableOverloads(ctx, candidates, forms, args, argTypes, callerArgCount,
+              true, applicable, applicableForms);
         }
-        let selIdx = selectMostSpecificIndex(ctx, applicable, args.length, call.loc, argTypes);
+        let selIdx = selectMostSpecificIndex(
+            ctx, applicableForms, args.length, call.loc, argTypes, applicable);
         if (selIdx >= 0) {
           bestMatch = applicable[selIdx];
         }

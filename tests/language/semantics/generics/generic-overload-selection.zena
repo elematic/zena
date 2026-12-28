@@ -1,0 +1,162 @@
+// @mode: check
+// Selection among generic overloads (member-lookup.md §5.1). A generic
+// candidate is judged with the type arguments that the call's arguments
+// give it: it is applicable when those satisfy their constraints and
+// the arguments are assignable to its parameters written with them.
+// Each overload below returns another type, so the type a call's result
+// is returned as says which one was selected.
+
+class Box<T>(value: T)
+
+class Pair<A, B>(first: A, second: B)
+
+interface Named {
+  name: String;
+}
+
+class Label(name: String) implements Named
+
+// Told apart by the generic class of the parameter.
+function slots<T>(holder: Box<T>): i32 {
+  return 1;
+}
+
+function slots<A, B>(holder: Pair<A, B>): String {
+  return 'two';
+}
+
+function ofBox(box: Box<i32>): i32 {
+  return slots(box);
+}
+
+function ofPair(pair: Pair<i32, String>): String {
+  return slots(pair);
+}
+
+// The result type takes the type arguments of the overload selected.
+function first<T>(holder: Box<T>): T {
+  return holder.value;
+}
+
+function first<A, B>(holder: Pair<A, B>): A {
+  return holder.first;
+}
+
+function firstOfBox(box: Box<String>): String {
+  return first(box);
+}
+
+function firstOfPair(pair: Pair<i32, String>): i32 {
+  return first(pair);
+}
+
+// The first is not applicable to a function that returns a `Future`:
+// `R` would be `Future<Label>`, which is not `Named`.
+function kindOf<R extends Named>(make: () => R): i32 {
+  return 1;
+}
+
+function kindOf<R>(make: () => Future<R>): String {
+  return 'two';
+}
+
+function makeLabel(): Label {
+  return new Label('a');
+}
+
+async function makeLabelLater(): Future<Label> {
+  return new Label('b');
+}
+
+function kindNow(): i32 {
+  return kindOf(makeLabel);
+}
+
+function kindLater(): String {
+  return kindOf(makeLabelLater);
+}
+
+// A generic overload and one that is not: where both fit, the one that
+// is not generic is selected, whichever was declared first.
+function show<T>(value: T): String {
+  return 'generic';
+}
+
+function show(value: i32): i32 {
+  return value;
+}
+
+function showNumber(n: i32): i32 {
+  return show(n);
+}
+
+function showText(text: String): String {
+  return show(text);
+}
+
+// Methods select the same way.
+class Reader {
+  read<T>(from: Box<T>): i32 {
+    return 1;
+  }
+
+  read<A, B>(from: Pair<A, B>): String {
+    return 'two';
+  }
+}
+
+function readBox(reader: Reader, box: Box<i32>): i32 {
+  return reader.read(box);
+}
+
+function readPair(reader: Reader, pair: Pair<i32, String>): String {
+  return reader.read(pair);
+}
+
+// Two generic overloads that fit one call with the same parameter
+// types: neither is selected over the other.
+function wrap<R>(make: () => R): i32 {
+  return 1;
+}
+
+function wrap<R>(make: () => Future<R>): i32 {
+  return 2;
+}
+
+function wrapNow(): i32 {
+  return wrap(makeLabel);
+}
+
+function wrapLater(): i32 {
+  return wrap(makeLabelLater); // @error: Ambiguous overload call
+}
+
+// Written type arguments say which of the two is meant: only the second
+// takes a function that returns `Future<Label>` when `R` is `Label`.
+function wrapLaterAsLabel(): i32 {
+  return wrap<Label>(makeLabelLater);
+}
+
+function wrapLaterAsFuture(): i32 {
+  return wrap<Future<Label>>(makeLabelLater);
+}
+
+// A call that writes its type arguments selects the overload that takes
+// that many.
+function slotsOfPair(pair: Pair<i32, String>): String {
+  return slots<i32, String>(pair);
+}
+
+function slotsOfBox(box: Box<i32>): i32 {
+  return slots<i32>(box);
+}
+
+function readPairWritten(reader: Reader, pair: Pair<i32, String>): String {
+  return reader.read<i32, String>(pair);
+}
+
+// No overload of `slots` takes three type arguments. The call is then
+// checked against the first one declared.
+function slotsOfThree(box: Box<i32>): i32 {
+  return slots<i32, i32, i32>(box); // @error: Expected 1 type arguments, but got 3.
+}
