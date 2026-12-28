@@ -48,6 +48,19 @@ function functionNameOf(name: String): String {
   return if (name == '' || name == '<constructor>') '<constructor>' else `<constructor>.${name}`;
 }
 
+function hasNoDeclaredSuperConstructors(ct: ClassType): boolean {
+  var sup = ct.superType?.canonical() ?? null;
+  var steps = 0;
+  while (sup != null && steps < 64) {
+    if (sup.constructors.size > 0) {
+      return false;
+    }
+    sup = sup.superType?.canonical() ?? null;
+    steps += 1;
+  }
+  return true;
+}
+
 function coversItsClass(makers: GrowableArray<Maker>): boolean {
   let ct = makers[0].func.classType?.canonical();
   if (ct == null) {
@@ -59,7 +72,7 @@ function coversItsClass(makers: GrowableArray<Maker>): boolean {
     }
   }
   if (ct.constructors.size == 0) {
-    return ct.superType == null && makers.length == 1 &&
+    return hasNoDeclaredSuperConstructors(ct) && makers.length == 1 &&
       makers[0].func.memberKey == '<constructor>';
   }
   if (makers.length != ct.constructors.size) {

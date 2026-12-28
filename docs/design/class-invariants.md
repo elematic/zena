@@ -1,14 +1,13 @@
 # Class invariants
 
-Status: **Partly built.** Three parts are designed: the facts the
-verifier takes from a class's constructors (immutable fields),
-declared invariants over immutable fields, and declared invariants
-over mutable `#`-private fields. The first is built in
-`packages/verifier` (`src/constructors.zena`), for classes that are
-not generic, with the limits under [In ZIR](#in-zir). Declared
-invariants — both immutable and mutable `#`-private — are proposed and
-not built. Invariants over aliased sub-objects and array elements
-remain under [Later steps](#later-steps).
+Status: **Built for immutable and mutable `#`-private invariants.** All
+three parts of the core design are built: facts from constructors (including
+generic classes, synthesized constructors, and subclass `super(...)`
+argument propagation in `packages/verifier/src/constructors.zena`),
+declared immutable invariants, and declared mutable `#`-private invariants
+(parsed, checked, lowered to Open ZIR, enforced at runtime, and verified).
+Invariants over aliased sub-objects and array elements remain under
+[Later steps](#later-steps).
 
 ## Overview
 
@@ -366,9 +365,6 @@ hold, and otherwise knows the class's objects by clauses, as before:
 - the class has a field. The compiler makes the one object of a
   sealed class's case without parameters itself, with no constructor
   run, when no class above the case has a field;
-- the class is not generic. Two classes made from one generic class
-  can share one layout, and their constructors need not compute the
-  same values;
 - the class is in a file being verified ("What it costs" below).
 
 The function of a class that has a subclass shows one thing that is
@@ -397,10 +393,10 @@ class Forwarded extends Positive {}
 zero. `zena check --verify` reports, at `class Forwarded`, that the call of
 `Positive`'s constructor does not meet `spec requires (n > 0)`.
 
-One relation is not read: what a subclass's constructor passes to
-`super(...)`. An object of the subclass has what the superclass's
-constructor requires and stores for any arguments, and not that the
-arguments were the ones the subclass computes.
+What a subclass's constructor passes to `super(...)` is propagated into
+the superclass's constructor initializer (`#applySuperCtorInit`), so
+superclass fields reflect the arguments the subclass computes as well as
+the superclass's own `requires` and initializers.
 
 The verifier had a narrow form of this first, which it keeps. After
 `new Counter(3, 10)` it knows the fields that the constructor's
@@ -413,11 +409,11 @@ part in ZIR, for an initializer that computes as well as one that
 hands a parameter over, and for an object the function received as
 well as one it made.
 
-Not built: a generic class. The verifier would have to know that the
-function it reads is the one for the object's own type arguments, in
-a program and in a package verified by itself with the stand-in type
-arguments of library-proofs.md. `zena check --verify` does not say
-which constructors a proof used ("What it costs" below).
+On pre-reachability Open ZIR, generic classes are keyed by their
+canonical `ClassType` declaration rather than by Wasm struct layout, so
+generic class constructors are read the same way as non-generic ones.
+`zena check --verify` still does not say which constructors a proof used
+("What it costs" below).
 
 ### What it costs
 
