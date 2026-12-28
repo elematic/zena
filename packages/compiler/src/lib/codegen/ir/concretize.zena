@@ -4,17 +4,11 @@
  * `open_type_test`, `open_type_cast`, `open_member_get`, `open_member_set`,
  * `open_method_call`) into concrete WasmGC ZIR using the module's RTA tables.
  *
- * - In ordinary builds and closed-world program compiles (`openWorld == null`),
- *   every open op is concretized; `verifyIr` rejects any surviving open op.
- * - In open-world library compiles (`openWorld != null`), operations on closed
- *   classes, members, methods, and interfaces are concretized while genuinely
- *   open operations remain as `open_*` instructions for `packages/verifier`,
- *   `value-analysis`, and `propagate` to read directly.
+ * Every open op is concretized before `verifyIr` and optimization.
  */
 import { HashMap } from 'zena:collections';
 import { growable } from 'zena:core';
 import { getClassKey, getClassMethodKey, getInterfaceKey } from '../codegen-utils.zena';
-import { OpenWorld } from '../open-world.zena';
 import { ClassType, FieldInfo } from '../../types.zena';
 import { ValType, ValTypeI32, ValTypeRef } from '../wasm.zena';
 import { ClassCodegenInfo, WasmFunction, WasmModule } from '../wasm-module.zena';
@@ -106,18 +100,13 @@ export function accessorRedefinedIn(
 }
 
 /**
- * Concretizes open ZIR ops in `body`. When `openWorld` is non-null, leaves
- * operations on open classes, open members, open methods, and open interfaces
- * intact for library-level analysis (populating method resolution metadata on
- * surviving `open_method_call` ops); otherwise concretizes every open op.
- *
- * Returns the number of open ops concretized.
+ * Concretizes every open ZIR op in `body` using the module's closed-world
+ * RTA tables. Returns the number of open ops concretized.
  */
 export function runConcretize(
   wasm: WasmModule,
   func: WasmFunction,
   body: IrBody,
-  openWorld: OpenWorld | null = null,
 ): i32 {
   // Fast exit when no open op exists in the body.
   var hasAny = false;
@@ -145,11 +134,6 @@ export function runConcretize(
         pos += 1;
         continue;
       }
-      if (!shouldConcretize(body, openInst, op, openWorld)) {
-        populateKeptOpenOp(wasm, body, openInst, op);
-        pos += 1;
-        continue;
-      }
       count += 1;
       let nextPos = expandOpenInst(wasm, func, body, bi, pos, openInst, op, repl);
       if (nextPos >= 0) {
@@ -167,58 +151,6 @@ export function runConcretize(
     rewriteUses(body, repl);
   }
   return count;
-}
-
-function shouldConcretize(
-  body: IrBody,
-  inst: i32,
-  op: IrOp,
-  openWorld: OpenWorld | null,
-): boolean {
-  if (openWorld == null) {
-    return true;
-  }
-  let ref = body.refTable[body.b[inst]];
-  if (op == IrOp.open_eq && ref is IrRefOpenClass) {
-    return !openWorld.isOpenClass(ref.classType);
-  }
-  if ((op == IrOp.open_type_test || op == IrOp.open_type_cast) && ref is IrRefOpenTypeTest) {
-    return !openWorld.isOpenInterface(ref.interfaceType);
-  }
-  if (op == IrOp.open_member_get && ref is IrRefOpenMember) {
-    return !openWorld.isOpenMember(ref.classType, ref.key, false);
-  }
-  if (op == IrOp.open_member_set && ref is IrRefOpenMember) {
-    return !openWorld.isOpenMember(ref.classType, ref.key, true);
-  }
-  if ((op == IrOp.open_method_call || op == IrOp.open_ret_method_call) && ref is IrRefOpenMethod) {
-    return !openWorld.isOpenMethod(ref.classType, ref.key);
-  }
-  return true;
-}
-
-/**
- * Populates static resolution metadata on an open op kept for the verifier
- * in an open-world library compile.
- */
-function populateKeptOpenOp(wasm: WasmModule, body: IrBody, inst: i32, op: IrOp): void {
-  if (op != IrOp.open_method_call && op != IrOp.open_ret_method_call) {
-    return;
-  }
-  let r = body.refTable[body.b[inst]];
-  if (!(r is IrRefOpenMethod) || r.method != null) {
-    return;
-  }
-  let method = resolveClassMethodIn(wasm, r.classType, r.slotName);
-  if (method == null) {
-    return;
-  }
-  let decl = method.node ?? wasm.classMemberDeclaration(r.classType, r.key);
-  let newIdx = body.refTable.length;
-  body.refTable.push(new IrRefOpenMethod(
-    r.classType, r.key, r.slotName, r.access, method, decl,
-  ));
-  body.b[inst] = newIdx;
 }
 
 function resolveRepl(v: i32, repl: HashMap<i32, i32>) {

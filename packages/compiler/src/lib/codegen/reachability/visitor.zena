@@ -1927,13 +1927,6 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
    */
   noteRefinementChecks(n: Node, model: SemanticModel,
       resolveType: (t: Type) => Type): void {
-    if (n is Parameter) {
-      this.#noteParameterRefinement(n, model, resolveType);
-      return;
-    }
-    if (this.pass.wasm.lowersEveryClause) {
-      this.#noteValueRefinement(n, model, resolveType);
-    }
     if (!(n is AsExpression) && !(n is IsExpression)) { return; }
     let tplCheck = model.templateCheckOf(n);
     if (tplCheck != null) {
@@ -1952,38 +1945,6 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
         this.noteContractClause(clause);
       }
       this.#reachRefinementCondition(clause, model, resolveType);
-    }
-  }
-
-  /**
-   * In the verifier's compile, what a parameter of a refinement type
-   * runs at its function's entry (`lowerRefinementFact`): the
-   * `where` conditions of the parameter's declared type, each a check
-   * as a cast's is. A build lowers none of this.
-   */
-  #noteParameterRefinement(parameter: Parameter, model: SemanticModel,
-      resolveType: (t: Type) => Type): void {
-    if (!this.pass.wasm.lowersEveryClause) { return; }
-    let sym = model.resolveDeclaration(parameter.name);
-    if (sym == null) { return; }
-    let declared = model.getBindingType(sym);
-    if (declared == null) { return; }
-    this.#reachFactConditions(declared, model, resolveType);
-  }
-
-  /**
-   * In the verifier's compile, what a value of a refinement type runs
-   * where a body reads it (`#lowerValueRefinement` in lowering): the
-   * `where` conditions of the type the checker found for `n`. Lowering
-   * leaves some of these nodes out, a literal among them. Reaching a
-   * condition that no body then runs costs a function the verifier is
-   * handed and never asks about.
-   */
-  #noteValueRefinement(n: Node, model: SemanticModel,
-      resolveType: (t: Type) => Type): void {
-    let written = model.valueTypeOf(n);
-    if (written is TypeAliasType) {
-      this.#reachFactConditions(written, model, resolveType);
     }
   }
 
@@ -2709,13 +2670,8 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       }
     }
     let nodes = new Array<Node>();
-    // The verifier's compile runs the conditions of a refinement type
-    // for a parameter of the type, at its function's entry, and for a
-    // value of it where a body reads one (noteRefinementChecks).
-    let hasFacts = this.pass.wasm.lowersEveryClause;
     walkEnter(root, (n) => {
-      if (isInstantiationSite(n, model) ||
-          (hasFacts && (n is Parameter || model.valueTypeOf(n) is TypeAliasType))) {
+      if (isInstantiationSite(n, model)) {
         nodes.push(n);
         visit(n);
       }
@@ -3971,7 +3927,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     build: () => OpenLowerResult,
   ): OpenBodySummary | null {
     let wasm = this.pass.wasm;
-    let allClauses = wasm.lowersEveryClause;
+    let allClauses = false;
     let dbgClauses = wasm.debugContracts;
     let summaryKey = openSummaryKey(key, allClauses, dbgClauses);
     let modelCache = if (modelLocal) openCacheOf(model) else null;
@@ -4058,8 +4014,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     };
     let modelLocal = isModelLocalOpenKey(model, openCt, openDecl);
     let bodyScope = mixinScopeOfNode(model, root);
-    let wasm = this.pass.wasm;
-    let needSources = wasm.loweredBodySink != null || wasm.lowersEveryClause || wasm.keepSourcesAfterSink;
+    let needSources = false;
 
     if (root is FunctionExpression) {
       let parent = model.getParent(root);

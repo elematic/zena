@@ -16,9 +16,8 @@ import { walkEnter } from '../lib/visitor.zena';
 import { checkCompilation } from '../lib/compiler.zena';
 import { BinaryGenerator } from '../lib/codegen/binary-generator.zena';
 import { WatGenerator } from '../lib/codegen/wat-generator.zena';
-import { compileForVerification } from '../lib/codegen/verification.zena';
-import { IrBody, IrOp, LoweredBodySink } from '../lib/codegen/ir/ir.zena';
-import { WasmFunction } from '../lib/codegen/wasm-module.zena';
+import { IrOp } from '../lib/codegen/ir/ir.zena';
+import { collectReachableOpenProgram } from '../lib/codegen/ir/open-program.zena';
 import { openCacheOf, openFnKey, openMethodKey } from '../lib/codegen/ir/open-cache.zena';
 import { OpenBody, OpenSources, printOpenBody, verifyOpenIr } from '../lib/codegen/ir/open-ir.zena';
 import {
@@ -41,16 +40,6 @@ import { ClassType, TypeInterner } from '../lib/types.zena';
 import {
   MockHost, PlainHost, errorDiagnostics, makeCompiler, makeStdlibCompiler,
 } from './test-utils.zena';
-
-final class RecordingSink implements LoweredBodySink {
-  received = new Array<String>();
-  receive(func: WasmFunction, body: IrBody): void {
-    if (body.sources != null) {
-      this.received.push(func.name ?? '<unnamed>');
-    }
-  }
-  leftOut(_func: WasmFunction, _node: Node | null, _reason: String): void {}
-}
 
 async function checkedProgram(source: String, withStdlib: boolean = false): Future<(Program, TypeInterner)> {
   let comp = if (withStdlib) {
@@ -2060,13 +2049,19 @@ export function run(n: i32): i32 {
     equal((consumeBefore as OpenBody).hasFullSources, false);
     isTrue(cache.getBody(consumeKey, true) == null, 'consume should miss needSources=true before upgrade');
 
-    // Running verification upgrades cached entries to `hasFullSources == true`
-    // and delivers bodies with populated `IrSources`.
-    let sink = new RecordingSink();
-    compileForVerification(prog, 'core', interner, sink);
+    // Running pre-reachability Open ZIR verification upgrades cached entries to
+    // `hasFullSources == true` and produces bodies with populated `OpenSources`.
+    let openProg = collectReachableOpenProgram(prog, true, true);
+    var withSources = 0;
+    for (let fn in openProg.functions) {
+      let b = openProg.ensureLowered(fn);
+      if (b != null && b.sources != null) {
+        withSources += 1;
+      }
+    }
     let consumeAfter = cache.getBody(consumeKey, true);
-    isTrue(consumeAfter != null && consumeAfter.hasFullSources, 'verification compile should upgrade cached body to hasFullSources=true');
-    isTrue(sink.received.length > 0, 'verification sink should receive bodies with IrSources');
+    isTrue(consumeAfter != null && consumeAfter.hasFullSources, 'verification collection should upgrade cached body to hasFullSources=true');
+    isTrue(withSources > 0, 'verification collection should produce OpenBody with OpenSources');
 
     // Subsequent normal compile still hits the upgraded cache with zero lowers
     // and emits byte-identical WAT.
@@ -2267,14 +2262,20 @@ export class Counter {
     isTrue(incSources != null && incSources.olds.length == 1, 'expected one OpenOldValue');
     isTrue((incSources as OpenSources).olds[0].value >= 0, 'old(this.count) value should be valid');
 
-    // 5. Full codegen (both normal build skipping spec invariant and verification compile) succeeds.
+    // 5. Full codegen and pre-reachability Open ZIR verification collection succeed.
     let watGen = new WatGenerator('core', false, 2);
     watGen.interner = interner;
     let wat = watGen.generate(prog);
     isTrue(wat.length > 0);
-    let sink = new RecordingSink();
-    compileForVerification(prog, 'core', interner, sink);
-    isTrue(sink.received.length >= 4);
+    let openProg = collectReachableOpenProgram(prog, true, true);
+    var withSources = 0;
+    for (let fn in openProg.functions) {
+      let b = openProg.ensureLowered(fn);
+      if (b != null && b.sources != null) {
+        withSources += 1;
+      }
+    }
+    isTrue(withSources >= 4);
   });
 
   test('exploding loop-carried generic record params preserves SSA dominance across sibling branches', async () => {

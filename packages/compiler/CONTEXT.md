@@ -120,20 +120,13 @@ Code generation separates semantic discovery from lowering and emission
     templates, intrinsics, scaffold), `gvn.zena`, `verifier.zena`,
     `emit.zena` (SSA destruction, stack scheduling, local coalescing),
     `printer.zena` for WAT-comment dumps.
-- **`verification.zena`**: `compileForVerification`, the verifier's
-  compile: a build's pipeline stopped after lowering. Reachability,
-  rooted at `main` or, for a compile of libraries, at `LibraryRoots`
-  (a package's public API, or every function of named libraries); then
-  each body lowered from source handed to a `LoweredBodySink` with its
-  `IrBody.sources`, every contract clause lowered as a check and
-  recorded, and nothing emitted (`docs/design/ir.md` §4.2,
-  `docs/design/library-proofs.md`). In a compile of libraries,
-  `OpenWorld` (`open-world.zena`, beside `LibraryRoots`) says which
-  classes and members a client could extend, and lowering records each
-  access of one (`IrSources.members`). `CompileSession`'s
-  `compileForVerification`, `compileLibrariesForVerification` and
-  `compilePackageForVerification` are the driver's entry points to it,
-  and `Compiler.checkPackage` checks a package on each of its targets.
+- **`ir/open-program.zena` / `packages/verifier`**: Pre-reachability
+  verification runs directly on Open ZIR (`collectOpenProgramUnits`,
+  `collectReachableOpenProgram`) without running reachability or Wasm
+  module layout (`docs/design/open-zir.md`). `Compiler.checkPackage`
+  checks a package on each of its targets, and `CompileSession.compile`
+  accepts pre-verified `ProvedChecks` to strip proved runtime clauses
+  during codegen.
 - **`wasm-emitter.zena`**: `WasmEmitter` interface. The required hooks for
   generating Wasm modules and instructions.
 - **`../simd.zena`** (outside `codegen/`): the fixed-width SIMD instruction
