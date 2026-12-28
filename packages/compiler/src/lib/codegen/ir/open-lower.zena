@@ -4675,7 +4675,11 @@ final class OpenFunctionLowerer {
     }
     if (pat is ArrayPattern) {
       let elemRaw = arrayPatternElemType(valT);
-      if (elemRaw == null || !isSupportedValueType(elemRaw)) {
+      if (elemRaw == null) {
+        this.#bindIterableArrayPattern(pat, val, valT);
+        return;
+      }
+      if (!isSupportedValueType(elemRaw)) {
         this.#bail('unsupported array pattern element type');
       }
       let elemT = canonicalType(elemRaw);
@@ -9264,6 +9268,10 @@ final class OpenFunctionLowerer {
       if (sym == null) {
         this.#bail('unresolved match identifier pattern');
       }
+      if (sym.isType()) {
+        this.#lowerNamedTypePatternMatch(pat as Node, val, valT, failBlock);
+        return;
+      }
       let rawT = this.#bindingType(sym);
       if (!isSupportedValueType(rawT)) {
         this.#bail('unsupported match binding type');
@@ -9275,61 +9283,7 @@ final class OpenFunctionLowerer {
       if (pat.name == '_') {
         return;
       }
-      let tc = this.model.templateCheckOf(pat as Node);
-      if (tc != null) {
-        let bt = new BooleanType();
-        let tref = this.b.addRef(new OpenRefTemplateCheck(tc, false));
-        let holds = this.#recordValType(this.b.callFunc(tref, oneArg(val), this.#openTypeOf(bt)), bt);
-        let okB = this.b.newBlock();
-        this.b.brIf(holds, okB, emptyArgs(), failBlock, emptyArgs());
-        this.b.switchTo(okB);
-        this.reachable = true;
-        return;
-      }
-      let refClauses = this.model.refinementChecksOf(pat as Node);
-      if (refClauses != null) {
-        let holds = this.#lowerRefinementTest(refClauses, val);
-        if (!this.reachable) { return; }
-        let okB = this.b.newBlock();
-        this.b.brIf(holds, okB, emptyArgs(), failBlock, emptyArgs());
-        this.b.switchTo(okB);
-        this.reachable = true;
-        return;
-      }
-      // Bare `Identifier` in pattern position (`case Foo:` or `case Foo as f:`)
-      // is always a named type test (class or interface); variable bindings use
-      // `IdentifierPattern` / `BindingPattern`.
-      let targetRaw = this.model.getNodeType(pat as Node);
-      if (targetRaw == null) {
-        this.#bail('untyped identifier type pattern');
-      }
-      let targetC = canonicalType(targetRaw);
-      let bt = new BooleanType();
-      let bOpen = this.#openTypeOf(bt);
-      if (isConcreteClass(targetC)) {
-        let subject = this.patternUnwrappedVal.get(val) ?? this.#unwrapInterfaceIfNeeded(val, valT);
-        let test = this.#recordValType(this.b.refTest(subject, this.#openTypeOf(targetC), bOpen), bt);
-        let okB = this.b.newBlock();
-        this.b.brIf(test, okB, emptyArgs(), failBlock, emptyArgs());
-        this.b.switchTo(okB);
-        this.reachable = true;
-        return;
-      }
-      if (isConcreteInterface(targetC)) {
-        let tref = this.b.addRef(new OpenRefTypeTest(targetC as InterfaceType, false, false));
-        let test = this.#recordValType(this.b.openTypeTest(val, tref, bOpen), bt);
-        let okB = this.b.newBlock();
-        this.b.brIf(test, okB, emptyArgs(), failBlock, emptyArgs());
-        this.b.switchTo(okB);
-        this.reachable = true;
-        return;
-      }
-      let iref = this.b.addRef(new OpenRefGenericIs(valT, targetC));
-      let test = this.#recordValType(this.b.callFunc(iref, oneArg(val), bOpen), bt);
-      let okB = this.b.newBlock();
-      this.b.brIf(test, okB, emptyArgs(), failBlock, emptyArgs());
-      this.b.switchTo(okB);
-      this.reachable = true;
+      this.#lowerNamedTypePatternMatch(pat as Node, val, valT, failBlock);
       return;
     }
     if (pat is TemplateLiteralTypeAnnotation) {
@@ -9574,7 +9528,11 @@ final class OpenFunctionLowerer {
     }
     if (pat is ArrayPattern) {
       let elemRaw = arrayPatternElemType(valT);
-      if (elemRaw == null || !isSupportedValueType(elemRaw)) {
+      if (elemRaw == null) {
+        this.#matchIterableArrayPattern(pat, val, valT, failBlock);
+        return;
+      }
+      if (!isSupportedValueType(elemRaw)) {
         this.#bail('unsupported array pattern element type');
       }
       let elemT = canonicalType(elemRaw);
@@ -11564,6 +11522,182 @@ final class OpenFunctionLowerer {
     }
     this.#bail('or-pattern missing bound symbol');
   }
+
+  /**
+   * Lowers a named type test pattern (`case Foo:` or `if (let Foo = x)`),
+   * shared between `Identifier` and type-resolved `IdentifierPattern`.
+   */
+  #lowerNamedTypePatternMatch(pat: Node, val: i32, valT: Type, failBlock: i32) {
+    let tc = this.model.templateCheckOf(pat);
+    if (tc != null) {
+      let bt = new BooleanType();
+      let tref = this.b.addRef(new OpenRefTemplateCheck(tc, false));
+      let holds = this.#recordValType(this.b.callFunc(tref, oneArg(val), this.#openTypeOf(bt)), bt);
+      let okB = this.b.newBlock();
+      this.b.brIf(holds, okB, emptyArgs(), failBlock, emptyArgs());
+      this.b.switchTo(okB);
+      this.reachable = true;
+      return;
+    }
+    let refClauses = this.model.refinementChecksOf(pat);
+    if (refClauses != null) {
+      let holds = this.#lowerRefinementTest(refClauses, val);
+      if (!this.reachable) { return; }
+      let okB = this.b.newBlock();
+      this.b.brIf(holds, okB, emptyArgs(), failBlock, emptyArgs());
+      this.b.switchTo(okB);
+      this.reachable = true;
+      return;
+    }
+    let targetRaw = this.model.getNodeType(pat);
+    if (targetRaw == null) {
+      this.#bail('untyped identifier type pattern');
+    }
+    let targetC = canonicalType(targetRaw);
+    let bt = new BooleanType();
+    let bOpen = this.#openTypeOf(bt);
+    if (isConcreteClass(targetC)) {
+      let subject = this.patternUnwrappedVal.get(val) ?? this.#unwrapInterfaceIfNeeded(val, valT);
+      let test = this.#recordValType(this.b.refTest(subject, this.#openTypeOf(targetC), bOpen), bt);
+      let okB = this.b.newBlock();
+      this.b.brIf(test, okB, emptyArgs(), failBlock, emptyArgs());
+      this.b.switchTo(okB);
+      this.reachable = true;
+      return;
+    }
+    if (isConcreteInterface(targetC)) {
+      let tref = this.b.addRef(new OpenRefTypeTest(targetC as InterfaceType, false, false));
+      let test = this.#recordValType(this.b.openTypeTest(val, tref, bOpen), bt);
+      let okB = this.b.newBlock();
+      this.b.brIf(test, okB, emptyArgs(), failBlock, emptyArgs());
+      this.b.switchTo(okB);
+      this.reachable = true;
+      return;
+    }
+    let iref = this.b.addRef(new OpenRefGenericIs(valT, targetC));
+    let test = this.#recordValType(this.b.callFunc(iref, oneArg(val), bOpen), bt);
+    let okB = this.b.newBlock();
+    this.b.brIf(test, okB, emptyArgs(), failBlock, emptyArgs());
+    this.b.switchTo(okB);
+    this.reachable = true;
+  }
+
+  /**
+   * Irrefutable `let [a, b, ...rest] = iterable;` driven through the
+   * synchronous iteration protocol (`OpenRefIterInit`/`Next`/`Elem`, #798).
+   */
+  #bindIterableArrayPattern(pat: ArrayPattern, val: i32, valT: Type) {
+    let elemRaw = findIterableElementType(valT, false);
+    if (elemRaw == null || !isSupportedValueType(elemRaw)) {
+      this.#bail('unsupported array pattern element type');
+    }
+    let elemT = canonicalType(elemRaw);
+    let zeroWidthElem = isVoidOrNeverType(elemT);
+    let elemOpen = if (zeroWidthElem) new OpenVoid() as OpenType else this.#openTypeOf(elemT);
+    let bt = new BooleanType();
+    let bOpen = this.#openTypeOf(bt);
+    let initRef = this.b.addRef(new OpenRefIterInit(valT, false));
+    let iter = this.b.callFunc(initRef, oneArg(val), new OpenIter(valT));
+
+    for (let elPat in pat.elements) {
+      if (elPat is RestPattern) {
+        let rp = elPat;
+        let restVal = this.#collectIterRest(rp, iter, elemT);
+        let restT = this.#typeOfVal(restVal);
+        this.#bindIrrefutablePattern(rp.pattern, restVal, restT);
+        break;
+      }
+      let nextRef = this.b.addRef(new OpenRefIterNext(valT, elemT));
+      let step = this.b.callFunc(nextRef, oneArg(iter), new OpenIter(valT));
+      let ok = this.#recordValType(this.b.emit(IrOp.mv_get, bOpen, step, 0), bt);
+      let okB = this.b.newBlock();
+      let oobB = this.b.newBlock();
+      this.b.brIf(ok, okB, emptyArgs(), oobB, emptyArgs());
+
+      this.b.switchTo(oobB);
+      this.reachable = true;
+      this.b.unreachable();
+
+      this.b.switchTo(okB);
+      this.reachable = true;
+      if (elPat != null && !isIgnoredTuplePatternEl(elPat) && !zeroWidthElem) {
+        let elemRef = this.b.addRef(new OpenRefIterElem(elemT));
+        let elemVal = this.#recordValType(this.b.callFunc(elemRef, oneArg(step), elemOpen), elemT);
+        this.#bindIrrefutablePattern(elPat, elemVal, elemT);
+      }
+    }
+  }
+
+  /**
+   * Refutable `if (let [a, b, ...rest] = iterable)` / `match` driven through
+   * the synchronous iteration protocol (#798).
+   */
+  #matchIterableArrayPattern(pat: ArrayPattern, val: i32, valT: Type, failBlock: i32) {
+    let elemRaw = findIterableElementType(valT, false);
+    if (elemRaw == null || !isSupportedValueType(elemRaw)) {
+      this.#bail('unsupported array pattern element type');
+    }
+    let elemT = canonicalType(elemRaw);
+    let zeroWidthElem = isVoidOrNeverType(elemT);
+    let elemOpen = if (zeroWidthElem) new OpenVoid() as OpenType else this.#openTypeOf(elemT);
+    let bt = new BooleanType();
+    let bOpen = this.#openTypeOf(bt);
+    let initRef = this.b.addRef(new OpenRefIterInit(valT, false));
+    let iter = this.b.callFunc(initRef, oneArg(val), new OpenIter(valT));
+    var hasRest = false;
+
+    for (let elPat in pat.elements) {
+      if (elPat is RestPattern) {
+        hasRest = true;
+        let rp = elPat;
+        let restVal = this.#collectIterRest(rp, iter, elemT);
+        let restT = this.#typeOfVal(restVal);
+        this.#lowerPatternMatch(rp.pattern, restVal, restT, failBlock);
+        if (!this.reachable) { return; }
+        break;
+      }
+      let nextRef = this.b.addRef(new OpenRefIterNext(valT, elemT));
+      let step = this.b.callFunc(nextRef, oneArg(iter), new OpenIter(valT));
+      let ok = this.#recordValType(this.b.emit(IrOp.mv_get, bOpen, step, 0), bt);
+      let okB = this.b.newBlock();
+      this.b.brIf(ok, okB, emptyArgs(), failBlock, emptyArgs());
+      this.b.switchTo(okB);
+      this.reachable = true;
+      if (elPat != null && !isIgnoredTuplePatternEl(elPat) && !zeroWidthElem) {
+        let elemRef = this.b.addRef(new OpenRefIterElem(elemT));
+        let elemVal = this.#recordValType(this.b.callFunc(elemRef, oneArg(step), elemOpen), elemT);
+        this.#lowerPatternMatch(elPat, elemVal, elemT, failBlock);
+        if (!this.reachable) { return; }
+      }
+    }
+
+    if (!hasRest) {
+      // Exact-length match: the iterator must be exhausted after the last element.
+      let nextRef = this.b.addRef(new OpenRefIterNext(valT, elemT));
+      let step = this.b.callFunc(nextRef, oneArg(iter), new OpenIter(valT));
+      let more = this.#recordValType(this.b.emit(IrOp.mv_get, bOpen, step, 0), bt);
+      let doneB = this.b.newBlock();
+      this.b.brIf(more, failBlock, emptyArgs(), doneB, emptyArgs());
+      this.b.switchTo(doneB);
+      this.reachable = true;
+    }
+  }
+
+  /** Collects the remaining elements of `iter` into a `FixedArray<elemT>` via `FixedArray.fromIterator`. */
+  #collectIterRest(rp: RestPattern, iter: i32, elemT: Type): i32 {
+    let restRaw = this.model.getNodeType(rp.pattern) ?? this.model.getNodeType(rp as Node);
+    if (restRaw == null || !isSupportedValueType(restRaw)) {
+      this.#bail('unsupported iterable rest pattern type');
+    }
+    let restT = canonicalType(restRaw);
+    if (!(restT is ClassType)) {
+      this.#bail('unsupported iterable rest pattern target');
+    }
+    let baseCls = restT.genericSource ?? restT;
+    let tArgs = growable<Type>([elemT]);
+    let sref = this.b.addRef(new OpenRefStaticMethod(baseCls, 'fromIterator', 'fromIterator', tArgs));
+    return this.#recordValType(this.b.callFunc(sref, oneArg(iter), this.#openTypeOf(restT)), restT);
+  }
 }
 
 function arrayPatternElemType(valT: Type): Type | null {
@@ -11577,9 +11711,14 @@ function arrayPatternElemType(valT: Type): Type | null {
   }
   let c = canonicalType(valT);
   if (c is InterfaceType) {
-    let targs = c.typeArguments;
-    if (targs != null && targs.length > 0) {
-      return targs[0];
+    let isIndexable = c.members.has('[]') ||
+      isWellKnown(WellKnown.ArrayInterface, c.name, c.sourcePath) ||
+      isWellKnown(WellKnown.MutableArrayInterface, c.name, c.sourcePath);
+    if (isIndexable) {
+      let targs = c.typeArguments;
+      if (targs != null && targs.length > 0) {
+        return targs[0];
+      }
     }
   }
   return null;
@@ -11593,7 +11732,7 @@ function collectOpenPatternBindSyms(
   if (pat is IdentifierPattern) {
     if (pat.name != '_') {
       let sym = model.resolveDeclaration(pat);
-      if (sym != null) { out.push(sym); }
+      if (sym != null && !sym.isType()) { out.push(sym); }
     }
     return;
   }

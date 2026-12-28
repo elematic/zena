@@ -875,7 +875,7 @@ export final class ScopeBuilder {
         if (let LetPatternCondition {pattern, init} = test) {
           this.#processExpression(init);
           this.#enterScope(ScopeKind.Block);
-          this.#declarePattern(pattern, "let", test);
+          this.#declarePattern(pattern, "let", test, false, true);
           this.#processStatement(consequent);
           this.#exitScope();
           if (alternate != null) {
@@ -899,7 +899,7 @@ export final class ScopeBuilder {
           this.#processExpression(init);
           this.#processLoopInvariants(invariants);
           this.#enterScope(ScopeKind.Block);
-          this.#declarePattern(pattern, "let", test);
+          this.#declarePattern(pattern, "let", test, false, true);
           this.#processStatement(body);
           this.#exitScope();
         } else {
@@ -1312,7 +1312,7 @@ export final class ScopeBuilder {
         if (let LetPatternCondition {pattern, init} = test) {
           this.#processExpression(init);
           this.#enterScope(ScopeKind.Block);
-          this.#declarePattern(pattern, "let", test);
+          this.#declarePattern(pattern, "let", test, false, true);
           this.#processNode(consequent);
           this.#exitScope();
           if (alternate != null) {
@@ -1723,15 +1723,36 @@ export final class ScopeBuilder {
   /**
    * Declare bindings introduced by a pattern (destructuring, match, for-in).
    */
-  #declarePattern(pat: Pattern, kind: String, declaration: Node, exported: boolean = false): void {
+  #declarePattern(
+      pat: Pattern, kind: String, declaration: Node,
+      exported: boolean = false, allowTypePatterns: boolean = false): void {
     match (pat) {
       case BindingPattern as bp: {
-        this.#declarePattern(bp.pattern, bp.kind, declaration, exported);
+        this.#declarePattern(bp.pattern, bp.kind, declaration, exported, allowTypePatterns);
       }
       case IdentifierPattern {name} as ip: {
         // `_` is a wildcard, not a binding. The checker skips it too, so
         // declaring a symbol here would leave it forever untyped.
         if (name == "_") { return; }
+        // In a let-condition (`if (let Ok = maybe)`), a bare name that
+        // resolves to a class/interface/type in scope is a type test,
+        // matching `case Ok:` in a `match` (#1659).
+        // `Symbol.isType()` is conservatively true for all `ImportSpecifier`s
+        // because cross-module exports aren't resolved yet; only treat an
+        // imported name as a type pattern when it starts with an uppercase
+        // ASCII letter so bindings like `if (let (true, focused) = ...)` don't
+        // get hijacked by imported values of the same name.
+        if (allowTypePatterns) {
+          let resolved = this.#current.resolve(name);
+          let isImportedValueLike = resolved != null &&
+            resolved.declaration is ImportSpecifier &&
+            !(name.length > 0 && name.getByteAt(0) >= 65 && name.getByteAt(0) <= 90);
+          if (resolved != null && resolved.isType() && !isImportedValueLike) {
+            this.#symbols.record(ip, resolved);
+            this.#isRead[resolved.id] = true;
+            return;
+          }
+        }
         // Use the leaf IdentifierPattern as declaration (not the parent
         // statement). Each binding gets a unique declaration node, which
         // the checker uses as the key for storing per-binding types.
@@ -1745,16 +1766,25 @@ export final class ScopeBuilder {
       }
       case RecordPattern {properties, rest}: {
         for (let prop in properties) {
-          this.#declarePatternNode(prop.value, kind, declaration, exported);
+          let propVal = prop.value;
+          let isShorthand = if (propVal is IdentifierPattern) {
+            propVal.name == prop.name.name &&
+              (propVal.loc?.start ?? -1) == (prop.name.loc?.start ?? -2)
+          } else {
+            false
+          };
+          this.#declarePatternNode(
+            prop.value, kind, declaration, exported, allowTypePatterns && !isShorthand,
+          );
         }
         if (rest != null) {
-          this.#declarePatternNode(rest, kind, declaration, exported);
+          this.#declarePatternNode(rest, kind, declaration, exported, false);
         }
       }
       case TuplePattern {elements}: {
         for (let element in elements) {
           if (element != null) {
-            this.#declarePatternNode(element, kind, declaration, exported);
+            this.#declarePatternNode(element, kind, declaration, exported, allowTypePatterns);
           }
         }
       }
@@ -1763,12 +1793,12 @@ export final class ScopeBuilder {
         this.#imply(WellKnown.IteratorInterface);
         for (let element in elements) {
           if (element != null) {
-            this.#declarePatternNode(element, kind, declaration, exported);
+            this.#declarePatternNode(element, kind, declaration, exported, allowTypePatterns);
           }
         }
       }
       case RestPattern {pattern}: {
-        this.#declarePatternNode(pattern, kind, declaration, exported);
+        this.#declarePatternNode(pattern, kind, declaration, exported, allowTypePatterns);
       }
       case AsPattern {pattern, name}: {
         // Use the `name` Identifier as the declaration for the alias binding.
@@ -1778,7 +1808,7 @@ export final class ScopeBuilder {
         if (exported) {
           this.#exports[name.name] = sym;
         }
-        this.#declarePatternNode(pattern, kind, declaration, exported);
+        this.#declarePatternNode(pattern, kind, declaration, exported, allowTypePatterns);
       }
       case ClassPattern {name, typeArguments, properties}: {
         let info = this.#current.resolve(name.name);
@@ -1792,18 +1822,27 @@ export final class ScopeBuilder {
           }
         }
         for (let prop in properties) {
-          this.#declarePatternNode(prop.value, kind, declaration, exported);
+          let propVal = prop.value;
+          let isShorthand = if (propVal is IdentifierPattern) {
+            propVal.name == prop.name.name &&
+              (propVal.loc?.start ?? -1) == (prop.name.loc?.start ?? -2)
+          } else {
+            false
+          };
+          this.#declarePatternNode(
+            prop.value, kind, declaration, exported, allowTypePatterns && !isShorthand,
+          );
         }
       }
       case LogicalPattern {left, right}: {
-        this.#declarePatternNode(left, kind, declaration, exported);
-        this.#declarePatternNode(right, kind, declaration, exported);
+        this.#declarePatternNode(left, kind, declaration, exported, allowTypePatterns);
+        this.#declarePatternNode(right, kind, declaration, exported, allowTypePatterns);
       }
       case AssignmentPattern {left, right}: {
         // The default is read before the name it gives a value to
         // exists, so its identifiers are resolved first.
         this.#processExpression(right);
-        this.#declarePatternNode(left, kind, declaration, exported);
+        this.#declarePatternNode(left, kind, declaration, exported, allowTypePatterns);
       }
       case LiteralPattern {value}: {
         // Literal patterns introduce no bindings, but may imply stdlib types (e.g., BigInt).
@@ -1852,9 +1891,11 @@ export final class ScopeBuilder {
     }
   }
 
-  #declarePatternNode(node: Node, kind: String, declaration: Node, exported: boolean = false): void {
+  #declarePatternNode(
+      node: Node, kind: String, declaration: Node,
+      exported: boolean = false, allowTypePatterns: boolean = false): void {
     match (node) {
-      case Pattern: { this.#declarePattern(node, kind, declaration, exported); }
+      case Pattern: { this.#declarePattern(node, kind, declaration, exported, allowTypePatterns); }
       case Identifier as ident: {
         if (ident.name != "_") {
           let resolved = this.#current.resolve(ident.name);

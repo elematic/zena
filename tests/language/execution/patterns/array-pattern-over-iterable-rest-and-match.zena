@@ -1,0 +1,67 @@
+// @mode: run
+// @result: 1
+// @invoke: main
+
+// Array patterns over Iterator<T> and Iterable<T> with skipped slots,
+// `...rest`, and refutable `if (let [...])` matching (#798).
+
+class BoundedCounter implements Iterator<i32> {
+  var n: i32 = 0;
+  max: i32;
+  new(this.max);
+
+  next(): Step<i32> {
+    if (this.n >= this.max) {
+      return (0, _, _);
+    }
+    this.n += 1;
+    return (1, this.n, _);
+  }
+}
+
+class BoundedSeq implements Iterable<i32> {
+  max: i32;
+  new(this.max);
+
+  [Iterable.iterator](): Iterator<i32> { return new BoundedCounter(this.max); }
+  contains(value: i32): boolean { return false; }
+  all(predicate: (item: i32) => boolean): boolean { return false; }
+  some(predicate: (item: i32) => boolean): boolean { return false; }
+  fold<R>(initial: R, combine: (acc: R, item: i32) => R): R { return initial; }
+  find(predicate: (item: i32) => boolean): inline (true, i32) | inline (false, _) { return (false, _); }
+  filter(predicate: (item: i32) => boolean): Iterable<i32> { return this; }
+  toArray(): Array<i32> { return new GrowableArray<i32>(); }
+}
+
+export function main(): i32 {
+  // Direct Iterator<i32> interface value with skipped element
+  let it: Iterator<i32> = new BoundedCounter(4);
+  let [a, , c] = it;
+  if (a != 1 || c != 3) { return 10; }
+
+  // Iterable<i32> interface value with `...rest`
+  let seq: Iterable<i32> = new BoundedSeq(5);
+  let [first, second, ...rest] = seq;
+  if (first != 1 || second != 2 || rest.length != 3) { return 11; }
+  if (rest[0] != 3 || rest[1] != 4 || rest[2] != 5) { return 12; }
+
+  // Refutable exact-length match
+  var exact = 0;
+  if (let [x, y] = new BoundedSeq(2)) { exact = x * 10 + y; }
+  if (exact != 12) { return 13; }
+
+  // Too many elements must NOT match exact-length pattern
+  if (let [x, y] = new BoundedSeq(3)) { return 14; }
+
+  // Too few elements must NOT match
+  if (let [x, y, z] = new BoundedSeq(2)) { return 15; }
+
+  // Refutable match with `...rest`
+  var restSum = 0;
+  if (let [h, ...t] = new BoundedSeq(4)) {
+    restSum = h + t[0] + t[1] + t[2];
+  }
+  if (restSum != 10) { return 16; }
+
+  return 1;
+}
