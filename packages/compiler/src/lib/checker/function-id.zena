@@ -1,3 +1,4 @@
+import { isLocalSymbol } from '../analysis/capture.zena';
 import {
   CallExpression, DeclareFunction, Expression, Identifier, decoratorStringArg
 } from '../ast.zena';
@@ -9,6 +10,9 @@ import { WellKnown, isWellKnown } from '../well-known.zena';
 import { CheckerContext } from './context.zena';
 import { tryInstantiateGenericFunction } from './generics.zena';
 import { isAssignableTo } from './relations.zena';
+import {
+  sendableFunctionAccepts, sendableFunctionArgument, sendableFunctionTypeArgument
+} from './sendable-function.zena';
 
 /** The intrinsic behind `functionId` of `zena:worker`. */
 let functionIdIntrinsic = 'function_id';
@@ -67,7 +71,10 @@ export function checkFunctionIdCall(ctx: CheckerContext, call: CallExpression,
 export function functionIdArgument(ctx: CheckerContext, argument: Expression, type: Type,
     parameter: Type): Type {
   let wanted = functionIdTypeArgument(parameter);
-  if (wanted == null) { return type; }
+  if (wanted == null) {
+    // The same kind of rule for a `SendableFunction<F>` parameter.
+    return sendableFunctionArgument(ctx, argument, type, parameter);
+  }
   let functionType = unwrapAliases(type);
   if (!(functionType is FunctionType)) { return type; }
   checkFunctionName(ctx, argument, functionType, wanted,
@@ -82,11 +89,15 @@ export function functionIdArgument(ctx: CheckerContext, argument: Expression, ty
  * `functionIdArgument`, which checks it against the overload that is
  * selected.
  */
-export function functionIdAccepts(type: Type, parameter: Type): boolean {
-  let wanted = functionIdTypeArgument(parameter);
-  if (wanted == null) { return false; }
+export function functionIdAccepts(ctx: CheckerContext, type: Type, parameter: Type): boolean {
   let functionType = unwrapAliases(type);
-  return functionType is FunctionType && typesEqual(functionType, unwrapAliases(wanted));
+  if (!(functionType is FunctionType)) { return false; }
+  let ofId = functionIdTypeArgument(parameter);
+  if (ofId != null) {
+    return typesEqual(functionType, unwrapAliases(ofId));
+  }
+  let ofSendable = sendableFunctionTypeArgument(parameter);
+  return ofSendable != null && sendableFunctionAccepts(ctx, functionType, ofSendable);
 }
 
 /** Whether `type` has type parameters of its own. */
@@ -123,6 +134,24 @@ function specializationAskedFor(ctx: CheckerContext, source: FunctionType,
 }
 
 /**
+ * The type of the function that the name `argument` stands for where a
+ * function of the type `wanted` is asked for. `type` is the type
+ * checking gave the name. For a generic function it is the
+ * specialization that `wanted` names (`specializationAskedFor`), and
+ * null when `wanted` names none. For any other function it is `type`.
+ */
+export function namedFunctionType(ctx: CheckerContext, argument: Identifier, type: FunctionType,
+    wanted: Type | null): FunctionType | null {
+  let target = ctx.model.resolve(argument)?.resolveTarget();
+  // The declared type: the call's inference may have given the name's
+  // node an instantiation.
+  let declared = if (target != null) ctx.model.getBindingType(target) else null;
+  let source = if (declared is FunctionType) declared else type;
+  if (!isGeneric(source)) { return type; }
+  return specializationAskedFor(ctx, source, wanted);
+}
+
+/**
  * Checks that `argument`, an expression of the function type `type`, is
  * the name of a top-level function whose type is `wanted`, and records
  * the function on the name (`SemanticModel.setFunctionIdReference`).
@@ -154,7 +183,10 @@ function checkFunctionName(ctx: CheckerContext, argument: Expression, type: Func
         DiagnosticCode.TypeMismatch, argument.loc);
     return;
   }
-  if (target == null || !target.isFunctionBinding || target.isMutable) {
+  // A `let` in a body that holds an arrow function is a function
+  // binding too, and the arrow can capture.
+  if (target == null || !target.isFunctionBinding || target.isMutable ||
+      isLocalSymbol(target, ctx.model)) {
     ctx.error(
         `${what} the name of a top-level function. '${argument.name}' is a variable, and the compiler cannot tell which function it holds.`,
         DiagnosticCode.TypeMismatch, argument.loc);

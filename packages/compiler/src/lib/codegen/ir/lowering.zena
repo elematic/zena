@@ -44,7 +44,7 @@ import {
   valTypeIdentical,
 } from '../wasm-module.zena';
 import {
-  InlineLayout, getClosureStruct, inlineLayoutOf, layoutMemberOrder,
+  InlineLayout, getClosureKey, getClosureStruct, inlineLayoutOf, layoutMemberOrder,
   nestedInlineRecord, nestedInlineTuple, nestedInlineUnion, pathIndex,
   recordFieldsTuple, recordWasmFields, sortedOptionalNames,
   substituteTypeParamsInClassContext, typeToValTypeWithSub,
@@ -1101,6 +1101,10 @@ function lowerFunctionOrThrow(wasm: WasmModule, func: WasmFunction): IrBody {
     if (func.isClosureWrapper) {
       return handOverMade(wasm, func, synthesizeClosureWrapper(func));
     }
+    if (func.sendableMakerFor != null) {
+      let lowerer = new FunctionLowerer(wasm, func);
+      return handOverMade(wasm, func, lowerer.lowerSendableMaker());
+    }
     if (func.decoratorAccessorTarget != null) {
       return handOverMade(wasm, func, synthesizeDecoratorAccessorWrapper(func));
     }
@@ -1196,6 +1200,56 @@ final class FunctionLowerer {
   /** Synthesized hash of a record or tuple type (see ir/equality.zena). */
   lowerValueHashFunction(): IrBody {
     return lowerValueHashFunction(this.#cx());
+  }
+
+  /**
+   * The maker of a closure handed to another instance
+   * (`WasmFunction.sendableMaker`): a closure-ABI function of the
+   * closure's captured values that makes the closure, as the
+   * expression that wrote the closure would have. The values come as
+   * the one captured variable's value, or as a tuple with an element
+   * for each field of the closure's context struct.
+   */
+  lowerSendableMaker(): IrBody {
+    let cx = this.#cx();
+    let {b} = cx;
+    let closure = this.func.sendableMakerFor as WasmFunction;
+    let context = closure.contextStruct;
+    let pairKey = getClosureKey(closure.signature.params, closure.signature.returns);
+    let pair = if (let (true, registered) = this.wasm.closureStructs.get(pairKey)) registered
+        else null;
+    let params = synthEntryParams(b, this.func);
+    if (context == null || pair == null || params.length != 2 || context.fields.length == 0) {
+      throw new ZirUnsupported('sendable maker shape');
+    }
+    let captured = params[1];
+    let values = new Array<i32>();
+    if (context.fields.length == 1) {
+      values.push(captured);
+    } else {
+      let tuple = asWasmStruct(cx.valueTypeOf(captured));
+      if (tuple == null || tuple.fields.length != context.fields.length) {
+        throw new ZirUnsupported('sendable maker tuple shape');
+      }
+      for (var i = 0; i < context.fields.length; i += 1) {
+        let name = i32ToString(i);
+        values.push(b.emit(IrOp.struct_get, cx.fieldValType(tuple, name), captured,
+            b.addRef(new IrRefField(tuple, name))));
+      }
+    }
+    let fields = new Array<i32>(values.length);
+    for (var i = 0; i < values.length; i += 1) {
+      fields.push(cx.conformToSlot(values[i], context.fields[i].type, 'sendable maker capture'));
+    }
+    let contextValue = b.emit(IrOp.struct_new, new ValTypeRef(context) as ValType,
+        b.pushArgList(fields), b.addRef(new IrRefType(context)));
+    let functionValue = b.emit(IrOp.ref_func, pair.fields[0].type, -1,
+        b.addRef(new IrRefFunc(closure)));
+    let made = b.emit(IrOp.struct_new, new ValTypeRef(pair) as ValType,
+        b.pushArgList(growable<i32>([functionValue, contextValue])),
+        b.addRef(new IrRefType(pair)));
+    b.ret(cx.coerceTo(made, this.func.signature.returns[0]));
+    return b.finish();
   }
 
   /** A type's encoder for worker messages (see ir/message-codec.zena). */

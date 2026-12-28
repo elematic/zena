@@ -1,12 +1,12 @@
 /**
  * Worker pools (docs/design/concurrency.md, stage 4): a set of workers
- * that run calls of the program's top-level functions.
+ * that run functions of the program.
  *
  * ```zena
  * function hashFile(path: String): Hash { ... }
  *
  * using pool = WorkerPool.create(parallelism());
- * let hash = await pool.run(hashFile, 'main.zena');
+ * let hash = await pool.run(() => hashFile('main.zena'));
  * let hashes = await pool.map(paths, hashFile);
  * ```
  *
@@ -17,12 +17,14 @@
  * it takes the next. A worker therefore runs one call at a time, and a
  * call goes to whichever worker is free first.
  *
- * A call crosses as one message: the number of the `runCall` for the
- * function's types (`runAsyncCall` for an `async` function), the number
- * of the function, and the argument. The answer is one message too: the
- * result, or the error the function threw. Both are written by the
- * encoders of `./message.zena`, so the argument and the result are
- * copies, as values on a channel are.
+ * A call crosses as one message: the number of the runner for the
+ * function's type (`runCall` and the three functions after it), the
+ * function as `SendableFunction.writeTo` writes it, which includes the
+ * values a closure captured, and for a call of `map` the item. The
+ * answer is one message too: the result, or the error the function
+ * threw. Both are written by the encoders of `./message.zena`, so the
+ * captured values, the item and the result are copies, as values on a
+ * channel are.
  *
  * This file is private to `zena:worker`, which exports `WorkerPool`,
  * `PoolOptions` and `parallelism`.
@@ -41,8 +43,9 @@ import {
   WorkerOutcome,
   spawnWorker,
 } from './component.zena';
-import {FunctionId, functionHeldAs, functionId, functionOf} from './function-id.zena';
+import {functionHeldAs, functionId} from './function-id.zena';
 import {MessageReader, MessageWriter, decode, encode} from './message.zena';
+import {SendableFunction, readSendableFunction} from './sendable-function.zena';
 
 /**
  * How many workers can run at the same moment on this machine, which
@@ -67,55 +70,79 @@ let answerThrew = 1;
 let answerThrewText = 2;
 
 /**
- * `runCall<A, R>` as a function type. `A` and `R` are in it only as the
- * type of the function's id, which is a number, so the values of every
- * specialization are held the same way: as a `HeldRunner`'s.
+ * A number that says nothing: it is always 0. A runner has a parameter
+ * of this type so that the runner's own type names `F`, the type of the
+ * function it calls. `functionId` picks a specialization of a generic
+ * function by the function's type, and without the parameter every
+ * specialization of a runner would have the same type.
  */
-type Runner<A extends Sendable, R extends Sendable> = (
-  target: FunctionId<(argument: A) => R>,
-  call: MessageReader,
-  answer: MessageWriter
-) => Future<void>;
-
-/** `runAsyncCall<A, R>` as a function type, held as `Runner<A, R>` is. */
-type AsyncRunner<A extends Sendable, R extends Sendable> = (
-  target: FunctionId<(argument: A) => Future<R>>,
-  call: MessageReader,
-  answer: MessageWriter
-) => Future<void>;
+opaque type Witness<F> = i32;
 
 /**
- * What a worker calls a `runCall<A, R>` or a `runAsyncCall<A, R>` as,
- * whatever `A` and `R` are.
+ * A runner of functions of type `F` as a function type: `runCall<R>` is
+ * a `Runner<() => R>`. `F` is in it only as the type of a number, so
+ * the values of every specialization of every runner are held the same
+ * way: as a `HeldRunner`'s.
  */
-type HeldRunner = (target: i32, call: MessageReader, answer: MessageWriter) => Future<void>;
+type Runner<F> = (witness: Witness<F>, call: MessageReader, answer: MessageWriter) => Future<void>;
+
+/** What a worker calls a runner as, whatever function type it is for. */
+type HeldRunner = (witness: i32, call: MessageReader, answer: MessageWriter) => Future<void>;
 
 /**
- * What a worker of a pool runs for one call of a function from `A` to
- * `R`: it reads the argument from `call`, calls the function, and
+ * What a worker of a pool runs for one call of `run` with a function
+ * that returns an `R`: it reads the function from `call`, calls it, and
  * writes the result to `answer`. The worker's loop cannot do that
- * itself, because it serves the calls of every pair of types.
+ * itself, because it serves the calls of every type.
  *
  * It is `async` only so that the worker's loop calls it as it calls
  * `runAsyncCall`.
  */
-async function runCall<A extends Sendable, R extends Sendable>(
-  target: FunctionId<(argument: A) => R>,
+async function runCall<R extends Sendable>(
+  witness: Witness<() => R>,
   call: MessageReader,
   answer: MessageWriter
 ): Future<void> {
-  let result = functionOf(target)(decode<A>(call));
+  let result = readSendableFunction<() => R>(call)();
   answer.writeU8(answerReturned);
   encode(answer, result);
 }
 
 /** `runCall` for an `async` function: it awaits the function's result. */
-async function runAsyncCall<A extends Sendable, R extends Sendable>(
-  target: FunctionId<(argument: A) => Future<R>>,
+async function runAsyncCall<R extends Sendable>(
+  witness: Witness<() => Future<R>>,
   call: MessageReader,
   answer: MessageWriter
 ): Future<void> {
-  let result = await functionOf(target)(decode<A>(call));
+  let result = await readSendableFunction<() => Future<R>>(call)();
+  answer.writeU8(answerReturned);
+  encode(answer, result);
+}
+
+/**
+ * What a worker runs for one item of a call of `map`: it reads the
+ * function and then the item from `call`, calls the function with the
+ * item, and writes the result to `answer`.
+ */
+async function runItemCall<A extends Sendable, R extends Sendable>(
+  witness: Witness<(item: A) => R>,
+  call: MessageReader,
+  answer: MessageWriter
+): Future<void> {
+  let target = readSendableFunction<(item: A) => R>(call);
+  let result = target(decode<A>(call));
+  answer.writeU8(answerReturned);
+  encode(answer, result);
+}
+
+/** `runItemCall` for an `async` function: it awaits the function's result. */
+async function runAsyncItemCall<A extends Sendable, R extends Sendable>(
+  witness: Witness<(item: A) => Future<R>>,
+  call: MessageReader,
+  answer: MessageWriter
+): Future<void> {
+  let target = readSendableFunction<(item: A) => Future<R>>(call);
+  let result = await target(decode<A>(call));
   answer.writeU8(answerReturned);
   encode(answer, result);
 }
@@ -141,10 +168,9 @@ async function servePool(input: Own<ByteReceiver>, output: Own<ByteSender>): Fut
   using answer = new MessageWriter();
   while (await input.receiveMessage(call)) {
     let runner = call.readI32();
-    let target = call.readI32();
     answer.clear();
     try {
-      await functionHeldAs<HeldRunner>(runner)(target, call, answer);
+      await functionHeldAs<HeldRunner>(runner)(0, call, answer);
     } catch (e) {
       answer.clear();
       writeThrown(answer, e);
@@ -172,14 +198,16 @@ abstract class PoolCall {
   abstract fail(error: Error): void;
 }
 
-/** A call of a function from `A` to `R`, and the future of its result. */
-class Call<A extends Sendable, R extends Sendable> extends PoolCall {
+/**
+ * A call of a function of type `F`, which gives an `R` or a future of
+ * one, and the future of the call's result.
+ */
+class Call<F, R extends Sendable> extends PoolCall {
   #runner: i32;
-  #target: i32;
-  #argument: A;
+  #target: SendableFunction<F>;
   #done = new Completer<R>();
 
-  new(this.#runner, this.#target, this.#argument) : super();
+  new(this.#runner, this.#target) : super();
 
   future: Future<R> {
     get {
@@ -189,8 +217,7 @@ class Call<A extends Sendable, R extends Sendable> extends PoolCall {
 
   write(message: MessageWriter): void {
     message.writeI32(this.#runner);
-    message.writeI32(this.#target);
-    encode(message, this.#argument);
+    this.#target.writeTo(message);
   }
 
   read(message: MessageReader): void {
@@ -209,22 +236,16 @@ class Call<A extends Sendable, R extends Sendable> extends PoolCall {
   }
 }
 
-/** The call of the function `target` names with `argument`. */
-function callOf<A extends Sendable, R extends Sendable>(
-  target: FunctionId<(argument: A) => R>,
-  argument: A
-) {
-  let runner = functionId<Runner<A, R>>(runCall);
-  return new Call<A, R>(runner as i32, target as i32, argument);
-}
+/** A call of a function of type `F` with `item`, for `map`. */
+class ItemCall<F, A extends Sendable, R extends Sendable> extends Call<F, R> {
+  #item: A;
 
-/** The call of the `async` function `target` names with `argument`. */
-function asyncCallOf<A extends Sendable, R extends Sendable>(
-  target: FunctionId<(argument: A) => Future<R>>,
-  argument: A
-) {
-  let runner = functionId<AsyncRunner<A, R>>(runAsyncCall);
-  return new Call<A, R>(runner as i32, target as i32, argument);
+  new(runner: i32, target: SendableFunction<F>, this.#item) : super(runner, target);
+
+  write(message: MessageWriter): void {
+    super.write(message);
+    encode(message, this.#item);
+  }
 }
 
 /**
@@ -339,7 +360,7 @@ async function driveWorker(queue: CallQueue, options: SpawnOptions): Future<bool
     try {
       call.write(message);
     } catch (e) {
-      // The argument could not be written. The worker has seen nothing.
+      // The call could not be written. The worker has seen nothing.
       call.fail(e);
       continue;
     }
@@ -382,9 +403,9 @@ export type PoolOptions = {
 };
 
 /**
- * A set of workers that run calls of the program's top-level
- * functions. `run` gives a call to the first worker that is free, and
- * the call waits in the pool while none is.
+ * A set of workers that run functions of the program. `run` gives a
+ * function to the first worker that is free, and the call waits in the
+ * pool while none is.
  *
  * Dropping the pool stops its workers, as dropping a worker does, and
  * fails the calls that have no answer yet. A program that wants every
@@ -416,19 +437,19 @@ export resource class WorkerPool {
   }
 
   /**
-   * Calls the function `target` names with `argument` in a worker of
-   * the pool: `pool.run(hashFile, path)`. The worker gets a copy of
-   * `argument`, and the future gives a copy of what the function
-   * returned. If the function throws, the future fails with a copy of
-   * the error. If the worker ends before it answers, because it trapped
-   * or was killed, the future fails with a `WorkerError`, and the pool
-   * starts another worker in its place.
+   * Runs `target` in a worker of the pool:
+   * `pool.run(() => hashFile(path))`. `target` is a closure, or the
+   * name of a top-level function that takes no arguments. The worker
+   * gets copies of the values a closure captured, made when the call is
+   * sent to the worker, and the future gives a copy of what the
+   * function returned. If the function throws, the future fails with a
+   * copy of the error. If the worker ends before it answers, because it
+   * trapped or was killed, the future fails with a `WorkerError`, and
+   * the pool starts another worker in its place.
    */
-  run<A extends Sendable, R extends Sendable>(
-    target: FunctionId<(argument: A) => R>,
-    argument: A
-  ): Future<R> {
-    let call = callOf(target, argument);
+  run<R extends Sendable>(target: SendableFunction<() => R>): Future<R> {
+    let runner = functionId<Runner<() => R>>(runCall);
+    let call = new Call<() => R, R>(runner as i32, target);
     this.#queue.put(call);
     return call.future;
   }
@@ -441,28 +462,31 @@ export resource class WorkerPool {
    * A call selects this overload by `R`: for an `async` function the
    * other one would need `R` to be a `Future`, which is not `Sendable`.
    */
-  run<A extends Sendable, R extends Sendable>(
-    target: FunctionId<(argument: A) => Future<R>>,
-    argument: A
-  ): Future<R> {
-    let call = asyncCallOf(target, argument);
+  run<R extends Sendable>(target: SendableFunction<() => Future<R>>): Future<R> {
+    let runner = functionId<Runner<() => Future<R>>>(runAsyncCall);
+    let call = new Call<() => Future<R>, R>(runner as i32, target);
     this.#queue.put(call);
     return call.future;
   }
 
   /**
-   * Calls the function `target` names once for each item, in the
-   * workers of the pool, and gives the results in the order of the
-   * items: `pool.map(paths, hashFile)`. If a call fails, the future
-   * fails with the first failure, and the other calls still run.
+   * Calls `target` once for each item, in the workers of the pool, and
+   * gives the results in the order of the items:
+   * `pool.map(paths, hashFile)`. `target` is the name of a top-level
+   * function, or a closure. Each call sends a copy of its item and of
+   * the values a closure captured. If a call fails, the future fails
+   * with the first failure, and the other calls still run.
    */
   map<A extends Sendable, R extends Sendable>(
     items: Array<A>,
-    target: FunctionId<(argument: A) => R>
+    target: SendableFunction<(item: A) => R>
   ): Future<Array<R>> {
+    let runner = functionId<Runner<(item: A) => R>>(runItemCall);
     let results = new GrowableArray<Future<R>>();
     for (let item in items) {
-      results.push(this.run(target, item));
+      let call = new ItemCall<(item: A) => R, A, R>(runner as i32, target, item);
+      this.#queue.put(call);
+      results.push(call.future);
     }
     return Future.all(results);
   }
@@ -470,11 +494,14 @@ export resource class WorkerPool {
   /** `map` for an `async` function, as the second `run` is for one. */
   map<A extends Sendable, R extends Sendable>(
     items: Array<A>,
-    target: FunctionId<(argument: A) => Future<R>>
+    target: SendableFunction<(item: A) => Future<R>>
   ): Future<Array<R>> {
+    let runner = functionId<Runner<(item: A) => Future<R>>>(runAsyncItemCall);
     let results = new GrowableArray<Future<R>>();
     for (let item in items) {
-      results.push(this.run(target, item));
+      let call = new ItemCall<(item: A) => Future<R>, A, R>(runner as i32, target, item);
+      this.#queue.put(call);
+      results.push(call.future);
     }
     return Future.all(results);
   }

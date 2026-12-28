@@ -55,7 +55,9 @@ import {
   hasOptionalChainStep, isBuiltinDecoratorName, isMethodCallStep, isOldCallee, isOptionalPostfixStep,
   postfixStepTarget, samePostfixChain,
 } from '../../ast.zena';
-import { InterfaceAdaptation, SemanticModel, accessKeyOf, memberKeyOf } from '../../semantic-model.zena';
+import {
+  InterfaceAdaptation, SemanticModel, SendableFunctionSite, accessKeyOf, memberKeyOf
+} from '../../semantic-model.zena';
 import { Symbol, SymbolId, noSymbolId } from '../../scope/symbol.zena';
 import {
   AnyRefType, ArrayType, BoolLiteralType, BooleanType, ClassInvariantInfo,
@@ -109,7 +111,7 @@ import {
   OpenRefBigIntLit, OpenRefRecordAdapt,
   OpenRefRecordField, OpenRefRecordNew, OpenRefRecordSpread, OpenRefRecordUnionAdapt,
   OpenRefRecordUnionField,
-  OpenRefScopedFieldReplace, OpenRefShieldEnter, OpenRefShieldExit,
+  OpenRefScopedFieldReplace, OpenRefSendableFunction, OpenRefShieldEnter, OpenRefShieldExit,
   OpenRefCheckCancel, OpenRefAdoptReturn, OpenRefStaticField,
   OpenRefStaticFuncValue, OpenRefStaticMethod, OpenRefStringLit,
   OpenRefSuperMember, OpenRefSuperMethod, OpenRefTag, OpenRefTaggedTemplateTsa,
@@ -6214,10 +6216,14 @@ final class OpenFunctionLowerer {
           new OpenRefFuncValue(target.modulePath, target.id, target.name, nodeOpt, targs, isFnId),
         );
         let resT = if (isFnId) new I32Type() as Type else nodeOpt as Type;
-        return this.#recordValType(
+        let value = this.#recordValType(
           this.b.callFunc(fvRef, emptyArgs(), this.#openTypeOf(resT)),
           resT,
         );
+        // A name passed for a `SendableFunction<F>` parameter: the
+        // function's id is what crosses.
+        let site = this.model.getSendableFunction(id as Node);
+        return if (site != null && isFnId) this.#sendableFunction(id, site, oneArg(value)) else value;
       }
       this.#bail('unsupported function value: ' + id.name);
     }
@@ -8874,6 +8880,10 @@ final class OpenFunctionLowerer {
     if (fe.typeParameters != null && fe.typeParameters.length > 0) {
       this.#bail('generic closure expression');
     }
+    let site = this.model.getSendableFunction(fe as Node);
+    if (site != null) {
+      return this.#lowerSendableClosure(fe, site);
+    }
     let rawT = this.#nodeType(fe as Node);
     if (!isConcreteFunction(rawT)) {
       this.#bail('unsupported closure expression type');
@@ -8907,6 +8917,62 @@ final class OpenFunctionLowerer {
     }
     let clRef = this.b.addRef(new OpenRefClosureNew(fe, capInfo.capturesThis, capSyms));
     return this.#recordValType(this.b.callFunc(clRef, envArgs, this.#openTypeOf(fnType)), fnType);
+  }
+
+  /**
+   * A closure written as the argument for a `SendableFunction<F>`
+   * parameter (`site`): its captured values as one value, handed to
+   * `OpenRefSendableFunction`. No closure is made here. The instance
+   * that takes the call makes one, from a copy of the values.
+   */
+  #lowerSendableClosure(fe: FunctionExpression, site: SendableFunctionSite): i32 {
+    let values = new Array<i32>();
+    for (let capSym in analyzeCaptures(fe, this.model).captures) {
+      if (let (true, v) = this.env.get(capSym.id)) {
+        values.push(v);
+      } else if (let (true, vi) = this.vars.get(capSym.id)) {
+        let t = this.bindingTypes[capSym.id];
+        values.push(this.#recordValType(this.b.varGet(vi, this.#openTypeOf(t)), t));
+      } else {
+        this.#bail('captured local of a sendable closure not in scope');
+      }
+    }
+    let args = new Array<i32>();
+    let {environment} = site;
+    if (environment == null) {
+      if (values.length != 0) {
+        this.#bail('sendable closure captures without an environment type');
+      }
+    } else {
+      let envT = canonicalType(environment);
+      if (values.length == 1) {
+        args.push(this.#coerceValue(values[0], envT));
+      } else if (envT is TupleType && envT.elementTypes.length == values.length) {
+        let elems = new Array<i32>();
+        for (var i = 0; i < values.length; i += 1) {
+          elems.push(this.#coerceValue(values[i], canonicalType(envT.elementTypes[i])));
+        }
+        let tref = this.b.addRef(new OpenRefTupleNew(envT));
+        args.push(this.#recordValType(this.b.callFunc(tref, elems, this.#openTypeOf(envT)), envT));
+      } else {
+        this.#bail('sendable closure environment shape');
+      }
+    }
+    return this.#sendableFunction(fe, site, args);
+  }
+
+  /**
+   * The `SendableFunction<F>` of `node` (`OpenRefSendableFunction`),
+   * from `args`: the captured values of a closure, or the id of a
+   * named function.
+   */
+  #sendableFunction(node: Expression, site: SendableFunctionSite,
+      args: GrowableArray<i32>): i32 {
+    let converted = canonicalType(site.converted);
+    let ref = this.b.addRef(
+      new OpenRefSendableFunction(node, site.functionType, site.environment),
+    );
+    return this.#recordValType(this.b.callFunc(ref, args, this.#openTypeOf(converted)), converted);
   }
 
   #hasExprAdaptations(expr: Expression): boolean {

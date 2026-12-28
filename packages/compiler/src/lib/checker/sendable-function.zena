@@ -1,0 +1,233 @@
+import { analyzeCaptures, isLocalSymbol } from '../analysis/capture.zena';
+import {
+  ClassDeclaration, DeclareFunction, Expression, FunctionExpression, Identifier,
+  MethodDefinition, MixinDeclaration, Node
+} from '../ast.zena';
+import { DiagnosticCode } from '../diagnostics.zena';
+import { SendableFunctionSite } from '../semantic-model.zena';
+import {
+  ClassType, FunctionType, TupleType as TupleT, Type, isOwnershipWrapper, typeToString,
+  typesEqual, unwrapAliases
+} from '../types.zena';
+import { WellKnown, isWellKnown } from '../well-known.zena';
+import { CheckerContext } from './context.zena';
+import { namedFunctionType } from './function-id.zena';
+import { sendableObstacle } from './sendable.zena';
+import { widenVarType } from './unions.zena';
+
+/**
+ * The `F` of a `SendableFunction<F>` of `zena:worker`, or null when
+ * `type` is not one. An arrow function written where the type is
+ * expected is checked against `F`, and type-argument inference reads a
+ * function argument against it.
+ */
+export function sendableFunctionTypeArgument(type: Type): Type | null {
+  if (!(type is ClassType) ||
+      !isWellKnown(WellKnown.SendableFunctionClass, type.name, type.sourcePath)) {
+    return null;
+  }
+  let args = type.typeArguments;
+  if (args == null || args.length != 1) { return null; }
+  return args[0];
+}
+
+/**
+ * The rule for a function written as the argument for a parameter of
+ * type `SendableFunction<F>`: `pool.run(() => hashFile(path))`
+ * (docs/design/concurrency.md, "Closures that cross"). A closure
+ * written there, or the name of a top-level function, stands for a
+ * `SendableFunction<F>` that holds what another instance of the
+ * program needs to build the function again. Any other function is an
+ * error, because the compiler has to see what the function captured.
+ * Only an argument is converted.
+ *
+ * `type` is the type checking gave `argument`, and `parameter` the type
+ * of the parameter it is passed for. Returns the type to check against
+ * the parameter: `parameter` when the rule applied, also when it
+ * reported an error, so that the mismatch is not reported twice, and
+ * `type` otherwise.
+ */
+export function sendableFunctionArgument(ctx: CheckerContext, argument: Expression, type: Type,
+    parameter: Type): Type {
+  let wanted = sendableFunctionTypeArgument(parameter);
+  if (wanted == null) { return type; }
+  let checked = unwrapAliases(type);
+  if (!(checked is FunctionType)) { return type; }
+  let wantedFunction = unwrapAliases(wanted);
+  // A generic function crosses as the specialization that `F` names.
+  let functionType = if (argument is Identifier) {
+    namedFunctionType(ctx, argument, checked, wantedFunction)
+  } else {
+    checked
+  };
+  if (functionType == null) {
+    ctx.error(
+        `This is a generic function, and each of its specializations crosses as a function of its own. A parameter of type '${typeToString(parameter)}' does not say which one is meant.`,
+        DiagnosticCode.TypeMismatch, argument.loc);
+    return parameter;
+  }
+  // A named function is found in the other instance by its own type.
+  let crosses = if (argument is FunctionExpression) {
+    sendableFunctionAccepts(ctx, functionType, wantedFunction)
+  } else {
+    typesEqual(functionType, wantedFunction)
+  };
+  if (!crosses || !(wantedFunction is FunctionType)) {
+    ctx.error(
+        `This function has the type '${typeToString(functionType)}', and a parameter of type '${typeToString(parameter)}' takes a function of the type '${typeToString(wantedFunction)}'. The two have to be the same type.`,
+        DiagnosticCode.TypeMismatch, argument.loc);
+    return parameter;
+  }
+  let environment = if (argument is FunctionExpression) {
+    closureEnvironment(ctx, argument)
+  } else if (argument is Identifier) {
+    namedEnvironment(ctx, argument, functionType, parameter)
+  } else {
+    ctx.error(
+        `A parameter of type '${typeToString(parameter)}' takes a closure written as the argument, or the name of a top-level function. The compiler cannot tell what the function of this expression captured.`,
+        DiagnosticCode.TypeMismatch, argument.loc);
+    new Rejected() as Environment
+  };
+  if (environment is Rejected) { return parameter; }
+  let captured = if (environment is Captured) environment.type else null;
+  ctx.model.setSendableFunction(argument,
+      new SendableFunctionSite(wantedFunction, captured, parameter));
+  return parameter;
+}
+
+/**
+ * Whether a closure of the type `type` crosses as a function of the
+ * type `wanted`. The two are the same type, or differ only in that the
+ * closure returns a refinement or a literal type of what `wanted`
+ * returns, as `() => values.length` does for a `() => i32`: such a
+ * value is held as its base type is, so the closure is one of the type
+ * `wanted` as it stands. The return type is widened as an unannotated
+ * `var`'s is (`widenVarType`).
+ */
+export function sendableFunctionAccepts(ctx: CheckerContext, type: FunctionType,
+    wanted: Type): boolean {
+  let wantedFunction = unwrapAliases(wanted);
+  if (typesEqual(type, wantedFunction)) { return true; }
+  let widened = type.withReturnType(widenVarType(ctx, type.returnType));
+  return typesEqual(widened, wantedFunction);
+}
+
+/** What `sendableFunctionArgument` found a function to capture. */
+sealed class Environment {
+  /** Nothing. */
+  case Nothing
+  /** Values of `type`: one captured variable's type, or a tuple of several. */
+  case Captured(type: Type)
+  /** The function cannot cross, and the reason is reported. */
+  case Rejected
+}
+
+/** The declaration with type parameters that `node` is written in, or null. */
+function genericDeclarationAround(ctx: CheckerContext, node: Node): Node | null {
+  var current: Node | null = node;
+  while (current != null) {
+    let generic = match (current) {
+      case FunctionExpression {typeParameters}: typeParameters != null && typeParameters.length > 0
+      case MethodDefinition {typeParameters}: typeParameters != null && typeParameters.length > 0
+      case ClassDeclaration {typeParameters}: typeParameters != null && typeParameters.length > 0
+      case MixinDeclaration {typeParameters}: typeParameters != null && typeParameters.length > 0
+      case _: false
+    };
+    if (generic) { return current; }
+    current = ctx.model.getParent(current);
+  }
+  return null;
+}
+
+/**
+ * Checks the captures of `closure`, a closure that crosses, and gives
+ * the type its captured values cross as.
+ */
+function closureEnvironment(ctx: CheckerContext, closure: FunctionExpression): Environment {
+  if (genericDeclarationAround(ctx, closure) != null) {
+    ctx.error(
+        'A closure that crosses to another instance cannot be written in a generic function or class yet. Write it in a function without type parameters, and pass that function what it needs.',
+        DiagnosticCode.TypeMismatch, closure.loc);
+    return new Rejected();
+  }
+  let info = analyzeCaptures(closure, ctx.model);
+  if (info.capturesThis) {
+    ctx.error(
+        "A closure that crosses to another instance cannot use 'this' yet. Copy what it needs to 'let' variables, and use those in the closure.",
+        DiagnosticCode.TypeMismatch, closure.loc);
+    return new Rejected();
+  }
+  let sendable = ctx.tryResolveWellKnownType(WellKnown.SendableInterface);
+  let types = new Array<Type>();
+  var rejected = false;
+  for (let variable in info.captures) {
+    if (variable.isMutable) {
+      ctx.error(
+          `A closure that crosses to another instance cannot capture '${variable.name}', which is a 'var': the other instance would get a copy, and an assignment on either side would not reach the other. Copy the value to a 'let' and capture that.`,
+          DiagnosticCode.TypeMismatch, closure.loc);
+      rejected = true;
+      continue;
+    }
+    let type = ctx.model.getBindingType(variable);
+    if (type == null) {
+      rejected = true;
+      continue;
+    }
+    if (isOwnershipWrapper(unwrapAliases(type))) {
+      ctx.error(
+          `A closure that crosses to another instance cannot capture '${variable.name}' yet, because its type '${typeToString(type)}' owns or borrows a resource.`,
+          DiagnosticCode.TypeMismatch, closure.loc);
+      rejected = true;
+      continue;
+    }
+    let obstacle = if (sendable != null) sendableObstacle(ctx, type, sendable) else null;
+    if (obstacle != null) {
+      ctx.error(
+          `A closure that crosses to another instance captures '${variable.name}', and a value of its type '${typeToString(type)}' cannot be sent: ${obstacle}`,
+          DiagnosticCode.TypeMismatch, closure.loc);
+      rejected = true;
+      continue;
+    }
+    types.push(type);
+  }
+  if (rejected) { return new Rejected(); }
+  if (types.length == 0) { return new Nothing(); }
+  if (types.length == 1) { return new Captured(types[0]); }
+  return new Captured(new TupleT(types, null, 0));
+}
+
+/**
+ * Checks that `name`, a function of the type `type` passed for
+ * `parameter`, is the name of a top-level function, which captures
+ * nothing. The function is recorded on the name as one that an id is
+ * taken of (`SemanticModel.setFunctionIdReference`): the id is what
+ * crosses.
+ */
+function namedEnvironment(ctx: CheckerContext, name: Identifier, type: FunctionType,
+    parameter: Type): Environment {
+  let target = ctx.model.resolve(name)?.resolveTarget();
+  if (target != null && target.declaration is DeclareFunction) {
+    ctx.error(
+        `'${name.name}' is declared without a body, so it cannot cross to another instance. Call it from a closure written here.`,
+        DiagnosticCode.TypeMismatch, name.loc);
+    return new Rejected();
+  }
+  if (target == null || !target.isFunctionBinding || target.isMutable ||
+      isLocalSymbol(target, ctx.model)) {
+    ctx.error(
+        `A parameter of type '${typeToString(parameter)}' takes a closure written as the argument, or the name of a top-level function. '${name.name}' is a variable, and the compiler cannot tell what the function it holds captured.`,
+        DiagnosticCode.TypeMismatch, name.loc);
+    return new Rejected();
+  }
+  if (genericDeclarationAround(ctx, name) != null) {
+    ctx.error(
+        'A function cannot be passed to another instance from a generic function or class yet. Pass it from a function without type parameters.',
+        DiagnosticCode.TypeMismatch, name.loc);
+    return new Rejected();
+  }
+  // Reachability and lowering read a generic function's specialization
+  // from the name.
+  ctx.setNodeType(name, type);
+  ctx.model.setFunctionIdReference(name, type);
+  return new Nothing();
+}

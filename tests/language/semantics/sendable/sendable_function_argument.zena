@@ -1,0 +1,92 @@
+// @mode: check
+// @compileTarget: zena-component
+// A function written as the argument for a `SendableFunction<F>`
+// parameter: a closure whose captures can be sent, or the name of a
+// top-level function. Anything else is an error where it is written.
+import { Sendable, SendableFunction } from 'zena:worker';
+
+function later<R extends Sendable>(work: SendableFunction<() => R>): void {}
+
+function each<A extends Sendable, R extends Sendable>(
+  items: Array<A>,
+  work: SendableFunction<(item: A) => R>
+): void {}
+
+function countOver(text: String, limit: i32): i32 {
+  return if (text.utf8.length > limit) 1 else 0;
+}
+
+function seven(): i32 {
+  return 7;
+}
+
+function same<T>(value: T): T {
+  return value;
+}
+
+function scale(work: SendableFunction<(value: i32) => i32>): void {}
+
+function sevenWide(): i64 {
+  return 7;
+}
+
+class Unsent {
+  var count = 0;
+}
+
+class Holder {
+  size = 3;
+
+  schedule(): void {
+    later(() => this.size); // @error: A closure that crosses to another instance cannot use 'this' yet. Copy what it needs to 'let' variables, and use those in the closure.
+    let size = this.size;
+    later(() => size);
+  }
+}
+
+function inGeneric<T extends Sendable>(value: T): void {
+  later(() => 1); // @error: A closure that crosses to another instance cannot be written in a generic function or class yet. Write it in a function without type parameters, and pass that function what it needs.
+}
+
+function passOn(work: SendableFunction<() => i32>): void {
+  later(work);
+}
+
+export function main(): i32 {
+  let text = 'some text';
+  let limit = 4;
+  later(() => countOver(text, limit));
+  later(() => 1);
+  later(seven);
+  each([1, 2, 3], (item) => item * limit);
+  each(['a', 'b'], (item) => countOver(item, limit));
+
+  var total = 0;
+  later(() => total); // @error: A closure that crosses to another instance cannot capture 'total', which is a 'var': the other instance would get a copy, and an assignment on either side would not reach the other. Copy the value to a 'let' and capture that.
+
+  // A closure cannot reach a `var` through another closure either: the
+  // closure it calls is a captured value, and a function is not Sendable.
+  let bump = () => {
+    total += 1;
+    return total;
+  };
+  later(() => bump()); // @error: A closure that crosses to another instance captures 'bump', and a value of its type '() => i32' cannot be sent: '() => i32' is a function
+
+  let unsent = new Unsent();
+  later(() => unsent.count); // @error: A closure that crosses to another instance captures 'unsent', and a value of its type 'Unsent' cannot be sent
+
+  let stored = () => countOver(text, limit);
+  later(stored); // @error: A parameter of type 'SendableFunction<() => i32>' takes a closure written as the argument, or the name of a top-level function. 'stored' is a variable, and the compiler cannot tell what the function it holds captured.
+
+  let kept: SendableFunction<() => i32> = () => 1; // @error: Type mismatch
+
+  // A closure's result widens as the value of a `var` does: the length
+  // is a refinement of `i32`.
+  passOn(() => text.utf8.length);
+  // A generic function crosses as the specialization the parameter's
+  // type names.
+  scale(same);
+  passOn(sevenWide); // @error: This function has the type '() => i64', and a parameter of type 'SendableFunction<() => i32>' takes a function of the type '() => i32'. The two have to be the same type.
+  passOn(() => text); // @error: This function has the type '() => String', and a parameter of type 'SendableFunction<() => i32>' takes a function of the type '() => i32'. The two have to be the same type.
+  return 0;
+}

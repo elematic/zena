@@ -41,7 +41,7 @@ import {
   Node, Parameter, decoratorStringArg, hasTransparentDecorator, AsExpression, IsExpression, MatchExpression, RecordLiteral, ClassPattern, MatchCase, LetPatternCondition, AsPattern, AssignmentPattern, BindingPattern, LogicalPattern, TuplePattern, ArrayPattern, RestPattern, RecordPattern, AccessorDeclaration, SetterInfo, BinaryExpression, LiteralPattern, NewExpression, MethodDefinition, SymbolPropertyName, RangeExpression, ArrayLiteral, MapLiteral, TupleLiteral, Expression, TemplateElement, TaggedTemplateExpression, NodeLiteral, DecoratedExpression, ForInStatement, MemberExpression, AwaitExpression, IndexExpression, AssignmentExpression, Identifier, CallExpression, VariableDeclaration, FunctionDeclaration, ModuleAccessorDeclaration, Pattern, ImportDeclaration, DeclareFunction, ImportSpecifier, IdentifierPattern, FunctionExpression, MixinDeclaration, ClassDeclaration, Module, NumberLiteral, ThrowExpression, TryExpression, ContractClause, contractFailureMessage, ShieldedStatement, StringLiteral, SuperInitializer, TemplateLiteral, TemplateLiteralTypeAnnotation, UnaryExpression,
 } from '../../ast.zena';
 import {
-  WasmStruct, WasmField, WasmGlobal, WasmFunction, WasmSignature, RecordDispatchInfo, TypeTestSite, isWasmConstGlobalInit, singletonClassOfConstNew, MessageOpenUse, MessageRole,
+  WasmStruct, WasmField, WasmGlobal, WasmFunction, WasmSignature, RecordDispatchInfo, TypeTestSite, isWasmConstGlobalInit, singletonClassOfConstNew, MessageOpenUse, MessageRole, asWasmSignature,
 } from '../wasm-module.zena';
 import {
   ValType, ValTypeVoid, ValTypeRefNull, ValTypeAnyRef, ValTypeEqRef, ValTypeStructRef, ValTypeRef, ValTypeI32, ValTypeI64, ValTypeF32, ValTypeF64, ValTypeExternRef, ValTypeRefExtern, isRefValType,
@@ -49,7 +49,7 @@ import {
 import { SymbolId, Symbol, noSymbolId } from '../../scope/symbol.zena';
 import { symbolIdPart, nodeIdPart } from '../../name-ids.zena';
 import {
-  getClassKey, getClassMethodKey, getInterfaceKey, getClassInterfaceKey, getMixinKeyFromSymbol, getSpecializedFunctionKey, getSpecializedFunctionKeyName, getSpecializedName, overloadSlotName, getFunctionValueWrapperKey, functionIdWrapperKey, getStaticMethodWrapperKeyName, getOverloadedFunctionKey, getSignatureKey, collectMixinMembers, mixinScopeOfNode, MixinKey, isConcrete, ExportKey, ExportGlobalKey, getTypeUniqueKey, templateConvertHelperName, containsErasedType, pendingSomeTuple, pendingNoneTuple, parseBigIntLiteralLimbs, bigIntLiteralCacheKey, unwrapAliases, setStringClassSpecializationKey, holdsAnyInterfaceValue,
+  getClassKey, getClassMethodKey, getInterfaceKey, getClassInterfaceKey, getMixinKeyFromSymbol, getSpecializedFunctionKey, getSpecializedFunctionKeyName, getSpecializedName, overloadSlotName, getFunctionValueWrapperKey, functionIdWrapperKey, sendableClosureFunction, sendableFunctionFunction, sendableConverterKey, getStaticMethodWrapperKeyName, getOverloadedFunctionKey, getSignatureKey, collectMixinMembers, mixinScopeOfNode, MixinKey, isConcrete, ExportKey, ExportGlobalKey, getTypeUniqueKey, templateConvertHelperName, containsErasedType, pendingSomeTuple, pendingNoneTuple, parseBigIntLiteralLimbs, bigIntLiteralCacheKey, unwrapAliases, setStringClassSpecializationKey, holdsAnyInterfaceValue,
 } from '../codegen-utils.zena';
 import {
   allClassMembers, typeToValType, typeToStorageValType, mapReturnTypeToWasmResults, mapParamTypeToWasmParams, substituteTypeParamsInCodegen, getClosureStruct, getClassTypeParameters, getInterfaceTypeParameters, substituteTypeParamsInClassContext, eraseTypeParameters, findImplementedWellKnownInterface, findImplementedInterfaceType, findExtendedWellKnownInterface, recordWasmFields, recordsShareLayout, sortedOptionalNames, asyncIteratorPendingFuture, getNonNullableType, boxedRecordWithFields, InlineLayout, inlineLayoutOf, boxedTupleUnionLayout, isTupleOrTupleUnion, unwrapExtensionForEq, unwrapExtensionType, classCanBeHeldIn,
@@ -4651,6 +4651,17 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       }
     }
 
+    // A function handed to another instance. A closure's maker and
+    // number are registered with the closure (`noteSendableClosure`).
+    for (let sendable in summary.sendableFunctions) {
+      let functionType = resolveType(sendable.functionType);
+      let {environment} = sendable;
+      if (functionType is FunctionType) {
+        this.noteSendableConverter(functionType,
+            if (environment != null) resolveType(environment) else null, model);
+      }
+    }
+
     // 17. Argument/result explosion hints and call/new metadata (O(|calls|), no tree walk).
     for (let callNode in summary.callSiteNodes) {
       this.#noteMethodCall(callNode, model, resolveType);
@@ -6020,6 +6031,10 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     if (model.getFunctionIdReference(ident) != null) {
       this.#numberFunction(ident, model, nodeType);
     }
+    // The name of a function handed to another instance.
+    if (model.getSendableFunction(ident) != null) {
+      this.noteSendableConverter(nodeType, null, model);
+    }
   }
 
   /**
@@ -6043,6 +6058,92 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       }
     }
     throw new Error(`no function value was registered for '${ident.name}', which a function id is taken of`);
+  }
+
+  /**
+   * Reaches the function of the standard library that makes the
+   * `SendableFunction<F>` of a function handed to another instance:
+   * of a function of the type `functionType` whose captured values
+   * cross as `environment`, which is null for a function that captured
+   * nothing. The specialization is kept where lowering finds it
+   * (`WasmModule.sendableConverters`).
+   */
+  noteSendableConverter(functionType: FunctionType, environment: Type | null,
+      model: SemanticModel): void {
+    if (!isConcrete(functionType) || (environment != null && !isConcrete(environment))) {
+      // A walk of a generic body under its own type parameters.
+      return;
+    }
+    let wasm = this.pass.wasm;
+    let key = sendableConverterKey(functionType, environment);
+    if (let (true, existing) = wasm.sendableConverters.get(key)) {
+      this.pass.markFunctionReached(existing);
+      return;
+    }
+    let name = if (environment != null) sendableClosureFunction else sendableFunctionFunction;
+    let declared = this.#findStdlibFunction(messageLibrary, name);
+    if (declared == null) {
+      throw new Error(`No file of standard library '${messageLibrary}' declares '${name}'`);
+    }
+    let (generic, _) = declared;
+    this.pass.typeLowerer.discoverType(functionType, model);
+    let typeArguments = new Array<Type>();
+    if (environment != null) {
+      this.pass.typeLowerer.discoverType(environment, model);
+      typeArguments.push(environment);
+    }
+    typeArguments.push(functionType);
+    wasm.sendableConverters[key] =
+        this.pass.specializer.instantiateGenericFunction(generic.id, typeArguments, null);
+  }
+
+  /**
+   * Registers what a closure handed to another instance needs
+   * (`SemanticModel.getSendableFunction`), beside its function
+   * `closure`: `functionType` is the closure's type and `environment`
+   * the type its captured values cross as, null for none.
+   *
+   * A closure that captured nothing is found in the other instance by
+   * its own function's number, as a named function is by its
+   * wrapper's. A closure with captures gets a maker, a function of the
+   * captured values that makes the closure
+   * (`WasmFunction.sendableMaker`), and the maker gets the number.
+   */
+  noteSendableClosure(closure: WasmFunction, functionType: FunctionType,
+      environment: Type | null, model: SemanticModel): void {
+    let wasm = this.pass.wasm;
+    this.pass.typeLowerer.discoverType(functionType, model);
+    let held = getClosureStruct(wasm, functionType);
+    if (asWasmSignature(held.fields[0].type) !== closure.signature) {
+      // The checker lets a closure cross as a type it is held as
+      // (`sendableFunctionAccepts`).
+      throw new Error(`The closure '${closure.name ?? ''}' is not held as a function of the type it crosses as`);
+    }
+    this.pass.reachablyNamedClosures.add(held);
+    this.noteSendableConverter(functionType, environment, model);
+    if (environment == null) {
+      wasm.addNumberedFunction(closure, functionType);
+      return;
+    }
+    if (closure.sendableMaker != null) {
+      return;
+    }
+    this.pass.typeLowerer.discoverType(environment, model);
+    let makerType = new FunctionType(growable<Type>([environment]), functionType);
+    this.pass.typeLowerer.discoverType(makerType, model);
+    let params = growable<ValType>([new ValTypeStructRef()]);
+    mapParamTypeToWasmParams(wasm, environment, params);
+    let returns = new Array<ValType>();
+    mapReturnTypeToWasmResults(wasm, functionType, returns);
+    let maker = new WasmFunction(wasm.getSignature(params, returns), null, model);
+    maker.name = `${closure.name ?? 'closure'}_sendable_maker`;
+    maker.sendableMakerFor = closure;
+    maker.isReferenceTaken = true;
+    closure.sendableMaker = maker;
+    wasm.addFunction(maker);
+    this.pass.markFunctionReached(maker);
+    wasm.addNumberedFunction(maker, makerType);
+    this.pass.reachablyNamedClosures.add(getClosureStruct(wasm, makerType));
   }
 
   registerWrapper(keyName: String, ft: FunctionType, targetWasmFunc: WasmFunction, model: SemanticModel): void {

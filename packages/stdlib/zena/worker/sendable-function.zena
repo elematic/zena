@@ -1,0 +1,146 @@
+/**
+ * Functions that cross to another instance of the program, with the
+ * values they captured (docs/design/concurrency.md, "Closures that
+ * cross").
+ *
+ * A function becomes a `SendableFunction<F>` where it is written as the
+ * argument for a parameter of that type:
+ *
+ * ```zena
+ * function later(work: SendableFunction<() => i32>): void { ... }
+ *
+ * let limit = 4096;
+ * later(() => countLinesOver(path, limit));
+ * later(countAll);
+ * ```
+ *
+ * The first argument is a closure, and the second the name of a
+ * top-level function. A function that captured nothing crosses as its
+ * function id, and the compiler calls `$sendableFunction` with the id.
+ * For a closure that captured values, the compiler makes a function
+ * that builds the closure again, here called its maker. The maker
+ * takes the captured values, as one tuple when there are several, and
+ * the compiler calls `$sendableClosure` with the maker's id and those
+ * values.
+ */
+
+import {Sendable} from 'zena:core';
+import {FunctionId, functionHeldAs, functionId, functionOf} from './function-id.zena';
+import {MessageReader, MessageWriter, decode, encode} from './message.zena';
+
+/**
+ * `rebuildClosure<E, F>` as a function type. `E` is in it only as the
+ * type of a function id, which is a number, so the values of every
+ * specialization for one `F` are held the same way: as a
+ * `HeldRebuilder<F>`'s.
+ */
+type ClosureRebuilder<E extends Sendable, F> = (
+  make: FunctionId<(captured: E) => F>,
+  message: MessageReader
+) => F;
+
+/** `rebuildFunction<F>` as a function type, held as `ClosureRebuilder<E, F>` is. */
+type FunctionRebuilder<F> = (id: FunctionId<F>, message: MessageReader) => F;
+
+/**
+ * What a reader calls a `rebuildClosure<E, F>` or a `rebuildFunction<F>`
+ * as, whatever `E` is.
+ */
+type HeldRebuilder<F> = (id: i32, message: MessageReader) => F;
+
+/**
+ * Reads the captured values of a closure from `message` and builds the
+ * closure again with its maker. A reader cannot do this itself,
+ * because it does not know the type of the captured values.
+ */
+function rebuildClosure<E extends Sendable, F>(
+  make: FunctionId<(captured: E) => F>,
+  message: MessageReader
+) {
+  return functionOf(make)(decode<E>(message));
+}
+
+/**
+ * `rebuildClosure` for a function that captured nothing: the function
+ * with the id `id`. It reads nothing from `message`.
+ */
+function rebuildFunction<F>(id: FunctionId<F>, message: MessageReader): F {
+  return functionOf(id);
+}
+
+/** Names the constructor of `SendableFunction`, which only this file calls. */
+symbol made;
+
+/**
+ * A function of type `F` that can be sent to another instance of the
+ * program. A program gets one by writing a closure, or the name of a
+ * top-level function, as the argument for a parameter of this type.
+ *
+ * It is not a `Sendable` value: a function that has such a parameter
+ * writes it to a message of its own with `writeTo`, and the other
+ * instance reads the function with `readSendableFunction`.
+ */
+export final class SendableFunction<F> {
+  /** The number of the `rebuildClosure` or `rebuildFunction` for this function. */
+  #rebuilder: i32;
+
+  /** The number of the function, or of its maker when it captured values. */
+  #id: i32;
+
+  /** Writes the captured values. Null when the function captured nothing. */
+  #captured: ((message: MessageWriter) => void) | null;
+
+  new [made](this.#rebuilder, this.#id, this.#captured);
+
+  /**
+   * Writes the function to `message`: two numbers, and then the values
+   * it captured, which are copied as they are now.
+   */
+  writeTo(message: MessageWriter): void {
+    message.writeI32(this.#rebuilder);
+    message.writeI32(this.#id);
+    let captured = this.#captured;
+    if (captured != null) {
+      captured(message);
+    }
+  }
+}
+
+/**
+ * Reads a function that `SendableFunction<F>.writeTo` wrote. `F` has to
+ * be the type the function was written as.
+ */
+export function readSendableFunction<F>(message: MessageReader): F {
+  let rebuilder = message.readI32();
+  let id = message.readI32();
+  return functionHeldAs<HeldRebuilder<F>>(rebuilder)(id, message);
+}
+
+/**
+ * The `SendableFunction` of a closure that captured `captured`, whose
+ * maker has the id `make`. The compiler calls this where a closure is
+ * written as the argument for a `SendableFunction<F>` parameter.
+ */
+export function $sendableClosure<E extends Sendable, F>(
+  make: FunctionId<(captured: E) => F>,
+  captured: E
+): SendableFunction<F> {
+  let rebuilder = functionId<ClosureRebuilder<E, F>>(rebuildClosure);
+  return new SendableFunction<F>.[made](
+    rebuilder as i32,
+    make as i32,
+    (message) => encode<E>(message, captured)
+  );
+}
+
+/**
+ * The `SendableFunction` of the function with the id `id`, which
+ * captured nothing: a top-level function, or a closure that uses no
+ * variable from around it. The compiler calls this where such a
+ * function is written as the argument for a `SendableFunction<F>`
+ * parameter.
+ */
+export function $sendableFunction<F>(id: FunctionId<F>): SendableFunction<F> {
+  let rebuilder = functionId<FunctionRebuilder<F>>(rebuildFunction);
+  return new SendableFunction<F>.[made](rebuilder as i32, id as i32, null);
+}
