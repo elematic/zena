@@ -71,7 +71,7 @@ import {
 } from '../reachability/context.zena';
 import {
   containsErasedType, getClassKey, getClassMethodKey, getSpecializedFunctionKey,
-  getSpecializedName, isConcrete, unwrapAliases,
+  getSpecializedFunctionKeyName, getSpecializedName, isConcrete, unwrapAliases,
 } from '../codegen-utils.zena';
 import { growable } from 'zena:core';
 
@@ -121,8 +121,8 @@ function methodKey(target: String) {
 }
 
 /**
- * The candidate key of the specialization of a generic function named
- * `specName` (its `WasmFunction.name`).
+ * The candidate key of the specialization of a generic function that
+ * `specName` stands for (`getSpecializedFunctionKeyName`).
  */
 function specKey(specName: String) {
   return `s${specName}`;
@@ -168,12 +168,8 @@ function functionCallKey(dc: DemandContext, callee: Identifier,
     }
     args.push(arg);
   }
-  if (let (true, spec) = dc.wasm.specializedFunctions.get(
-      getSpecializedFunctionKey(target.name, args))) {
-    let name = spec.name;
-    if (name != null) {
-      return specKey(name as String);
-    }
+  if (dc.wasm.specializedFunctions.has(getSpecializedFunctionKey(target.id, args))) {
+    return specKey(getSpecializedFunctionKeyName(target.id, args));
   }
   return null;
 }
@@ -259,8 +255,8 @@ final class Candidate {
   /** A constructor's method name: `<constructor>` or `<constructor>.name`. */
   var ctorMethod: String = '<constructor>';
   /**
-   * A generic function's specialization's name (`specKey`); null
-   * otherwise.
+   * What stands for a generic function's specialization in a key
+   * (`getSpecializedFunctionKeyName`); null otherwise.
    */
   var specName: String | null = null;
   new(this.f, this.self, this.ctorKey, this.dispatches, this.forwards,
@@ -1440,11 +1436,11 @@ function candidateFor(wasm: WasmModule, pass: ReachabilityAnalysis,
     return null;
   }
   // The function every call resolves to: a specialization is registered
-  // by name and type arguments, as lowering looks it up.
+  // by symbol and type arguments, as lowering looks it up.
   var registered: WasmFunction | null = null;
   if (spec) {
     if (let (true, sf) = wasm.specializedFunctions.get(
-        getSpecializedFunctionKey(self.name, typeArgs as Array<Type>))) {
+        getSpecializedFunctionKey(self.id, typeArgs as Array<Type>))) {
       registered = sf;
     }
   } else if (let (true, mf) = wasm.functionMap.get(self.id)) {
@@ -1473,7 +1469,7 @@ function candidateFor(wasm: WasmModule, pass: ReachabilityAnalysis,
   let c = classifyParams(new DemandContext(wasm, pass, f), f, fn, fn.params,
       roots, self, null, null, result, returns);
   if (c != null && spec) {
-    c.specName = f.name;
+    c.specName = getSpecializedFunctionKeyName(self.id, typeArgs as Array<Type>);
   }
   return c;
 }

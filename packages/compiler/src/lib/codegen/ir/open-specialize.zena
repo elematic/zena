@@ -43,7 +43,8 @@ import {
   getClassKey, getClassMethodKey, getClassPrivateFieldKey,
   getClosureSpecializationKey, getFunctionValueWrapperKey,
   getInterfaceConstructorBaseName, getInterfaceKey, getOverloadedFunctionKey,
-  getSpecializedFunctionKey, getSpecializedName, getStaticMethodWrapperKeyName,
+  getSpecializedConstructorKey, getSpecializedFunctionKey, getSpecializedFunctionKeyName,
+  getSpecializedName, getStaticMethodWrapperKeyName,
   getTypeKeyForSpecialization, isPresentWordName, mixinScopeOfNode,
   parseFloatLiteral, parseI32WithHex, parseI64OrU64Literal,
   pendingSomeTuple, presentWordCount, presentWordName, unwrapAliases,
@@ -1745,7 +1746,7 @@ function emitConcreteInst(
       var target: WasmFunction | null = null;
       if (ref.typeArgs != null && ref.typeArgs.length > 0) {
         let subTargs = subTypeArgs(wasm, func, ref.typeArgs);
-        let specKey = getSpecializedFunctionKey(ref.name, subTargs);
+        let specKey = getSpecializedFunctionKey(ref.symbolId, subTargs);
         target = if (let (true, f) = wasm.specializedFunctions.get(specKey)) f else null;
       } else {
         if (ref.chosenOverload != null) {
@@ -1832,7 +1833,7 @@ function emitConcreteInst(
       let it = subInterface(wasm, func, ref.interfaceType);
       let baseName = getInterfaceConstructorBaseName(it, ref.ctorName);
       let typeArgs = it.typeArguments ?? new Array<Type>();
-      let specKey = getSpecializedFunctionKey(baseName, typeArgs);
+      let specKey = getSpecializedConstructorKey(baseName, typeArgs);
       let target = if (let (true, f) = wasm.specializedFunctions.get(specKey)) f else null;
       if (target == null) {
         throw new ZirUnsupported(`open-specialize: interface constructor '${baseName}' missing`);
@@ -3035,7 +3036,7 @@ function emitConcreteInst(
     if (ref is OpenRefFuncValue) {
       let fnT = subType(wasm, func, ref.fnType) as FunctionType;
       let keyName = if (ref.typeArgs != null && ref.typeArgs.length > 0) {
-        getSpecializedName(ref.name, subTypeArgs(wasm, func, ref.typeArgs))
+        getSpecializedFunctionKeyName(ref.symbolId, subTypeArgs(wasm, func, ref.typeArgs))
       } else {
         i32ToString(ref.symbolId as i32)
       };
