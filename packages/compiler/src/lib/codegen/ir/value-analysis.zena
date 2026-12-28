@@ -13,16 +13,13 @@
  */
 import {HashMap, HashSet} from 'zena:collections';
 import {
-  AccessorSignature,
   BooleanLiteral,
-  MethodSignature,
   NodeId,
   NumberLiteral,
 } from '../../ast.zena';
 import {
   IrBody,
   IrClauseCheck,
-  IrInterfaceCallSite,
   IrOp,
   IrRefField,
   IrRefFunc,
@@ -292,25 +289,12 @@ export final class FunctionEffects {
           eff.getterField = fieldOf(body, gRead);
         }
       }
-      let sites = if (body.sources != null) new OpenSites(body) else null;
       let returns = blocksThatReturn(body);
       for (var b = 0; b < body.blocks.length; b += 1) {
         if (!returns[b]) {
           continue;
         }
         for (let inst in body.blocks[b].insts) {
-          if (sites != null) {
-            let sk = sites.kinds[inst];
-            if (sk != 0) {
-              if (sk == 1) {
-                eff.readsUnknown = true;
-              } else {
-                eff.writesUnknown = true;
-                eff.readsUnknown = true;
-              }
-              continue;
-            }
-          }
           let op = body.op(inst);
           if (op == IrOp.struct_set) {
             let field = fieldOf(body, inst);
@@ -468,75 +452,6 @@ export final class FunctionEffects {
   indexOf(func: WasmFunction): i32 {
     return this.#indexByFunc.get(func) ?? -1;
   }
-}
-
-// ---------------------------------------------------------------------------
-// Open-site markings (only populated when `body.sources != null`, i.e. verifier)
-// ---------------------------------------------------------------------------
-
-final class OpenSites {
-  /** `0 = None`, `1 = Read`, `2 = Write`, `3 = Call`. */
-  kinds: FixedArray<i32>;
-
-  new(body: IrBody) : kinds = new FixedArray<i32>(body.instCount(), 0) {
-    let sources = body.sources;
-    if (sources != null) {
-      for (let site in sources.members) {
-        this.#mark(site.first, site.last, if (site.isWrite) 2 else 1);
-      }
-      for (let site in sources.calls) {
-        this.#mark(site.first, site.last, 3);
-      }
-      for (let site in sources.recordReads) {
-        this.#mark(site.first, site.last, 1);
-      }
-      for (let site in sources.equalities) {
-        this.#mark(site.first, site.last, 1);
-      }
-      for (let site in sources.typeTests) {
-        this.#mark(site.first, site.last, 1);
-      }
-      for (let site in sources.interfaceCalls) {
-        this.#mark(
-          site.first,
-          site.last,
-          if (interfaceCallIsReadOnly(site)) 1 else 3,
-        );
-      }
-    }
-    let count = body.instCount();
-    for (var inst = 0; inst < count; inst += 1) {
-      let op = body.op(inst);
-      if (op == IrOp.open_eq || op == IrOp.open_type_test || op == IrOp.open_type_cast ||
-          op == IrOp.open_member_get) {
-        this.kinds[inst] = 1;
-      } else if (op == IrOp.open_member_set) {
-        this.kinds[inst] = 2;
-      } else if (op == IrOp.open_method_call || op == IrOp.open_ret_method_call) {
-        this.kinds[inst] = 3;
-      }
-    }
-  }
-
-  #mark(first: i32, last: i32, kind: i32): void {
-    let n = this.kinds.length;
-    for (var inst = first; inst <= last && inst < n; inst += 1) {
-      if (inst >= 0) {
-        this.kinds[inst] = kind;
-      }
-    }
-  }
-}
-
-function interfaceCallIsReadOnly(site: IrInterfaceCallSite): boolean {
-  let decl = site.declaration;
-  if (decl is MethodSignature) {
-    return decl.isReadonly;
-  }
-  if (decl is AccessorSignature) {
-    return site.key.startsWith('get#') && !decl.isMutating;
-  }
-  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -805,7 +720,6 @@ final class ConcreteIrView implements ValueIrView {
   #body: IrBody;
   #reg: ConcreteIrRegistry;
   #data: ValueIrData;
-  #sites: OpenSites | null;
   var #clausesCache: GrowableArray<ValueClauseRecord> | null = null;
   var #clausesBuilt = false;
   var #oldsCache: GrowableArray<ValueOldRange> | null = null;
@@ -815,8 +729,7 @@ final class ConcreteIrView implements ValueIrView {
     : #body = body,
       #data = new ValueIrData(
         body.blocks, body.opcode, body.a, body.b, body.extra, body.instBlock, body.constI64,
-      ),
-      #sites = if (body.sources != null) new OpenSites(body) else null {}
+      ) {}
 
   data: ValueIrData { get { return this.#data; } }
   hasSources: boolean { get { return this.#body.sources != null; } }
@@ -829,9 +742,8 @@ final class ConcreteIrView implements ValueIrView {
     return isRefCastOp(op);
   }
 
-  openSiteKind(inst: i32): i32 {
-    let sites = this.#sites;
-    return if (sites != null) sites.kinds[inst] else 0;
+  openSiteKind(_inst: i32): i32 {
+    return 0;
   }
 
   constGlobalValue(inst: i32): inline (true, i64) | (false, _) {

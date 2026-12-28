@@ -1,6 +1,6 @@
 # Open ZIR and the Two-Phase Lowering Pipeline
 
-Status: **Implemented through pre-reachability Open ZIR lowering, specialization, RTA summaries, borrow/move flow checks, drop-plan lowering, and unified per-`SemanticModel` check-time caching; legacy AST lowerer removed.** Direct Open ZIR verification and `.zir` disk caching remain follow-up work. This document specifies how
+Status: **Implemented through pre-reachability Open ZIR lowering, SSA variable promotion, specialization, RTA summaries, borrow/move flow checks, drop-plan lowering, purity/effect analysis, value analysis, and direct Open ZIR verification; legacy AST lowerer, concrete verification pipeline, open-world stand-ins, and `ClassFlow` removed.** Per-file `.zir` disk caching and moving `explodeRecordParameters` onto Open ZIR remain follow-up work. This document specifies how
 Zena moves from reachability-first concrete ZIR lowering to pre-reachability
 **open ZIR** lowering and whole-program **concretization**, as outlined in
 [checks-and-proofs.md](./checks-and-proofs.md#compiler-pipeline-overview) and
@@ -281,19 +281,24 @@ direct concrete lowering:
 4. Move `explodeRecordParameters` (`explode.zena`) to run after concretization
    (or from open ZIR summaries) and retire the old concrete AST lowerer.
 
-## Stage 4: Open-ZIR flow checks, RTA from Open ZIR, and `.zir` caching
+## Stage 4: Open-ZIR flow checks, RTA from Open ZIR, Open-ZIR verification, and `.zir` caching
 
-Status: **Partially implemented.** Open-ZIR borrow-across-suspension and
-use-after-move flow checks (`open-flow.zena`), Open-ZIR drop-plan lowering
-(`analyzeOpenDropPlan` + conditional drop flags in `open-lower.zena`, retiring
-AST drop-interval, edge-drop, and exit-drop tracking), Open-ZIR RTA dependency
-summaries (`open-summary.zena`), unified per-`SemanticModel`
-check-time/RTA/codegen caching (`open-cache.zena`), and the binary `.zir` codec
+Status: **Mostly implemented.** Open-ZIR SSA variable promotion
+(`open-promote-vars.zena`), borrow-across-suspension and use-after-move flow
+checks (`open-flow.zena`), drop-plan lowering (`analyzeOpenDropPlan` +
+conditional drop flags in `open-lower.zena`), RTA dependency summaries
+(`open-summary.zena`), unified per-`SemanticModel` check-time/RTA/codegen
+caching (`open-cache.zena`), pre-reachability program collection and read/write
+effect & purity analysis (`open-program.zena`, `open-writes.zena`,
+`open-effects.zena`), Open-ZIR value analysis (`open-value-analysis.zena`),
+direct Open-ZIR verification (`packages/verifier`, `zena check --verify`,
+`zena build --verify`, retiring `verification.zena`, `open-world.zena`
+stand-ins, `client-edge.zena`, and `ClassFlow`), and the binary `.zir` codec
 (`open-codec.zena`) have shipped. Remaining work:
 
-1. **Pre-reachability verification and value analysis.** Run intra-package
-   read/write summaries, `ValueAnalysis`, and `packages/verifier` directly on
-   open ZIR without constructing a `WasmModule`.
+1. **Argument explosion on Open ZIR.** Move `explodeRecordParameters`
+   (`explode.zena`) off AST inspection onto Open ZIR summaries (removing the
+   last pre-lowering AST pass).
 2. **Per-file `.zir` disk cache.** Persist per-library open ZIR artifacts
    keyed on `(source hash, ZIR format version, compiler version, dependency
 interface hashes)` per

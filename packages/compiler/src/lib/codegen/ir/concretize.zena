@@ -15,7 +15,7 @@ import { ClassCodegenInfo, WasmFunction, WasmModule } from '../wasm-module.zena'
 import { IrBuilder } from './builder.zena';
 import { concretizeClassEquality } from './equality.zena';
 import {
-  IrBody, IrCallSite, IrClauseCheck, IrOp, IrRefField, IrRefFunc,
+  IrBody, IrOp, IrRefField, IrRefFunc,
   IrRefOpenClass, IrRefOpenMember, IrRefOpenMethod, IrRefOpenTypeTest,
   isOpenOp,
 } from './ir.zena';
@@ -187,21 +187,6 @@ function expandOpenInst(
   let openA = body.a[openInst];
   let openResVt = body.resultType(openInst);
 
-  // Determine enclosing clause check (if any) before mutating `body`, so
-  // expanded instructions inherit clause membership for the verifier.
-  var enclosingClause: IrClauseCheck | null = null;
-  if (sources != null) {
-    for (let rec in sources.clauses) {
-      if (openInst >= rec.first && openInst <= rec.check) {
-        if (enclosingClause == null ||
-            (rec.first >= enclosingClause.first &&
-             rec.check <= enclosingClause.check)) {
-          enclosingClause = rec;
-        }
-      }
-    }
-  }
-
   let blk = body.blocks[bi];
   // Save the suffix of `blk` after `pos` and truncate `blk` to prepare for
   // emitting directly into `blk`.
@@ -230,7 +215,6 @@ function expandOpenInst(
 
   var resultVal = -1;
   var isMultiCall = false;
-  var consumedSuffix = 0;
 
   if (op == IrOp.open_eq) {
     let ct = (openRef as IrRefOpenClass).classType;
@@ -321,49 +305,12 @@ function expandOpenInst(
       if (isTail) {
         let slot = cx.vtableSlotCallee(callArgs[0], classInfo, ref.slotName, sig);
         resultVal = b.retCallRef(slot, callArgs);
-        if (sources != null) {
-          let decl = method.node ?? wasm.classMemberDeclaration(ref.classType, ref.key);
-          sources.calls.push(new IrCallSite(
-            ref.access ?? openNode, ref.key, method, decl, ref.classType,
-            origArgs, new Array<i32>(), firstNewInst, body.opcode.length - 1,
-          ));
-        }
       } else if (isMultiCall) {
         let slot = cx.vtableSlotCallee(callArgs[0], classInfo, ref.slotName, sig);
-        if (sources != null) {
-          let newProjs = b.callRefMulti(slot, callArgs, sig.returns);
-          // Replace the existing `mv_get` projections at the start of `suffix`.
-          while (consumedSuffix < suffix.length && consumedSuffix < newProjs.length &&
-                 body.op(suffix[consumedSuffix]) == IrOp.mv_get &&
-                 body.a[suffix[consumedSuffix]] == openInst) {
-            let oldProj = suffix[consumedSuffix];
-            repl[oldProj] = newProjs[consumedSuffix];
-            body.opcode[oldProj] = IrOp.nop as i32;
-            body.typeId[oldProj] = -1;
-            body.a[oldProj] = -1;
-            body.b[oldProj] = -1;
-            consumedSuffix += 1;
-          }
-          let decl = method.node ?? wasm.classMemberDeclaration(ref.classType, ref.key);
-          sources.calls.push(new IrCallSite(
-            ref.access ?? openNode, ref.key, method, decl, ref.classType,
-            origArgs, newProjs, firstNewInst, body.opcode.length - 1,
-          ));
-          resultVal = -1;
-        } else {
-          resultVal = b.callRef(slot, callArgs, null);
-        }
+        resultVal = b.callRef(slot, callArgs, null);
       } else {
         let retVt = if (sig.returns.length == 1) sig.returns[0] else null;
         resultVal = cx.lowerVtableCall(callArgs[0], classInfo, ref.slotName, sig, callArgs, retVt);
-        if (sources != null) {
-          let results = if (retVt != null) growable<i32>([resultVal]) else new Array<i32>();
-          let decl = method.node ?? wasm.classMemberDeclaration(ref.classType, ref.key);
-          sources.calls.push(new IrCallSite(
-            ref.access ?? openNode, ref.key, method, decl, ref.classType,
-            origArgs, results, firstNewInst, body.opcode.length - 1,
-          ));
-        }
       }
     } else if (isTail) {
       resultVal = b.retCall(b.addRef(new IrRefFunc(method)), callArgs);
@@ -380,7 +327,7 @@ function expandOpenInst(
   // one instruction in block `bi` and returned that instruction, fold it back
   // into `openInst` so `openInst` keeps its exact SSA id and zero uses need
   // rewriting.
-  if (expExit == bi && consumedSuffix == 0 && lastNewInst == firstNewInst &&
+  if (expExit == bi && lastNewInst == firstNewInst &&
       resultVal == firstNewInst && blk.insts.length == targetLen + 1 &&
       blk.insts[targetLen] == firstNewInst) {
     body.opcode[openInst] = body.opcode[firstNewInst];
@@ -405,28 +352,11 @@ function expandOpenInst(
     return if (isOpenOp(body.op(openInst))) pos else pos + 1;
   }
 
-  // Record expanded instruction ids for any enclosing clause check.
-  if (sources != null && enclosingClause != null && lastNewInst >= firstNewInst) {
-    var map = sources.expandedClauseInsts;
-    if (map == null) {
-      map = new HashMap<i32, IrClauseCheck>();
-      sources.expandedClauseInsts = map;
-    }
-    var ni = firstNewInst;
-    while (ni <= lastNewInst) {
-      map[ni] = enclosingClause;
-      ni += 1;
-    }
-  }
-
   let exitBlock = body.blocks[expExit];
   let exitPrefixLen = exitBlock.insts.length;
-  var idx = consumedSuffix;
-  while (idx < suffix.length) {
-    let inst = suffix[idx];
+  for (let inst in suffix) {
     exitBlock.insts.push(inst);
     body.instBlock[inst] = expExit;
-    idx += 1;
   }
 
   if (resultVal >= 0 && (openResVt != null || isMultiCall)) {
@@ -436,7 +366,7 @@ function expandOpenInst(
   // Update `IrSources` block/position metadata for any clause or `old(e)`
   // recorded after `pos` in block `bi`.
   if (sources != null) {
-    let suffixBase = pos + 1 + consumedSuffix;
+    let suffixBase = pos + 1;
     for (let rec in sources.clauses) {
       if (rec.entryBlock == bi && rec.entryPos >= suffixBase) {
         rec.entryBlock = expExit;
@@ -621,32 +551,6 @@ function rewriteUses(body: IrBody, repl: HashMap<i32, i32>): void {
   }
   for (let old in sources.olds) {
     old.value = resolveRepl(old.value, repl);
-  }
-  for (let site in sources.members) {
-    site.receiver = resolveRepl(site.receiver, repl);
-    if (site.value >= 0) { site.value = resolveRepl(site.value, repl); }
-    if (site.result >= 0) { site.result = resolveRepl(site.result, repl); }
-  }
-  for (let site in sources.calls) {
-    for (var i = 0; i < site.args.length; i += 1) {
-      site.args[i] = resolveRepl(site.args[i], repl);
-    }
-    for (var i = 0; i < site.results.length; i += 1) {
-      site.results[i] = resolveRepl(site.results[i], repl);
-    }
-  }
-  for (let site in sources.recordReads) {
-    site.record = resolveRepl(site.record, repl);
-    site.result = resolveRepl(site.result, repl);
-  }
-  for (let site in sources.interfaceCalls) {
-    site.receiver = resolveRepl(site.receiver, repl);
-    for (var i = 0; i < site.args.length; i += 1) {
-      site.args[i] = resolveRepl(site.args[i], repl);
-    }
-    for (var i = 0; i < site.results.length; i += 1) {
-      site.results[i] = resolveRepl(site.results[i], repl);
-    }
   }
   // Carry source variable names over to replacement values.
   let renamed = new Array<i32>();

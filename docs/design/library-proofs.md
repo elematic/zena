@@ -1,28 +1,19 @@
 # Library proofs
 
-Status: **Partly built.** A package is checked on each of its targets
-(`Compiler.checkPackage`), and reachability starts from its public API
-(`LibraryRoots`, `CompileSession.compilePackageForVerification`). Of
-the open operations, member reads and writes (`IrSources.members`),
-calls of class methods, `hashCode` among them (`IrSources.calls`),
-`==` on class values (`IrSources.equalities`) and type tests against
-an interface (`IrSources.typeTests`) are recorded. A record's field
-read and a call through an interface lower alike in every program,
-and are recorded so the verifier knows the field and the member
-(`IrSources.recordReads`, `IrSources.interfaceCalls`). An override
-checks the clauses it takes on, and a non-generic method without a body
-arrives as a body made only of its clauses
-([Clauses without a body](#clauses-without-a-body)). Stand-in type
-arguments are built for a parameter with no bound or bound by an open
-class: the public API's generic functions and classes are lowered at
-them, with `==`, type tests against an interface, the bound's members,
-and `hash` and string conversion through a bound that declares them
-recorded on the stand-in. A body that does any other operation on a
-value of its type parameter is not handed to the verifier. Template
-ZIR's check covers generic functions as well as the methods of generic
-classes ([Soundness](#soundness)). Interface stand-ins and generic
-methods are not built. Of reachability summaries, the part #1312 made
-is built.
+Status: **Implemented on pre-reachability Open ZIR; published proof records remain.** A package is checked on each of its targets
+(`Compiler.checkPackage`), and verification runs directly on pre-reachability
+Open ZIR (`OpenProgram`, `collectOpenProgramUnits`, `collectReachableOpenProgram`,
+`OpenWriteBounds`, `OpenValueAnalysis`, and `packages/verifier`) without
+constructing a `WasmModule`, running reachability, or fabricating stand-in
+classes. Generic functions, classes, and methods lower once with
+`TypeParameterType` preserved; open member reads/writes, method calls, class
+`==`, interface calls, record reads, and interface type tests remain explicit
+`OpenBody` operations; overrides check inherited clauses; and abstract/interface
+methods with clauses lower directly via `lowerClauseOnlyToOpenIr`. The older
+concrete post-reachability verification pipeline (`verification.zena`,
+`open-world.zena` stand-ins, `client-edge.zena`, and `ClassFlow`) has been
+retired. Published source-hashed package proof records and per-function proof
+caching remain follow-up work.
 
 A package's author should be able to run `zena check --verify` once and have
 its proofs hold in every program that uses the package, so that the
