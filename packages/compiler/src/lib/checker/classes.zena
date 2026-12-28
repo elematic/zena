@@ -13,6 +13,7 @@ import { ownMutableInvariants } from '../codegen/ir/invariant-analysis.zena';
 import {
   isModelLocalOpenKey, openCacheOf, openCtorKey, openMethodKey,
 } from '../codegen/ir/open-cache.zena';
+import { OpenCfg } from '../codegen/ir/open-cfg.zena';
 import { verifyOpenIr } from '../codegen/ir/open-ir.zena';
 import {
   lowerConstructorToOpenIrResult, lowerMethodToOpenIrResult,
@@ -4250,11 +4251,18 @@ export function checkMethodBody(
       null
     };
     if (openRes != null && openRes.body != null) {
+      let sources = openRes.body.sources;
+      let sharedCfg = if (body.hasOwnershipMove && checkSuspend && sources != null &&
+          sources.moveEvents.length > 0 && sources.borrowEvents.length > 0) {
+        new OpenCfg(openRes.body)
+      } else {
+        null
+      };
       if (body.hasOwnershipMove) {
-        ctx.reportOpenMoveFlow(openRes.body);
+        ctx.reportOpenMoveFlow(openRes.body, sharedCfg);
       }
       if (checkSuspend) {
-        ctx.reportOpenBorrowSuspension(openRes.body);
+        ctx.reportOpenBorrowSuspension(openRes.body, sharedCfg);
       }
       if (!openRes.usedFlowOnlyFallback && !ctx.diagnostics.hasErrors() &&
           isModelLocalOpenKey(ctx.model, openCt, null) &&

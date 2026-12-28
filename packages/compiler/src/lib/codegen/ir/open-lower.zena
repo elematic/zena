@@ -87,6 +87,7 @@ import {
   ClassMutationInfo, isPrivateMemberName, ownMutableInvariants, watchedFieldsOf,
 } from './invariant-analysis.zena';
 import { IrOp } from './opcodes.zena';
+import { OpenCfg } from './open-cfg.zena';
 import { analyzeOpenDropPlan } from './open-flow.zena';
 import { promoteOpenVars } from './open-promote-vars.zena';
 import {
@@ -2649,8 +2650,8 @@ final class OpenFunctionLowerer {
       if (this.hasEnsures || this.hasMutableInvariants) {
         this.#emitEnsuresEpilogue(contracts);
       }
-      this.#applyOpenDropPlan();
-      promoteOpenVars(this.body);
+      let cfg = this.#applyOpenDropPlan();
+      promoteOpenVars(this.body, cfg);
       return this.body;
     }
 
@@ -2705,8 +2706,8 @@ final class OpenFunctionLowerer {
       this.#emitEnsuresEpilogue(contracts);
     }
 
-    this.#applyOpenDropPlan();
-    promoteOpenVars(this.body);
+    let cfg = this.#applyOpenDropPlan();
+    promoteOpenVars(this.body, cfg);
     return this.body;
   }
 
@@ -3053,14 +3054,19 @@ final class OpenFunctionLowerer {
    * Runs `analyzeOpenDropPlan` over the lowered CFG and inserts guarded
    * compensating drops on every branch-merge edge where an owned binding is
    * live on one predecessor and moved on another.
+   *
+   * Returns the `OpenCfg` built for drop planning when the CFG was not mutated
+   * so `promoteOpenVars` can reuse it directly, or `null` if no CFG was built
+   * or edge splitting added new blocks.
    */
-  #applyOpenDropPlan(): void {
+  #applyOpenDropPlan(): OpenCfg | null {
     if (this.dropFlags.size == 0 || this.dropMoveEvents.length == 0) {
-      return;
+      return null;
     }
-    let plan = analyzeOpenDropPlan(this.body, this.dropMoveEvents);
+    let cfg = new OpenCfg(this.body);
+    let plan = analyzeOpenDropPlan(this.body, this.dropMoveEvents, cfg);
     if (plan.edgeDrops.length == 0) {
-      return;
+      return cfg;
     }
     let edgeKeys = new Array<String>();
     let edgePreds = new Array<i32>();
@@ -3122,6 +3128,7 @@ final class OpenFunctionLowerer {
       }
     }
     this.b.sourceNode = prevSourceNode;
+    return null;
   }
 
   #collectPatternDrops(
