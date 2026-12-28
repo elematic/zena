@@ -1476,6 +1476,37 @@ when the module starts:
 
 Class `static` fields follow the same lazy-by-default rule.
 
+### `local` Variables
+
+A library-level variable can be declared `local`, and so can a `static`
+field:
+
+```zena
+local var requests = 0;
+export local let seen = new HashMap<String, i32>();
+
+class Registry {
+  static local var count: i32 = 0;
+}
+```
+
+A program that starts workers runs as several instances, the first one
+and one for each worker, and every instance has its own copy of every
+library variable and `static` field. `local` says that the declaration
+is meant to be used that way: code that runs in a worker reads and
+assigns the worker's copy. A task queue that each instance fills for
+itself is `local`, and so is a cache that each worker keeps.
+
+The word is recorded on the declaration and changes nothing about how
+the variable is compiled. No rule reads it yet. The rule it is for
+refuses a use of a variable that is not `local` in code that runs in a
+worker (`docs/design/sendable-functions.md`).
+
+`local` goes after `export` and `static`, before `let` or `var`. It is
+an error on a variable inside a function and on a field that is not
+`static`. It is a contextual keyword and stays available as an
+identifier.
+
 ### Library-Level Accessors
 
 A library can declare top-level getters and setters using the same block syntax

@@ -2445,6 +2445,61 @@ export function makeClosures(box: Box): () => i32 {
     isTrue(reachedLeaf, 'collectReachableFrom should reach helperLeaf through closure');
   });
 
+  test('a use of a `local` module variable or `static local` field is recorded as local', async () => {
+    let source = `
+var shared = 0;
+local var mine = 0;
+
+class Registry {
+  static var total: i32 = 0;
+  static local var count: i32 = 0;
+}
+
+export function bump(by: i32): i32 {
+  shared += by;
+  mine += by;
+  Registry.total += by;
+  Registry.count += by;
+  return shared + mine + Registry.total + Registry.count;
+}
+`;
+    let (prog, _) = await checkedProgram(source, false);
+    let entry = prog.entryPoint as CompilationUnit;
+    let session = new OpenAnalysisSession(prog, growable<String>([entry.ast.path]), true);
+    let bounds = session.writeBounds();
+    var bump: OpenFunction | null = null;
+    for (let fn in session.openProgram.functions) {
+      if (fn.name == 'bump') {
+        bump = fn;
+      }
+    }
+    let bound = bounds.ensureBound(bump as OpenFunction);
+    let expected: Array<(String, boolean)> = [
+      ('shared', false),
+      ('mine', true),
+      ('Registry.total', false),
+      ('Registry.count', true),
+    ];
+    for (let (name, isLocal) in expected) {
+      var written = 0;
+      for (let key in bound.leaving.globals) {
+        if (key.name == name) {
+          written += 1;
+          equal(key.isLocal, isLocal, `write of ${name}`);
+        }
+      }
+      equal(written, 1, `${name} is written once`);
+      var read = 0;
+      for (let key in bound.reads.globals) {
+        if (key.name == name) {
+          read += 1;
+          equal(key.isLocal, isLocal, `read of ${name}`);
+        }
+      }
+      equal(read, 1, `${name} is read once`);
+    }
+  });
+
   test('module-level .zir bundle round-trips closures, adaptations, sources, summaries, and produces byte-identical Wasm', async () => {
     let source = `
 type Point = { x: i32, y: i32 };

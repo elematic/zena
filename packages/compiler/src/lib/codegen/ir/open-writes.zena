@@ -99,9 +99,9 @@ export final class OpenGlobalKey {
   isStaticField: boolean;
   ownerClass: ClassType | null;
   /**
-   * Whether the declaration is marked `local` (per-instance module state for
-   * workers, per `docs/design/sendable-functions.md`). Defaults to false until
-   * `local` declarations are parsed.
+   * Whether the declaration is marked `local`: state that each instance of
+   * the program has for itself, which code that runs in a worker may use
+   * (`docs/design/sendable-functions.md`).
    */
   isLocal: boolean;
 
@@ -1656,18 +1656,33 @@ export final class OpenWriteBounds {
   }
 
   /**
-   * Hook for `local` module variables (`docs/design/sendable-functions.md`).
-   * Returns false until `VariableDeclaration` carries a `local` flag.
+   * Whether the module variable is declared `local`: one that each instance
+   * of the program has for itself, which code that runs in a worker may use
+   * (`docs/design/sendable-functions.md`).
    */
   #isLocalModuleVar(unitPath: String, symbolId: SymbolId): boolean {
+    let unit = this.openProgram.program.unitFor(unitPath);
+    if (unit == null) {
+      return false;
+    }
+    if (let (true, decl) = unit.model.globalDeclarations.get(symbolId)) {
+      if (decl is VariableDeclaration) {
+        return decl.isLocal;
+      }
+    }
     return false;
   }
 
-  /**
-   * Hook for `static local` class fields (`docs/design/sendable-functions.md`).
-   * Returns false until `FieldDefinition` carries a `local` flag.
-   */
+  /** The same for a `static local` field of a class. */
   #isLocalStaticField(ct: ClassType, fieldName: String): boolean {
+    let decl = this.openProgram.hierarchy.lookupMember(ct, fieldName, true);
+    if (decl == null) {
+      return false;
+    }
+    let node = decl.node;
+    if (node is FieldDefinition) {
+      return node.isLocal;
+    }
     return false;
   }
 
