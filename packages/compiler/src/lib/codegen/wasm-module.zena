@@ -3496,8 +3496,7 @@ export final class WasmModule {
     }
     let funcs = new Array<WasmFunction>();
     for (var i = 0; i < target.fields.length; i += 1) {
-      funcs.push(this.#forwarder(model, target.getterTypes[i],
-          new ExistentialForward(source, ForwardKind.Field, target.fields[i].name, null)));
+      funcs.push(this.#forwardFieldGetter(model, source, target, i));
     }
     let structRef = new ValTypeStructRef() as ValType;
     funcs.push(this.#forwarder(model, this.getSignature(growable<ValType>([structRef]), growable<ValType>([structRef])),
@@ -3530,8 +3529,7 @@ export final class WasmModule {
     }
     let funcs = new Array<WasmFunction>();
     for (var i = 0; i < target.fields.length; i += 1) {
-      funcs.push(this.#forwarder(model, target.getterTypes[i],
-          new ExistentialForward(source, ForwardKind.Field, target.fields[i].name, null)));
+      funcs.push(this.#forwardFieldGetter(model, source, target, i));
     }
     let init = new VTableInit(target.vtableType, funcs);
     init.shapeTag = target.shapeId;
@@ -3541,6 +3539,59 @@ export final class WasmModule {
     let table = new RecordForwardTable(source, target, vtableGlobal);
     this.forwardTables.push(table);
     return table;
+  }
+
+  #forwardFieldGetter(
+    model: SemanticModel,
+    source: RecordDispatchInfo,
+    target: RecordDispatchInfo,
+    i: i32
+  ): WasmFunction {
+    let fieldName = target.fields[i].name;
+    if (fieldName != null && isPresentWordName(fieldName) && source.optionalNames.length == 0) {
+      let spec = new Array<i32>();
+      for (let optName in target.optionalNames) {
+        var inHas = false;
+        for (let sf in source.fields) {
+          if (sf.name != null && (sf.name as String) == optName) {
+            inHas = true;
+            break;
+          }
+        }
+        spec.push(if (inHas) -2 else -1);
+      }
+      var word = 0;
+      let wordCount = presentWordCount(target.optionalNames.length);
+      for (var w = 0; w < wordCount; w += 1) {
+        if (presentWordName(w) == fieldName) { word = w; }
+      }
+      let gf = new WasmFunction(target.getterTypes[i], null, model);
+      gf.getterStruct = source.fatPtrType;
+      gf.getterMaskSpec = spec;
+      gf.getterMaskWord = word;
+      gf.getterFieldIndex = -1;
+      this.addFunction(gf);
+      return gf;
+    }
+    var inSource = false;
+    if (fieldName != null) {
+      for (let sf in source.fields) {
+        if (sf.name != null && (sf.name as String) == fieldName) {
+          inSource = true;
+          break;
+        }
+      }
+    }
+    if (inSource) {
+      return this.#forwarder(model, target.getterTypes[i],
+          new ExistentialForward(source, ForwardKind.Field, fieldName, null));
+    }
+    let gf = new WasmFunction(target.getterTypes[i], null, model);
+    gf.getterStruct = source.fatPtrType;
+    gf.getterReturnsZero = true;
+    gf.getterFieldIndex = -1;
+    this.addFunction(gf);
+    return gf;
   }
 
   #forwarder(model: SemanticModel, sig: WasmSignature, forward: ExistentialForward): WasmFunction {

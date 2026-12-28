@@ -1046,4 +1046,25 @@ export let tests = suite('WatGenerator', () => {
     isTrue(result.contains('$addOne_valwrapper_'),
         'the module has no value wrapper around the imported addOne');
   });
+
+  test('namespace imports promote to immutable Wasm-const globals without lazy getters', async (ctx) => {
+    let host = new MockHost();
+    host.addFile('/project/const_mod.zena',
+        'export let base: i32 = 40;\n' +
+        'export function add(a: i32, b: i32): i32 { return a + b; }\n');
+    host.addFile('/project/live_mod.zena',
+        'export var count: i32 = 1;\n' +
+        'export function bump(): void { count += 1; }\n');
+    host.addFile('/project/main.zena',
+        "import * as c from './const_mod.zena';\n" +
+        "import * as l from './live_mod.zena';\n" +
+        'export function main(): i32 { l.bump(); return c.add(c.base, l.count); }\n');
+
+    let result = await generateWat(host, '/project/main.zena', null, false);
+
+    isTrue(!result.contains('$get'),
+        'namespace imports should not synthesize lazy getters');
+    isTrue(result.contains('struct.new'),
+        'promoted namespace imports should emit struct.new in global section');
+  });
 });
