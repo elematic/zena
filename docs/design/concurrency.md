@@ -2779,7 +2779,7 @@ calls and then awaits their results does not notice the difference.
 using pool = WorkerPool.create(parallelism());
 let hash = await pool.run(hashFile, 'main.zena');
 let hashes = await pool.map(paths, hashFile);
-let page = await pool.runAsync(fetchPage, url); // fetchPage is async
+let page = await pool.run(fetchPage, url); // fetchPage is async
 ```
 
 - `WorkerPool.create(size, options)` starts `size` workers.
@@ -2798,12 +2798,11 @@ let page = await pool.runAsync(fetchPage, url); // fetchPage is async
   gives the results in the order of the items. If calls fail, the
   future that `map` returns fails with the failure of the call that
   fails first in time, and the other calls still run.
-- `runAsync` and `mapAsync` are `run` and `map` for an `async`
-  function: the worker awaits the function's result before it answers.
-  They have names of their own because the compiler cannot yet choose
-  between two generic overloads
-  ([#2024](https://github.com/elematic/zena/issues/2024)). With that
-  fixed they become overloads of `run` and `map`.
+- `run` and `map` take an `async` function too: the worker awaits the
+  function's result before it answers. Each is two overloads, one for a
+  function from `A` to `R` and one for a function from `A` to
+  `Future<R>`. `R` has to be Sendable and a `Future` is not, so an
+  `async` function fits only the second.
 - If the function throws, the future fails with a copy of the error,
   made by the rules that copy the error `join()` throws (stage 3). The
   worker goes on to its next call.
@@ -2822,8 +2821,8 @@ Not built:
 - Closures that cross, which wait for [decision 4](#decisions).
 - Cancelling one call. When the task that awaits a call's future is
   cancelled, the call still runs, and its answer is discarded.
-- Several calls in a worker at a time. A `runAsync` call that waits
-  for a file keeps its worker until it answers.
+- Several calls in a worker at a time. A call of an `async` function
+  that waits for a file keeps its worker until it answers.
 - `PoolHandle`, for calls made from inside a worker.
 - An owned end of a channel in an argument or a result. A type
   parameter accepts a type with an `Own` value in it only when it is
@@ -2844,8 +2843,8 @@ and so cannot itself decode an argument or encode a result.
 decodes an `A`, calls the function and encodes the `R`. `run<A, R>`
 sends the id of `runCall<A, R>` first, and the worker's loop turns that
 id into a function and calls it with the rest of the message.
-`runAsync` sends the id of `runAsyncCall<A, R>`, which awaits the
-function's result before it encodes it. A worker that `spawn` starts
+For an `async` function `run` sends the id of `runAsyncCall<A, R>`,
+which awaits the function's result before it encodes it. A worker that `spawn` starts
 gets the id of a generic function in its first message in the same way
 ([How a typed worker starts](#how-a-typed-worker-starts)). The answer
 is one byte that says how the call ended, and then the result or the

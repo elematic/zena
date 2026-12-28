@@ -438,10 +438,10 @@ export resource class WorkerPool {
    * result and answers with it. The worker takes no other call while it
    * waits.
    *
-   * It has a name of its own because a call does not select between
-   * two generic overloads (#2024).
+   * A call selects this overload by `R`: for an `async` function the
+   * other one would need `R` to be a `Future`, which is not `Sendable`.
    */
-  runAsync<A extends Sendable, R extends Sendable>(
+  run<A extends Sendable, R extends Sendable>(
     target: FunctionId<(argument: A) => Future<R>>,
     argument: A
   ): Future<R> {
@@ -467,14 +467,14 @@ export resource class WorkerPool {
     return Future.all(results);
   }
 
-  /** `map` for an `async` function, as `runAsync` is `run` for one. */
-  mapAsync<A extends Sendable, R extends Sendable>(
+  /** `map` for an `async` function, as the second `run` is for one. */
+  map<A extends Sendable, R extends Sendable>(
     items: Array<A>,
     target: FunctionId<(argument: A) => Future<R>>
   ): Future<Array<R>> {
     let results = new GrowableArray<Future<R>>();
     for (let item in items) {
-      results.push(this.runAsync(target, item));
+      results.push(this.run(target, item));
     }
     return Future.all(results);
   }
