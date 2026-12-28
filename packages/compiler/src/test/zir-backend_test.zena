@@ -740,10 +740,7 @@ export let tests = suite('zir backend', () => {
         type Opts = {a: i32, b?: i32};
         let f = (o: Opts): i32 => o.a * (o.b ?? 2);
         let g = (o: Opts): i32 => f(o) + 1;
-        export let main = (): i32 => {
-          let held: Opts = {a: 5};
-          return f({a: 3}) + g(held);
-        };
+        export let main = (held: Opts): i32 => f({a: 3}) + g(held);
         `);
     let forwarded = growable<String>(['call $f']);
     assertFunctionUses(result, '$g', forwarded,
@@ -863,9 +860,10 @@ export let tests = suite('zir backend', () => {
           }
           return -1;
         }
+        var saved: (i32, i32) | null = null;
         function whole(p: (i32, i32)): i32 {
           return match (p) {
-            case (0, _) as t: t[1]
+            case (0, _) as t: { saved = t; t[1] }
             case _: p[0]
           };
         }
@@ -1657,9 +1655,10 @@ export let tests = suite('zir backend', () => {
         class Fish extends Animal { fins(): i32 { return 3; } }
         var kept: (Animal, i32) | null = null;
         var keptBird: (Bird, i32) | null = null;
+        var keptFish: (Fish, i32) | null = null;
         function keep(p: (Animal, i32)): i32 { kept = p; return p[1]; }
         function keepBird(p: (Bird, i32)): i32 { keptBird = p; return p[1]; }
-        function fins(p: (Fish, i32)): i32 { return p[0].fins() + p[1]; }
+        function fins(p: (Fish, i32)): i32 { keptFish = p; return p[0].fins() + p[1]; }
         export let main = (b: Bird, f: Fish): i32 => {
           let bird: (Bird, i32) = (b, 1);
           let fish: (Fish, i32) = (f, 2);

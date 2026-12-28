@@ -10,7 +10,7 @@ import { HashMap, HashSet } from 'zena:collections';
 import { StringBuilder, growable, i32ToString } from 'zena:core';
 import {
   CallExpression, ContractClause, ContractMode, DecoratedExpression, Expression,
-  FunctionExpression, NewExpression, Node, TaggedTemplateExpression,
+  FunctionExpression, Node, SpreadElement, TaggedTemplateExpression,
 } from '../../ast.zena';
 import {
   BooleanTupleAdaptation, BoxAdaptation, FunctionAdaptation, RecordAdaptation,
@@ -18,12 +18,15 @@ import {
 } from '../../semantic-model.zena';
 import { SymbolId } from '../../scope/symbol.zena';
 import {
-  ClassType, FunctionType, InterfaceType, Type, TypeParameterType,
+  ClassType, FunctionType, InterfaceType, RecordType, TupleType, Type,
+  TypeParameterType, holdsOwner, unwrapAliases,
 } from '../../types.zena';
 import {
   isDirectTemplateCheckType, templateFailureMessage,
 } from '../../checker/template-literals.zena';
-import { getClassKey, getInterfaceKey, getTypeUniqueKey } from '../codegen-utils.zena';
+import {
+  getClassKey, getInterfaceKey, getTypeUniqueKey, isConcrete, presentWordCount,
+} from '../codegen-utils.zena';
 import { IrOp } from './opcodes.zena';
 import {
   OpenBody, OpenCell, OpenIter, OpenInlineSlots, OpenRef, OpenRefAdoptReturn,
@@ -267,7 +270,6 @@ export final class OpenBodySummary {
   uiTemplates = new Array<DecoratedExpression>();
   clauses = new Array<ContractClause>();
   callSiteNodes = new Array<CallExpression>();
-  newSiteNodes = new Array<NewExpression>();
 
   var usesExceptionTag = false;
   var usesCancellationTag = false;
@@ -285,6 +287,9 @@ export final class OpenBodySummary {
   var hasMemberWrite = false;
   var hasArrayWrite = false;
   var hasCall = false;
+
+  /** Argument/result explosion summary extracted from `body` in the same scan. */
+  var explosion: OpenExplosionSummary | null = null;
 
   new(this.name, this.unitPath);
 
@@ -341,7 +346,6 @@ export function summarizeOpenBody(
   let activeRefs = new HashSet<i32>();
   let activeTypeIds = new HashSet<i32>();
   let seenCallNodes = new HashSet<i32>();
-  let seenNewNodes = new HashSet<i32>();
 
   let addClass = (ct: ClassType | null, instantiated: boolean) => {
     if (ct == null) { return; }
@@ -593,12 +597,6 @@ export function summarizeOpenBody(
           if (!seenCallNodes.has(nid)) {
             seenCallNodes.add(nid);
             summary.callSiteNodes.push(n);
-          }
-        } else if (n is NewExpression) {
-          let nid = n.id as i32;
-          if (!seenNewNodes.has(nid)) {
-            seenNewNodes.add(nid);
-            summary.newSiteNodes.push(n);
           }
         }
       }
@@ -989,7 +987,771 @@ export function summarizeOpenBody(
     }
   }
 
+  summary.explosion = summarizeExplosionOnActive(body, activeBlock, skipBlock, skippedInsts);
   return summary;
+}
+
+/** Kind of direct call target tracked for argument/result explosion. */
+export enum OpenExplodeCallKind {
+  Func,
+  InstanceMethod,
+  StaticMethod,
+  SuperMethod,
+  Ctor,
+  SuperCtor,
+}
+
+/** A whole-record/tuple forward to logical argument `argIndex` of `calls[callIndex]`. */
+export final class OpenExplodeForward {
+  callIndex: i32;
+  argIndex: i32;
+  new(this.callIndex, this.argIndex);
+}
+
+/** One direct call site inside an `OpenBody` for argument/result explosion. */
+export final class OpenExplodeCall {
+  kind: OpenExplodeCallKind;
+  /** For `Func`: target function symbol id; otherwise `0 as SymbolId`. */
+  symbolId: SymbolId;
+  /** For method/ctor calls: receiver/owner class or type-parameter type. */
+  ownerType: Type | null;
+  /** Method `slotName`, ctor name, or super ctor name (null for unnamed super ctor). */
+  memberKey: String | null;
+  /** Generic type arguments on the function or method call, if any. */
+  typeArgs: Array<Type> | null;
+  /** Selected overload signature for overloaded calls, if any. */
+  chosenOverload: FunctionType | null;
+  /** Logical argument indices passed a literal (or literal-origin) record/tuple. */
+  literalArgs: GrowableArray<i32>;
+  /** True when the call result has at least one use that needs the boxed value. */
+  var resultHasNonFieldUse: boolean = false;
+  /** True when the call result has at least one direct field/tuple/spread/eq read. */
+  var resultDirectFieldRead: boolean = false;
+  /** True when the call result flows to a `ret` of the enclosing body. */
+  var resultReturned: boolean = false;
+  /** Direct call sites to which the call result is forwarded whole. */
+  resultForwards = new Array<OpenExplodeForward>();
+
+  new(
+    this.kind,
+    this.symbolId,
+    this.ownerType,
+    this.memberKey,
+    this.typeArgs,
+    this.chosenOverload,
+    this.literalArgs,
+  );
+}
+
+/** Per-entry-parameter field-use summary for an `OpenBody`. */
+export final class OpenExplodeParam {
+  /** True when every use of this parameter only needs its fields (modulo forwards/returns). */
+  onlyFieldUses: boolean;
+  /** True when this parameter flows whole into a `ret` of the enclosing body. */
+  returnedWhole: boolean;
+  /** Direct calls to which this parameter is forwarded whole. */
+  forwards: GrowableArray<OpenExplodeForward>;
+
+  new(this.onlyFieldUses, this.returnedWhole, this.forwards);
+}
+
+/**
+ * Pre-reachability local argument/result explosion summary for one `OpenBody`.
+ * Strictly free of `WasmModule` dependencies so it can be cached per module
+ * alongside `OpenBodySummary` and serialized into `.zir`.
+ */
+export final class OpenExplosionSummary {
+  /** Indexed by entry block parameter index (`0 .. blocks[0].params.length - 1`). */
+  params: GrowableArray<OpenExplodeParam>;
+  /** Direct calls inside active blocks, in deterministic instruction order. */
+  calls: GrowableArray<OpenExplodeCall>;
+  /** True when the body contains any tail call (`ret_call` / `open_ret_method_call` / etc.). */
+  hasTailReturn: boolean;
+  /** True when some `ret` path has a record/tuple literal on hand. */
+  returnsLiteral: boolean;
+  /** Entry block parameter indices that flow into a `ret`. */
+  returnedParams: GrowableArray<i32>;
+  /** Local `calls` indices whose result flows into a `ret`. */
+  returnedCalls: GrowableArray<i32>;
+
+  new(
+    this.params,
+    this.calls,
+    this.hasTailReturn,
+    this.returnsLiteral,
+    this.returnedParams,
+    this.returnedCalls,
+  );
+}
+
+/**
+ * Extracts an `OpenExplosionSummary` directly from `body` (skipping inactive
+ * `spec`/`isFact`/inactive-`debug` clauses).
+ */
+export function summarizeOpenBodyExplosion(
+  body: OpenBody,
+  includeDebugClauses: boolean = false,
+): OpenExplosionSummary {
+  let skipBlock = new HashMap<i32, i32>();
+  let skippedInsts = new HashSet<i32>();
+  let inactiveClauseIds = new HashSet<i32>();
+  let sources = body.sources;
+  if (sources != null) {
+    for (let rec in sources.clauses) {
+      let isInactive = (rec.isFact && !rec.isHostCheck) ||
+          rec.clause.mode == ContractMode.Spec ||
+          (rec.clause.mode == ContractMode.Debug && !includeDebugClauses);
+      if (isInactive) {
+        inactiveClauseIds.add((rec.clause as Node).id as i32);
+        if (rec.entryBlock >= 0 && rec.entryPos == 0) {
+          skipBlock[rec.entryBlock] = rec.passes;
+        } else if (rec.first >= 0 && rec.check >= rec.first) {
+          for (var ii = rec.first; ii <= rec.check; ii += 1) {
+            skippedInsts.add(ii);
+          }
+        }
+      }
+    }
+    if (inactiveClauseIds.size > 0) {
+      for (let oldRec in sources.olds) {
+        if (inactiveClauseIds.has((oldRec.clause as Node).id as i32)) {
+          if (oldRec.first >= 0 && oldRec.last >= oldRec.first) {
+            for (var ii = oldRec.first; ii <= oldRec.last; ii += 1) {
+              skippedInsts.add(ii);
+            }
+          }
+        }
+      }
+    }
+  }
+  let numBlocks = body.blocks.length;
+  let activeBlock = new FixedArray<boolean>(numBlocks, false);
+  if (numBlocks > 0) {
+    let start = resolveSkipBlock(0, skipBlock);
+    let work = growable<i32>([start]);
+    activeBlock[start] = true;
+    while (work.length > 0) {
+      let bi = work.pop();
+      let blk = body.blocks[bi];
+      if (blk.insts.length == 0) { continue; }
+      let term = blk.insts[blk.insts.length - 1];
+      for (let s in body.successors(term)) {
+        let tgt = resolveSkipBlock(s.target, skipBlock);
+        if (tgt >= 0 && tgt < numBlocks && !activeBlock[tgt]) {
+          activeBlock[tgt] = true;
+          work.push(tgt);
+        }
+      }
+    }
+  }
+  return summarizeExplosionOnActive(body, activeBlock, skipBlock, skippedInsts);
+}
+
+function isExplodableRecordOrTupleType(t: Type) {
+  let u = unwrapAliases(t);
+  return (u is RecordType && !u.isExistential) || u is TupleType || u is TypeParameterType;
+}
+
+/**
+ * Matches `open-specialize.zena`'s local explosion eligibility for block params
+ * and mutable `var` slots (`!holdsOwner` and at most 8 struct fields).
+ */
+function canFlowThroughLocalType(body: OpenBody, tid: i32): boolean {
+  if (tid < 0 || tid >= body.typeTable.length) {
+    return true;
+  }
+  let ot = body.typeTable[tid];
+  if (!(ot is OpenSemantic)) {
+    return false;
+  }
+  let u = unwrapAliases(ot.type);
+  if (u is RecordType) {
+    if (u.isExistential || holdsOwner(u)) {
+      return false;
+    }
+    let optCount = if (u.optionalProperties != null) (u.optionalProperties as HashSet<String>).size else 0;
+    let totalFields = u.properties.size + presentWordCount(optCount);
+    return totalFields > 0 && totalFields <= 8;
+  }
+  if (u is TupleType) {
+    return !holdsOwner(u) && u.elementTypes.length > 0 && u.elementTypes.length <= 8;
+  }
+  return u is TypeParameterType;
+}
+
+function addUniqueI32(list: GrowableArray<i32>, v: i32): boolean {
+  for (let x in list) {
+    if (x == v) { return false; }
+  }
+  list.push(v);
+  return true;
+}
+
+function addUniqueForward(list: GrowableArray<OpenExplodeForward>, callIdx: i32, argIdx: i32): boolean {
+  for (let fw in list) {
+    if (fw.callIndex == callIdx && fw.argIndex == argIdx) { return false; }
+  }
+  list.push(new OpenExplodeForward(callIdx, argIdx));
+  return true;
+}
+
+function summarizeExplosionOnActive(
+  body: OpenBody,
+  activeBlock: FixedArray<boolean>,
+  skipBlock: HashMap<i32, i32>,
+  skippedInsts: HashSet<i32>,
+): OpenExplosionSummary {
+  let numBlocks = body.blocks.length;
+  let instCount = body.instCount();
+  let varCount = body.varTypes.length;
+  let totalNodes = instCount + varCount;
+
+  // Detect suspend/try so block-param and var flow mirrors `open-specialize.zena`'s
+  // `canExplodeBlockParams = presplit == null && !openHasTryBr`.
+  var hasSuspendOrTry = false;
+  var hasTailReturn = false;
+  for (var bi = 0; bi < numBlocks; bi += 1) {
+    if (!activeBlock[bi]) { continue; }
+    for (let i in body.blocks[bi].insts) {
+      if (skippedInsts.has(i)) { continue; }
+      let op = body.op(i);
+      if (op == IrOp.try_br || op == IrOp.yield_ || op == IrOp.await_) {
+        hasSuspendOrTry = true;
+      } else if (op == IrOp.call) {
+        let rIdx = body.b[i];
+        if (rIdx >= 0 && rIdx < body.refTable.length && body.refTable[rIdx] is OpenRefAwait) {
+          hasSuspendOrTry = true;
+        }
+      } else if (op == IrOp.ret_call || op == IrOp.open_ret_method_call ||
+                 op == IrOp.ret_call_ref || op == IrOp.ret_call_indirect) {
+        hasTailReturn = true;
+      }
+    }
+  }
+
+  // Forward / backward SSA flow edges: `flowTargets[src]` holds target nodes
+  // (block params, var slots, var_gets) that directly receive `src`.
+  let flowTargets = new Array<GrowableArray<i32> | null>(totalNodes);
+  for (var k = 0; k < totalNodes; k += 1) {
+    flowTargets.push(null);
+  }
+  let addFlowEdge = (src: i32, dst: i32) => {
+    if (src < 0 || src >= totalNodes || dst < 0 || dst >= totalNodes || src == dst) { return; }
+    var list = flowTargets[src];
+    if (list == null) {
+      list = new Array<i32>();
+      flowTargets[src] = list;
+    }
+    addUniqueI32(list, dst);
+  };
+
+  // Per-node producer and consumer facts.
+  let hasLiteral = new FixedArray<boolean>(totalNodes, false);
+  let hasNonFieldUse = new FixedArray<boolean>(totalNodes, false);
+  let hasDirectFieldRead = new FixedArray<boolean>(totalNodes, false);
+  let flowsToReturn = new FixedArray<boolean>(totalNodes, false);
+  let nodeForwards = new Array<GrowableArray<OpenExplodeForward> | null>(totalNodes);
+  let nodeSourceParams = new Array<GrowableArray<i32> | null>(totalNodes);
+  let nodeSourceCalls = new Array<GrowableArray<i32> | null>(totalNodes);
+  for (var k = 0; k < totalNodes; k += 1) {
+    nodeForwards.push(null);
+    nodeSourceParams.push(null);
+    nodeSourceCalls.push(null);
+  }
+
+  let noteForward = (val: i32, callIdx: i32, argIdx: i32) => {
+    if (val < 0 || val >= totalNodes) { return; }
+    var list = nodeForwards[val];
+    if (list == null) {
+      list = new Array<OpenExplodeForward>();
+      nodeForwards[val] = list;
+    }
+    addUniqueForward(list, callIdx, argIdx);
+  };
+
+  let entryParams = if (numBlocks > 0) body.blocks[0].params else new Array<i32>();
+  for (var pi = 0; pi < entryParams.length; pi += 1) {
+    let pv = entryParams[pi];
+    if (pv >= 0 && pv < totalNodes) {
+      nodeSourceParams[pv] = growable<i32>([pi]);
+    }
+  }
+
+  // Record direct call sites and classify every active instruction's operands.
+  let calls = new Array<OpenExplodeCall>();
+  let callInsts = new Array<i32>();
+  let callArgStart = new Array<i32>();
+  let callArgCount = new Array<i32>();
+  let adaptEdges = new Array<i32>(); // pairs [src, dst] for literal-preserving record/tuple adapts
+  let tmpOps = new Array<i32>();
+
+  for (var bi = 0; bi < numBlocks; bi += 1) {
+    if (!activeBlock[bi]) { continue; }
+    for (let i in body.blocks[bi].insts) {
+      if (skippedInsts.has(i)) { continue; }
+      let op = body.op(i);
+      if (op == IrOp.nop || op == IrOp.param) {
+        continue;
+      }
+      if (op == IrOp.ret) {
+        let rv = body.a[i];
+        if (rv >= 0 && rv < totalNodes) {
+          flowsToReturn[rv] = true;
+        }
+        continue;
+      }
+      if (op == IrOp.var_set) {
+        let val = body.a[i];
+        let vi = body.b[i];
+        if (val >= 0 && val < totalNodes) {
+          if (!hasSuspendOrTry && vi >= 0 && vi < varCount &&
+              canFlowThroughLocalType(body, body.varTypes[vi])) {
+            addFlowEdge(val, instCount + vi);
+          } else {
+            hasNonFieldUse[val] = true;
+          }
+        }
+        continue;
+      }
+      if (op == IrOp.var_get) {
+        let vi = body.b[i];
+        if (!hasSuspendOrTry && vi >= 0 && vi < varCount &&
+            canFlowThroughLocalType(body, body.varTypes[vi])) {
+          addFlowEdge(instCount + vi, i);
+        }
+        continue;
+      }
+      if (op == IrOp.br || op == IrOp.br_if || op == IrOp.br_table ||
+          op == IrOp.br_on_cast || op == IrOp.br_on_cast_fail || op == IrOp.try_br) {
+        if (op == IrOp.br_if || op == IrOp.br_table ||
+            op == IrOp.br_on_cast || op == IrOp.br_on_cast_fail) {
+          let cond = body.a[i];
+          if (cond >= 0 && cond < totalNodes) {
+            hasNonFieldUse[cond] = true;
+          }
+        }
+        for (let s in body.successors(i)) {
+          let tgt = resolveSkipBlock(s.target, skipBlock);
+          if (tgt < 0 || tgt >= numBlocks || !activeBlock[tgt]) { continue; }
+          let tgtParams = body.blocks[tgt].params;
+          for (var ak = 0; ak < s.argCount; ak += 1) {
+            let argVal = body.extra[s.argStart + ak];
+            if (argVal < 0 || argVal >= totalNodes) { continue; }
+            if (!hasSuspendOrTry && ak < tgtParams.length &&
+                canFlowThroughLocalType(body, body.typeId[tgtParams[ak]])) {
+              addFlowEdge(argVal, tgtParams[ak]);
+            } else {
+              hasNonFieldUse[argVal] = true;
+            }
+          }
+        }
+        continue;
+      }
+      if (op == IrOp.call || op == IrOp.ret_call ||
+          op == IrOp.open_method_call || op == IrOp.open_ret_method_call) {
+        let rIdx = body.b[i];
+        let a = body.a[i];
+        let argc = if (a >= 0 && a < body.extra.length) body.extra[a] else 0;
+        let ref = if (rIdx >= 0 && rIdx < body.refTable.length) body.refTable[rIdx] else null;
+        if (ref is OpenRefRecordNew || ref is OpenRefTupleNew) {
+          hasLiteral[i] = true;
+          for (var k = 0; k < argc; k += 1) {
+            let av = body.extra[a + 1 + k];
+            if (av >= 0 && av < totalNodes) { hasNonFieldUse[av] = true; }
+          }
+          continue;
+        }
+        if (ref is OpenRefRecordSpread) {
+          hasLiteral[i] = true;
+          let props = ref.lit.properties;
+          for (var k = 0; k < argc; k += 1) {
+            let av = body.extra[a + 1 + k];
+            if (av < 0 || av >= totalNodes) { continue; }
+            if (k < props.length && props[k] is SpreadElement) {
+              hasDirectFieldRead[av] = true;
+            } else {
+              hasNonFieldUse[av] = true;
+            }
+          }
+          continue;
+        }
+        if (ref is OpenRefTupleSpread) {
+          hasLiteral[i] = true;
+          let spreads = ref.spreadIndices;
+          for (var k = 0; k < argc; k += 1) {
+            let av = body.extra[a + 1 + k];
+            if (av < 0 || av >= totalNodes) { continue; }
+            var isSpread = false;
+            for (let si in spreads) {
+              if (si == k) { isSpread = true; break; }
+            }
+            if (isSpread) {
+              hasDirectFieldRead[av] = true;
+            } else {
+              hasNonFieldUse[av] = true;
+            }
+          }
+          continue;
+        }
+        if (ref is OpenRefTupleRest) {
+          hasLiteral[i] = true;
+          if (argc >= 1) {
+            let av = body.extra[a + 1];
+            if (av >= 0 && av < totalNodes) { hasDirectFieldRead[av] = true; }
+          }
+          continue;
+        }
+        if (ref is OpenRefRecordField || ref is OpenRefTupleGet || ref is OpenRefInlinePresent) {
+          if (argc >= 1) {
+            let av = body.extra[a + 1];
+            if (av >= 0 && av < totalNodes) { hasDirectFieldRead[av] = true; }
+          }
+          continue;
+        }
+        if (ref is OpenRefDrop) {
+          if (!ref.isUsing && !holdsOwner(ref.type) && isConcrete(ref.type)) {
+            continue;
+          }
+        }
+        if (ref is OpenRefPatternDrop) {
+          if (!holdsOwner(ref.sourceType) && isConcrete(ref.sourceType)) {
+            continue;
+          }
+        }
+        if (ref is OpenRefGenericEq) {
+          if (!ref.isIdentity && argc >= 2 &&
+              isExplodableRecordOrTupleType(ref.leftType) &&
+              isExplodableRecordOrTupleType(ref.rightType)) {
+            let lv = body.extra[a + 1];
+            let rv = body.extra[a + 2];
+            if (lv >= 0 && lv < totalNodes) { hasDirectFieldRead[lv] = true; }
+            if (rv >= 0 && rv < totalNodes) { hasDirectFieldRead[rv] = true; }
+            continue;
+          }
+        }
+        if (ref is OpenRefRecordAdapt) {
+          if (argc >= 1) {
+            let src = body.extra[a + 1];
+            if (src >= 0 && src < totalNodes) {
+              hasNonFieldUse[src] = true;
+              let ad = ref.adaptation;
+              let srcOpts = ad.source.optionalProperties;
+              if (!ad.sourceNullable && !ad.source.isExistential && !ad.target.isExistential &&
+                  (srcOpts == null || srcOpts.size == 0)) {
+                adaptEdges.push(src);
+                adaptEdges.push(i);
+              }
+            }
+          }
+          continue;
+        }
+        // Tail calls always invoke the boxed forwarder (`open-specialize.zena`),
+        // never `.core`, so their arguments need the boxed value.
+        if (op == IrOp.ret_call || op == IrOp.open_ret_method_call) {
+          for (var k = 0; k < argc; k += 1) {
+            let av = body.extra[a + 1 + k];
+            if (av >= 0 && av < totalNodes) { hasNonFieldUse[av] = true; }
+          }
+          continue;
+        }
+        if (ref is OpenRefFunc) {
+          let callIdx = calls.length;
+          calls.push(new OpenExplodeCall(
+            OpenExplodeCallKind.Func, ref.symbolId, null, null,
+            ref.typeArgs, ref.chosenOverload, new Array<i32>(),
+          ));
+          callInsts.push(i);
+          callArgStart.push(a + 1);
+          callArgCount.push(argc);
+          nodeSourceCalls[i] = growable<i32>([callIdx]);
+          for (var k = 0; k < argc; k += 1) {
+            noteForward(body.extra[a + 1 + k], callIdx, k);
+          }
+          continue;
+        }
+        if (ref is OpenRefMethod && op == IrOp.open_method_call) {
+          if (argc >= 1) {
+            let recv = body.extra[a + 1];
+            if (recv >= 0 && recv < totalNodes) { hasNonFieldUse[recv] = true; }
+            var ownerT: Type | null = ref.classType;
+            if (ownerT == null && recv >= 0 && recv < body.typeId.length) {
+              let rtid = body.typeId[recv];
+              if (rtid >= 0 && rtid < body.typeTable.length) {
+                let rot = body.typeTable[rtid];
+                if (rot is OpenSemantic) {
+                  ownerT = rot.type;
+                }
+              }
+            }
+            if (ownerT != null) {
+              let callIdx = calls.length;
+              calls.push(new OpenExplodeCall(
+                OpenExplodeCallKind.InstanceMethod, 0 as SymbolId, ownerT, ref.slotName,
+                ref.typeArgs, null, new Array<i32>(),
+              ));
+              callInsts.push(i);
+              callArgStart.push(a + 2);
+              callArgCount.push(argc - 1);
+              nodeSourceCalls[i] = growable<i32>([callIdx]);
+              for (var k = 1; k < argc; k += 1) {
+                noteForward(body.extra[a + 1 + k], callIdx, k - 1);
+              }
+              continue;
+            }
+          }
+        }
+        if (ref is OpenRefStaticMethod) {
+          let callIdx = calls.length;
+          calls.push(new OpenExplodeCall(
+            OpenExplodeCallKind.StaticMethod, 0 as SymbolId, ref.classType, ref.slotName,
+            ref.typeArgs, null, new Array<i32>(),
+          ));
+          callInsts.push(i);
+          callArgStart.push(a + 1);
+          callArgCount.push(argc);
+          nodeSourceCalls[i] = growable<i32>([callIdx]);
+          for (var k = 0; k < argc; k += 1) {
+            noteForward(body.extra[a + 1 + k], callIdx, k);
+          }
+          continue;
+        }
+        if (ref is OpenRefSuperMethod) {
+          if (argc >= 1) {
+            let recv = body.extra[a + 1];
+            if (recv >= 0 && recv < totalNodes) { hasNonFieldUse[recv] = true; }
+            let callIdx = calls.length;
+            calls.push(new OpenExplodeCall(
+              OpenExplodeCallKind.SuperMethod, 0 as SymbolId, ref.superClass, ref.slotName,
+              ref.typeArgs, null, new Array<i32>(),
+            ));
+            callInsts.push(i);
+            callArgStart.push(a + 2);
+            callArgCount.push(argc - 1);
+            nodeSourceCalls[i] = growable<i32>([callIdx]);
+            for (var k = 1; k < argc; k += 1) {
+              noteForward(body.extra[a + 1 + k], callIdx, k - 1);
+            }
+            continue;
+          }
+        }
+        if (ref is OpenRefNew) {
+          let callIdx = calls.length;
+          calls.push(new OpenExplodeCall(
+            OpenExplodeCallKind.Ctor, 0 as SymbolId, ref.classType, ref.ctorName,
+            null, null, new Array<i32>(),
+          ));
+          callInsts.push(i);
+          callArgStart.push(a + 1);
+          callArgCount.push(argc);
+          for (var k = 0; k < argc; k += 1) {
+            noteForward(body.extra[a + 1 + k], callIdx, k);
+          }
+          continue;
+        }
+        if (ref is OpenRefCtorAlloc) {
+          let fieldCount = ref.fieldNames.length;
+          for (var k = 0; k < fieldCount && k < argc; k += 1) {
+            let fv = body.extra[a + 1 + k];
+            if (fv >= 0 && fv < totalNodes) { hasNonFieldUse[fv] = true; }
+          }
+          if (ref.superArgCount > 0 && fieldCount + ref.superArgCount <= argc) {
+            let callIdx = calls.length;
+            calls.push(new OpenExplodeCall(
+              OpenExplodeCallKind.SuperCtor, 0 as SymbolId, ref.classType, ref.superCtorName,
+              null, null, new Array<i32>(),
+            ));
+            callInsts.push(i);
+            callArgStart.push(a + 1 + fieldCount);
+            callArgCount.push(ref.superArgCount);
+            for (var k = 0; k < ref.superArgCount; k += 1) {
+              noteForward(body.extra[a + 1 + fieldCount + k], callIdx, k);
+            }
+          }
+          continue;
+        }
+        if (ref is OpenRefCtorInitRet) {
+          let fieldCount = ref.fieldNames.length;
+          for (var k = 0; k < fieldCount && k < argc; k += 1) {
+            let fv = body.extra[a + 1 + k];
+            if (fv >= 0 && fv < totalNodes) { hasNonFieldUse[fv] = true; }
+          }
+          if (ref.superArgCount > 0 && fieldCount + ref.superArgCount <= argc) {
+            let callIdx = calls.length;
+            calls.push(new OpenExplodeCall(
+              OpenExplodeCallKind.SuperCtor, 0 as SymbolId, ref.classType, ref.superCtorName,
+              null, null, new Array<i32>(),
+            ));
+            callInsts.push(i);
+            callArgStart.push(a + 1 + fieldCount);
+            callArgCount.push(ref.superArgCount);
+            for (var k = 0; k < ref.superArgCount; k += 1) {
+              noteForward(body.extra[a + 1 + fieldCount + k], callIdx, k);
+            }
+          }
+          continue;
+        }
+      }
+      // Catch-all: every operand of any other instruction needs the boxed value.
+      tmpOps.clear();
+      body.appendValueOperands(i, tmpOps);
+      for (let u in tmpOps) {
+        if (u >= 0 && u < totalNodes) {
+          hasNonFieldUse[u] = true;
+        }
+      }
+    }
+  }
+
+  // Forward fixpoint: propagate literal / param / call origins across SSA flow edges
+  // and literal-preserving record/tuple adaptations.
+  var changed = true;
+  while (changed) {
+    changed = false;
+    var ae = 0;
+    while (ae < adaptEdges.length) {
+      let src = adaptEdges[ae];
+      let dst = adaptEdges[ae + 1];
+      if (hasLiteral[src] && !hasLiteral[dst]) {
+        hasLiteral[dst] = true;
+        changed = true;
+      }
+      ae += 2;
+    }
+    for (var src = 0; src < totalNodes; src += 1) {
+      let targets = flowTargets[src];
+      if (targets == null) { continue; }
+      let srcLit = hasLiteral[src];
+      let srcPs = nodeSourceParams[src];
+      let srcCs = nodeSourceCalls[src];
+      for (let dst in targets) {
+        if (srcLit && !hasLiteral[dst]) {
+          hasLiteral[dst] = true;
+          changed = true;
+        }
+        if (srcPs != null) {
+          var dstPs = nodeSourceParams[dst];
+          if (dstPs == null) {
+            dstPs = new Array<i32>();
+            nodeSourceParams[dst] = dstPs;
+          }
+          for (let p in srcPs) {
+            if (addUniqueI32(dstPs, p)) { changed = true; }
+          }
+        }
+        if (srcCs != null) {
+          var dstCs = nodeSourceCalls[dst];
+          if (dstCs == null) {
+            dstCs = new Array<i32>();
+            nodeSourceCalls[dst] = dstCs;
+          }
+          for (let ci in srcCs) {
+            if (addUniqueI32(dstCs, ci)) { changed = true; }
+          }
+        }
+      }
+    }
+  }
+
+  // Backward fixpoint: propagate consumer requirements back across SSA flow edges.
+  changed = true;
+  while (changed) {
+    changed = false;
+    for (var src = 0; src < totalNodes; src += 1) {
+      let targets = flowTargets[src];
+      if (targets == null) { continue; }
+      for (let dst in targets) {
+        if (hasNonFieldUse[dst] && !hasNonFieldUse[src]) {
+          hasNonFieldUse[src] = true;
+          changed = true;
+        }
+        if (hasDirectFieldRead[dst] && !hasDirectFieldRead[src]) {
+          hasDirectFieldRead[src] = true;
+          changed = true;
+        }
+        if (flowsToReturn[dst] && !flowsToReturn[src]) {
+          flowsToReturn[src] = true;
+          changed = true;
+        }
+        let dstFws = nodeForwards[dst];
+        if (dstFws != null) {
+          var srcFws = nodeForwards[src];
+          if (srcFws == null) {
+            srcFws = new Array<OpenExplodeForward>();
+            nodeForwards[src] = srcFws;
+          }
+          for (let fw in dstFws) {
+            if (addUniqueForward(srcFws, fw.callIndex, fw.argIndex)) { changed = true; }
+          }
+        }
+      }
+    }
+  }
+
+  // Populate call-site literal args and result consumer summaries.
+  for (var ci = 0; ci < calls.length; ci += 1) {
+    let call = calls[ci];
+    let start = callArgStart[ci];
+    let cnt = callArgCount[ci];
+    for (var k = 0; k < cnt; k += 1) {
+      let av = body.extra[start + k];
+      if (av >= 0 && av < totalNodes && hasLiteral[av]) {
+        call.literalArgs.push(k);
+      }
+    }
+    let inst = callInsts[ci];
+    if (body.op(inst) == IrOp.call || body.op(inst) == IrOp.open_method_call) {
+      call.resultHasNonFieldUse = hasNonFieldUse[inst];
+      call.resultDirectFieldRead = hasDirectFieldRead[inst];
+      call.resultReturned = flowsToReturn[inst];
+      let fws = nodeForwards[inst];
+      if (fws != null) {
+        for (let fw in fws) {
+          call.resultForwards.push(fw);
+        }
+      }
+    }
+  }
+
+  // Populate per-entry-parameter summaries.
+  let paramSummaries = new Array<OpenExplodeParam>(entryParams.length);
+  for (let pv in entryParams) {
+    let fws = if (pv >= 0 && pv < totalNodes && nodeForwards[pv] != null) {
+      nodeForwards[pv] as GrowableArray<OpenExplodeForward>
+    } else {
+      new Array<OpenExplodeForward>()
+    };
+    let onlyFields = pv >= 0 && pv < totalNodes && !hasNonFieldUse[pv];
+    let retWhole = pv >= 0 && pv < totalNodes && flowsToReturn[pv];
+    paramSummaries.push(new OpenExplodeParam(onlyFields, retWhole, fws));
+  }
+
+  // Populate return producer summaries.
+  var returnsLiteral = false;
+  let returnedParams = new Array<i32>();
+  let returnedCalls = new Array<i32>();
+  for (var bi = 0; bi < numBlocks; bi += 1) {
+    if (!activeBlock[bi]) { continue; }
+    for (let i in body.blocks[bi].insts) {
+      if (skippedInsts.has(i) || body.op(i) != IrOp.ret) { continue; }
+      let rv = body.a[i];
+      if (rv < 0 || rv >= totalNodes) { continue; }
+      if (hasLiteral[rv]) {
+        returnsLiteral = true;
+      }
+      let rps = nodeSourceParams[rv];
+      if (rps != null) {
+        for (let p in rps) { addUniqueI32(returnedParams, p); }
+      }
+      let rcs = nodeSourceCalls[rv];
+      if (rcs != null) {
+        for (let ci in rcs) { addUniqueI32(returnedCalls, ci); }
+      }
+    }
+  }
+
+  return new OpenExplosionSummary(
+    paramSummaries, calls, hasTailReturn, returnsLiteral, returnedParams, returnedCalls,
+  );
 }
 
 /** Formats an `OpenBodySummary` into a compact human-readable string. */
