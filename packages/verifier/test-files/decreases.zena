@@ -1,0 +1,260 @@
+// Termination verification (`decreases` clauses) and recursive unfolding tests.
+
+// 1. Direct recursion with valid `decreases`.
+export function countdown(n: i32): i32
+  requires (n >= 0)
+  decreases (n)
+  spec ensures (result == 0)
+{
+  if (n == 0) {
+    return 0;
+  }
+  return countdown(n - 1);
+}
+
+// 2. Direct recursion failing non-negativity (missing `requires (n >= 0)`).
+export function missingNonNeg(n: i32): i32
+  decreases (n)
+{
+  if (n <= 0) {
+    return 0;
+  }
+  return missingNonNeg(n - 1);
+}
+
+// 3. Direct recursion failing strict decrease (passes `n` unchanged).
+export function noDecrease(n: i32): i32
+  requires (n >= 0)
+  decreases (n)
+{
+  if (n == 0) {
+    return 0;
+  }
+  return noDecrease(n);
+}
+
+// 4. Lexicographic 2-tuple `decreases (m, n)` (Ackermann-shaped recursion).
+export function ackStep(m: i32, n: i32): i32
+  requires (m >= 0 && n >= 0)
+  decreases (m, n)
+{
+  if (m == 0) {
+    return n + 1;
+  }
+  if (n == 0) {
+    return ackStep(m - 1, 1);
+  }
+  return ackStep(m, n - 1);
+}
+
+// 5. Broken lexicographic tuple: second component increases while first stays equal.
+export function badLex(m: i32, n: i32): i32
+  requires (m >= 0 && n >= 0 && n < 100)
+  decreases (m, n)
+{
+  if (m == 0) {
+    return n;
+  }
+  return badLex(m, n + 1);
+}
+
+// 6. Mutual recursion with shared decreasing measure.
+export function isEven(n: i32): boolean
+  requires (n >= 0)
+  decreases (n)
+{
+  if (n == 0) {
+    return true;
+  }
+  return isOdd(n - 1);
+}
+
+export function isOdd(n: i32): boolean
+  requires (n >= 0)
+  decreases (n)
+{
+  if (n == 0) {
+    return false;
+  }
+  return isEven(n - 1);
+}
+
+// 7. Mutual recursion with lexicographic tie-breaker (same `n`, second component drops).
+export function ping(n: i32): i32
+  requires (n >= 0)
+  decreases (n, 1)
+{
+  if (n == 0) {
+    return 0;
+  }
+  return pong(n);
+}
+
+export function pong(n: i32): i32
+  requires (n >= 0)
+  decreases (n, 0)
+{
+  if (n == 0) {
+    return 0;
+  }
+  return ping(n - 1);
+}
+
+// 8. Broken mutual recursion: callee in same SCC lacks `decreases`.
+export function mutualWithDec(n: i32): i32
+  requires (n >= 0)
+  decreases (n)
+{
+  if (n == 0) {
+    return 0;
+  }
+  return mutualNoDec(n - 1);
+}
+
+export function mutualNoDec(n: i32): i32
+  requires (n >= 0)
+{
+  if (n == 0) {
+    return 0;
+  }
+  return mutualWithDec(n - 1);
+}
+
+// 9. Loop `decreases` clauses.
+export function loopWhileOk(n: i32): i32
+  requires (n >= 0)
+  spec ensures (result == n)
+{
+  var i = 0;
+  while (i < n)
+    invariant (0 <= i && i <= n)
+    decreases (n - i)
+  {
+    i += 1;
+  }
+  return i;
+}
+
+export function loopWhileStepTwo(n: i32): i32
+  requires (n >= 0)
+{
+  var i = n;
+  while (i > 0)
+    decreases (i)
+  {
+    i -= 2;
+  }
+  return i;
+}
+
+export function loopWhileNoProgress(n: i32): i32
+  requires (n >= 0)
+{
+  var i = n;
+  while (i > 0)
+    decreases (i)
+  {
+    // Forgot to decrement `i`.
+    let _ = i;
+  }
+  return i;
+}
+
+export function loopForOk(n: i32): i32
+  requires (n >= 0)
+{
+  var sum = 0;
+  for (var i = 0; i < n; i += 1)
+    invariant (0 <= i && i <= n)
+    decreases (n - i)
+  {
+    sum += 1;
+  }
+  return sum;
+}
+
+export function loopLexOk(rows: i32, cols: i32): i32
+  requires (rows >= 0 && cols > 0)
+{
+  var r = rows;
+  var c = cols;
+  var steps = 0;
+  while (r > 0)
+    invariant (r >= 0 && c >= 0 && c <= cols)
+    decreases (r, c)
+  {
+    if (c > 0) {
+      c -= 1;
+    } else {
+      r -= 1;
+      c = cols;
+    }
+    steps += 1;
+  }
+  return steps;
+}
+
+// 10. Recursive unfolding in contract clauses is gated on proved `decreases`.
+function sumUpWithDec(n: i32): i32
+  requires (n >= 0)
+  decreases (n)
+{
+  if (n == 0) {
+    return 0;
+  }
+  return n + sumUpWithDec(n - 1);
+}
+
+export function unfoldWithProvedDecreases(): i32
+  spec ensures (sumUpWithDec(1) == 1)
+{
+  return 0;
+}
+
+function sumUpNoDec(n: i32): i32
+  requires (n >= 0)
+{
+  if (n == 0) {
+    return 0;
+  }
+  return n + sumUpNoDec(n - 1);
+}
+
+export function noUnfoldWithoutDecreases(): i32
+  spec ensures (sumUpNoDec(0) == 0)
+{
+  return 0;
+}
+
+function sumUpBadDec(n: i32): i32
+  requires (n >= 0)
+  decreases (n)
+{
+  if (n == 0) {
+    return 0;
+  }
+  return sumUpBadDec(n);
+}
+
+export function noUnfoldWithUnprovedDecreases(): i32
+  spec ensures (sumUpBadDec(0) == 0)
+{
+  return 0;
+}
+
+// 11. Pure call inside a callee's `ensures` clause is unfolded.
+function isTiny(n: i32): boolean {
+  return n >= 0 && n < 10;
+}
+
+function makeTiny(): i32
+  spec ensures (isTiny(result))
+{
+  return 3;
+}
+
+export function usesPureCallInCalleeEnsures(): i32
+  spec ensures (result >= 0 && result < 10)
+{
+  return makeTiny();
+}

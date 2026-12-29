@@ -965,6 +965,8 @@ export enum ContractKind {
   Where,
   /** `assert (c);` in statement position: holds at that point in the body. */
   Assert,
+  /** `decreases (e1, e2, ...)`: termination measure on a function, method, or loop. */
+  Decreases,
 }
 
 /** The keyword a clause of `kind` is written with. */
@@ -975,6 +977,7 @@ export function contractKeyword(kind: ContractKind): String {
     case ContractKind.Invariant: 'invariant'
     case ContractKind.Where: 'where'
     case ContractKind.Assert: 'assert'
+    case ContractKind.Decreases: 'decreases'
   };
 }
 
@@ -1030,7 +1033,22 @@ export final class ContractClause(
    * the failure is of a cast, which is not written beside the clause.
    */
   text: String,
-  loc: SourceLocation | null) extends Node
+  loc: SourceLocation | null,
+  /**
+   * All measure expressions of a `decreases (e1, e2, ...)` clause, in order
+   * (with `condition == measures[0]`), or null for other clause kinds.
+   */
+  measures: GrowableArray<Expression> | null = null) extends Node
+
+/** The measure expressions of a `decreases` clause, in lexicographic order. */
+export function decreasesMeasuresOf(clause: ContractClause): GrowableArray<Expression> {
+  if (clause.measures != null) {
+    return clause.measures as GrowableArray<Expression>;
+  }
+  let single = new GrowableArray<Expression>(1);
+  single.push(clause.condition);
+  return single;
+}
 
 /** Whether `contracts` holds an `ensures` clause. */
 export function hasEnsuresClause(contracts: GrowableArray<ContractClause> | null): boolean {

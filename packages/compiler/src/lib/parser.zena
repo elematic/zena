@@ -1309,35 +1309,52 @@ export final class Parser {
    */
   #isFunctionContractAt(offset: i32): boolean {
     let keyword = this.#clauseKeywordAt(offset);
-    return this.#isNameAt(keyword, 'requires') || this.#isNameAt(keyword, 'ensures');
+    return this.#isNameAt(keyword, 'requires') ||
+      this.#isNameAt(keyword, 'ensures') ||
+      this.#isNameAt(keyword, 'decreases');
   }
 
   /**
-   * The `requires` and `ensures` clauses that follow a signature, or null
-   * when there are none.
+   * The `requires`, `ensures`, and `decreases` clauses that follow a
+   * signature, or null when there are none.
    */
   #parseFunctionContracts(): GrowableArray<ContractClause> | null {
     if (!this.#isFunctionContractAt(0)) { return null; }
     let clauses = new Array<ContractClause>(2);
     while (this.#isFunctionContractAt(0)) {
-      let kind = if (this.#isNameAt(this.#clauseKeywordAt(0), 'requires')) {
-        ContractKind.Requires
+      let kw = this.#clauseKeywordAt(0);
+      if (this.#isNameAt(kw, 'decreases')) {
+        clauses.push(this.#parseDecreasesClause());
       } else {
-        ContractKind.Ensures
-      };
-      clauses.push(this.#parseContractClause(kind));
+        let kind = if (this.#isNameAt(kw, 'requires')) {
+          ContractKind.Requires
+        } else {
+          ContractKind.Ensures
+        };
+        clauses.push(this.#parseContractClause(kind));
+      }
     }
     return clauses;
   }
 
   /**
-   * Where an `invariant (...)` clause, marked `debug` or not, ends, when
-   * one starts `offset` past the current token: the offset just past
+   * Where an `invariant (...)` clause, marked `debug`/`spec` or not, ends,
+   * when one starts `offset` past the current token: the offset just past
    * its `)`. Otherwise -1.
    */
   #invariantClauseEnd(offset: i32): i32 {
+    return this.#namedClauseEnd(offset, false);
+  }
+
+  #loopClauseEnd(offset: i32): i32 {
+    return this.#namedClauseEnd(offset, true);
+  }
+
+  #namedClauseEnd(offset: i32, allowDecreases: boolean): i32 {
     let keyword = this.#clauseKeywordAt(offset);
-    if (!this.#isNameAt(keyword, 'invariant')) { return -1; }
+    let isInv = this.#isNameAt(keyword, 'invariant');
+    let isDec = allowDecreases && this.#isNameAt(keyword, 'decreases');
+    if (!isInv && !isDec) { return -1; }
     var i = keyword + 1;
     if (this.#tokens[this.#current + i].kind != TokenType.LParen) { return -1; }
     var depth = 0;
@@ -1369,28 +1386,33 @@ export final class Parser {
   }
 
   /**
-   * Whether an `invariant` clause starts at the current token. A loop's
-   * body can be any statement, so `while (c) invariant(x);` is a loop
+   * Whether an `invariant` or `decreases` clause starts at the current token.
+   * A loop's body can be any statement, so `while (c) invariant(x);` is a loop
    * that calls a function. The word is a clause keyword only when its
-   * parenthesized condition is followed by `{` or by another clause,
+   * parenthesized clause is followed by `{` or by another loop clause,
    * which a call statement never is.
    */
   #isLoopInvariantAhead(): boolean {
-    let end = this.#invariantClauseEnd(0);
+    let end = this.#loopClauseEnd(0);
     if (end < 0) { return false; }
     return this.#tokens[this.#current + end].kind == TokenType.LBrace ||
-        this.#invariantClauseEnd(end) >= 0;
+        this.#loopClauseEnd(end) >= 0;
   }
 
   /**
-   * The `invariant` clauses that follow a loop's header, or null when
-   * there are none.
+   * The `invariant` and `decreases` clauses that follow a loop's header,
+   * or null when there are none.
    */
   #parseLoopInvariants(): GrowableArray<ContractClause> | null {
     if (!this.#isLoopInvariantAhead()) { return null; }
     let clauses = new Array<ContractClause>(2);
     while (this.#isLoopInvariantAhead()) {
-      clauses.push(this.#parseContractClause(ContractKind.Invariant));
+      let kw = this.#clauseKeywordAt(0);
+      if (this.#isNameAt(kw, 'decreases')) {
+        clauses.push(this.#parseDecreasesClause());
+      } else {
+        clauses.push(this.#parseContractClause(ContractKind.Invariant));
+      }
     }
     return clauses;
   }
@@ -1477,6 +1499,30 @@ export final class Parser {
     let loc = this.#makeLocation(startToken);
     let text = this.#source.sliceBytes(loc.start, loc.end);
     return new ContractClause(kind, condition, mode, text, loc);
+  }
+
+  #parseDecreasesClause(): ContractClause {
+    let startToken = this.#peek();
+    let rawMode = this.#clauseModifierAt(0);
+    if (rawMode != ContractMode.Checked) {
+      this.#advance();
+    }
+    this.#advance();
+    this.#consume(TokenType.LParen,
+        "Expected '(' after 'decreases': the measure is written in parentheses, as in 'decreases (n)'");
+    let measures = new GrowableArray<Expression>(2);
+    measures.push(this.#parseExpression());
+    while (this.#match(TokenType.Comma)) {
+      if (this.#check(TokenType.RParen)) { break; }
+      measures.push(this.#parseExpression());
+    }
+    this.#consume(TokenType.RParen, "Expected ')' after the 'decreases' measure");
+    let loc = this.#makeLocation(startToken);
+    let text = this.#source.sliceBytes(loc.start, loc.end);
+    // `decreases` is always proof-only (`Spec`); keep `Debug` only so the
+    // checker reports a clear diagnostic if someone wrote `debug decreases`.
+    let mode = if (rawMode == ContractMode.Debug) ContractMode.Debug else ContractMode.Spec;
+    return new ContractClause(ContractKind.Decreases, measures[0], mode, text, loc, measures);
   }
 
   #parseReturnStatement(startToken: Token, isTail: boolean): ReturnStatement {

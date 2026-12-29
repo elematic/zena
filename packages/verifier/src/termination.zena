@@ -1,0 +1,201 @@
+/**
+ * Call-graph SCC analysis for termination verification (`decreases` clauses)
+ * and `decreases`-gated recursive pure function unfolding
+ * (docs/design/verifier.md, "Termination", "Unfolding").
+ *
+ * Strictly free of `wasm.zena` and `wasm-module.zena` imports.
+ */
+import {HashMap, HashSet} from 'zena:collections';
+import {OpenDecreasesMeasure} from 'compiler/codegen/ir/open-ir';
+import {OpenFunction, OpenFunctionKind, OpenProgram} from 'compiler/codegen/ir/open-program';
+import {DirectCall, OpenMethodCall, resolveOpenCall} from './open-ir-helpers.zena';
+
+/**
+ * Strongly connected components of the static call graph over an `OpenProgram`,
+ * ordered in reverse topological order (callees before callers) by Tarjan's
+ * algorithm.
+ */
+export final class TerminationGraph {
+  #openProgram: OpenProgram;
+  #sccOf = new HashMap<String, i32>();
+  #sccSize = new HashMap<i32, i32>();
+  #selfRecursive = new HashSet<String>();
+  #sccs = new GrowableArray<GrowableArray<OpenFunction>>();
+  #funcByKey = new HashMap<String, OpenFunction>();
+  #edges = new HashMap<String, GrowableArray<String>>();
+
+  new(openProgram: OpenProgram, openWorld: boolean) : #openProgram = openProgram {
+    let nodes = new GrowableArray<OpenFunction>();
+    for (let func in openProgram.functions) {
+      if (func.kind == OpenFunctionKind.ClauseOnly || func.isExternal) {
+        continue;
+      }
+      if (this.#funcByKey.has(func.key)) {
+        continue;
+      }
+      this.#funcByKey[func.key] = func;
+      nodes.push(func);
+    }
+
+    // Build call edges from each lowered OpenBody.
+    for (let func in nodes) {
+      let body = openProgram.ensureLowered(func);
+      let adj = new GrowableArray<String>();
+      let seen = new HashSet<String>();
+      if (body != null) {
+        for (let block in body.blocks) {
+          for (let inst in block.insts) {
+            match (resolveOpenCall(openProgram, openWorld, body, inst)) {
+              case DirectCall {callee}: {
+                if (this.#funcByKey.has(callee.key)) {
+                  if (callee.key == func.key) {
+                    this.#selfRecursive.add(func.key);
+                  }
+                  if (!seen.has(callee.key)) {
+                    seen.add(callee.key);
+                    adj.push(callee.key);
+                  }
+                }
+              }
+              case OpenMethodCall {declared}: {
+                if (declared != null && this.#funcByKey.has(declared.key)) {
+                  if (declared.key == func.key) {
+                    this.#selfRecursive.add(func.key);
+                  }
+                  if (!seen.has(declared.key)) {
+                    seen.add(declared.key);
+                    adj.push(declared.key);
+                  }
+                }
+              }
+              case _: {}
+            }
+          }
+        }
+      }
+      this.#edges[func.key] = adj;
+    }
+
+    // Tarjan's SCC algorithm (iterative DFS to avoid stack overflow on large programs).
+    let indexMap = new HashMap<String, i32>();
+    let lowlink = new HashMap<String, i32>();
+    let onStack = new HashSet<String>();
+    let tarjanStack = new GrowableArray<String>();
+    var nextIndex = 0;
+
+    let dfsNode = new GrowableArray<String>();
+    let dfsEdgeIdx = new GrowableArray<i32>();
+
+    for (let startFn in nodes) {
+      let startKey = startFn.key;
+      if (indexMap.has(startKey)) {
+        continue;
+      }
+      indexMap[startKey] = nextIndex;
+      lowlink[startKey] = nextIndex;
+      nextIndex += 1;
+      tarjanStack.push(startKey);
+      onStack.add(startKey);
+      dfsNode.push(startKey);
+      dfsEdgeIdx.push(0);
+
+      while (dfsNode.length > 0) {
+        let topIdx = dfsNode.length - 1;
+        let v = dfsNode[topIdx];
+        let ei = dfsEdgeIdx[topIdx];
+        let adj = this.#edges.get(v) ?? new GrowableArray<String>();
+        if (ei < adj.length) {
+          dfsEdgeIdx[topIdx] = ei + 1;
+          let w = adj[ei];
+          if (!indexMap.has(w)) {
+            indexMap[w] = nextIndex;
+            lowlink[w] = nextIndex;
+            nextIndex += 1;
+            tarjanStack.push(w);
+            onStack.add(w);
+            dfsNode.push(w);
+            dfsEdgeIdx.push(0);
+          } else if (onStack.has(w)) {
+            let lv = lowlink.get(v) ?? 0;
+            let iw = indexMap.get(w) ?? 0;
+            if (iw < lv) {
+              lowlink[v] = iw;
+            }
+          }
+        } else {
+          dfsNode.pop();
+          dfsEdgeIdx.pop();
+          let lv = lowlink.get(v) ?? 0;
+          if (dfsNode.length > 0) {
+            let parent = dfsNode[dfsNode.length - 1];
+            let lp = lowlink.get(parent) ?? 0;
+            if (lv < lp) {
+              lowlink[parent] = lv;
+            }
+          }
+          if (lv == (indexMap.get(v) ?? -1)) {
+            let sccId = this.#sccs.length;
+            let comp = new GrowableArray<OpenFunction>();
+            while (tarjanStack.length > 0) {
+              let w = tarjanStack.pop();
+              onStack.delete(w);
+              this.#sccOf[w] = sccId;
+              if (let (true, wFn) = this.#funcByKey.get(w)) {
+                comp.push(wFn);
+              }
+              if (w == v) {
+                break;
+              }
+            }
+            this.#sccSize[sccId] = comp.length;
+            this.#sccs.push(comp);
+          }
+        }
+      }
+    }
+  }
+
+  /** Whether `func` participates in direct or mutual recursion. */
+  isRecursive(func: OpenFunction): boolean {
+    if (this.#selfRecursive.has(func.key)) {
+      return true;
+    }
+    if (let (true, scc) = this.#sccOf.get(func.key)) {
+      return (this.#sccSize.get(scc) ?? 0) > 1;
+    }
+    return false;
+  }
+
+  /** Whether `caller` and `callee` belong to the same recursive SCC. */
+  inSameScc(caller: OpenFunction, callee: OpenFunction): boolean {
+    if (!this.isRecursive(caller)) {
+      return false;
+    }
+    if (let (true, sa) = this.#sccOf.get(caller.key)) {
+      if (let (true, sb) = this.#sccOf.get(callee.key)) {
+        return sa == sb;
+      }
+    }
+    return false;
+  }
+
+  /** The function-level `OpenDecreasesMeasure` of `func`, or null if none. */
+  entryDecreasesOf(func: OpenFunction): OpenDecreasesMeasure | null {
+    let body = this.#openProgram.ensureLowered(func);
+    let sources = body?.sources ?? null;
+    if (sources == null) {
+      return null;
+    }
+    for (let dec in sources.decreases) {
+      if (dec.header < 0 && !dec.isBackEdge) {
+        return dec;
+      }
+    }
+    return null;
+  }
+
+  /** SCCs in reverse topological order (callees before callers). */
+  sccs(): GrowableArray<GrowableArray<OpenFunction>> {
+    return this.#sccs;
+  }
+}

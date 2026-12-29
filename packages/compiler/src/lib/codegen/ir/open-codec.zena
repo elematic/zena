@@ -41,7 +41,7 @@ import {
 import { getTypeUniqueKey } from '../codegen-utils.zena';
 import { IrBlock, IrOp } from './opcodes.zena';
 import {
-  OpenBody, OpenBorrowEvent, OpenCell, OpenClauseCheck, OpenClosureEnv,
+  OpenBody, OpenBorrowEvent, OpenCell, OpenClauseCheck, OpenClosureEnv, OpenDecreasesMeasure,
   OpenExceptionPayload, OpenFinallyRouting, OpenInlineSlots, OpenIter,
   OpenMoveEvent, OpenMoveKind, OpenOldValue, OpenRef, OpenRefAdoptReturn,
   OpenRefArrayMethod, OpenRefArrayPatOp, OpenRefAwait, OpenRefBigIntLit,
@@ -1929,6 +1929,20 @@ function writeOpenSources(w: BinaryWriter, sources: OpenSources) {
     w.i32(o.endPos);
   }
 
+  // decreases (e1, e2, ...) evaluations.
+  w.i32(sources.decreases.length);
+  for (let d in sources.decreases) {
+    w.optNodeId(d.clause as Node);
+    w.i32(d.header);
+    w.bool(d.isBackEdge);
+    w.i32(d.block);
+    w.i32(d.first);
+    w.i32(d.values.length);
+    for (let v in d.values) {
+      w.i32(v);
+    }
+  }
+
   if (!sources.recordDetails) {
     return;
   }
@@ -2043,6 +2057,30 @@ function readOpenSources(
     }
     sources.olds.push(new OpenOldValue(
       callNode, clauseNode, value, first, last, startBlock, startPos, endBlock, endPos,
+    ));
+  }
+
+  let decCount = r.i32();
+  if (decCount < 0) { r.ok = false; return null; }
+  for (var i = 0; i < decCount; i += 1) {
+    let clauseId = r.i32();
+    let header = r.i32();
+    let isBackEdge = r.bool();
+    let block = r.i32();
+    let first = r.i32();
+    let vCount = r.i32();
+    if (vCount < 0) { r.ok = false; return null; }
+    let vals = new GrowableArray<i32>(vCount);
+    for (var j = 0; j < vCount; j += 1) {
+      vals.push(r.i32());
+    }
+    let clauseNode = if (nodeTable != null) nodeTable.get(clauseId) else null;
+    if (!(clauseNode is ContractClause)) {
+      r.ok = false;
+      return null;
+    }
+    sources.decreases.push(new OpenDecreasesMeasure(
+      clauseNode, header, isBackEdge, block, first, vals,
     ));
   }
 

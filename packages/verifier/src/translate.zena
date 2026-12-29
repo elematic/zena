@@ -49,6 +49,7 @@ import {IrOp, isIrTerminator} from 'compiler/codegen/ir/opcodes';
 import {
   OpenBody,
   OpenClauseCheck,
+  OpenDecreasesMeasure,
   OpenRefClass,
   OpenRefCtorAlloc,
   OpenRefGenericAs,
@@ -72,6 +73,7 @@ import {OpenFunction, OpenFunctionKind, OpenProgram} from 'compiler/codegen/ir/o
 import {OpenStateSet, OpenWriteBounds} from 'compiler/codegen/ir/open-writes';
 import {Sort, Term, TermKind, Terms, Width} from 'zena-lang:smt';
 import {Constructors, Maker, classKeyOf, isConstructorFunction} from './constructors.zena';
+import {TerminationGraph} from './termination.zena';
 import {
   DirectCall,
   InterfaceCall,
@@ -86,6 +88,7 @@ import {
   displayName,
   isOpenNonNullReference,
   isOpenReferenceType,
+  isOpenUnsignedInteger,
   isSemanticUnsignedInteger,
   openArrayAccessAt,
   openArrayAllocAt,
@@ -539,9 +542,12 @@ export function translate(
   func: OpenFunction | null = null,
   checkTraps: boolean = false,
   openWorld: boolean = false,
+  termination: TerminationGraph | null = null,
+  provedTermination: HashSet<String> | null = null,
 ): Translation {
   return new Translator(
-    body, openProgram, null, bounds, hasReceiver, constructors, reading, func, checkTraps, openWorld
+    body, openProgram, null, bounds, hasReceiver, constructors, reading, func, checkTraps, openWorld,
+    true, termination, provedTermination,
   ).run();
 }
 
@@ -1023,6 +1029,32 @@ final class InvariantCheck {
 }
 
 /**
+ * A `decreases` tuple evaluated at function entry, loop body entry, or a loop
+ * back-edge, kept as SMT terms for non-negativity and lexicographic checks.
+ */
+final class MeasuredTerms {
+  clause: ContractClause;
+  header: i32;
+  isBackEdge: boolean;
+  began: Term;
+  evaluated: Term;
+  granted: Term;
+  values: GrowableArray<Term>;
+  isUnsigned: GrowableArray<boolean>;
+
+  new(
+    this.clause,
+    this.header,
+    this.isBackEdge,
+    this.began,
+    this.evaluated,
+    this.granted,
+    this.values,
+    this.isUnsigned,
+  );
+}
+
+/**
  * The most facts proposed for one loop. When a clause needs the facts
  * of its body, each fact costs a question for every edge into its
  * loop's header, in each round (`Verifier.#settleLoopFacts`).
@@ -1389,6 +1421,12 @@ final class Translator {
   /** Instructions inside non-runtime (`spec`/`debug`/`isFact`) clause checks, which never trap at runtime. */
   #isUnrunTrap: FixedArray<boolean>;
   #returns = new GrowableArray<Return>();
+  #termination: TerminationGraph | null;
+  #provedTermination: HashSet<String> | null;
+  #decreasesByFirst = new HashMap<i32, OpenDecreasesMeasure>();
+  #decreasesSnapshots = new GrowableArray<MeasuredTerms>();
+  var #entryDecreases: MeasuredTerms | null = null;
+  #inClauseContext: boolean;
 
   new(
     body: OpenBody,
@@ -1402,6 +1440,9 @@ final class Translator {
     this.#checkTraps = false,
     this.#openWorld = false,
     this.#readsCallees = true,
+    this.#termination = null,
+    this.#provedTermination = null,
+    this.#inClauseContext = false,
   )
     : #body = body,
       #terms = view?.terms ?? new Terms(),
@@ -1473,6 +1514,11 @@ final class Translator {
     return this.#formulas.get(check);
   }
 
+  /** The function-entry `decreases` tuple evaluated in this translation, if any. */
+  entryDecreases(): MeasuredTerms | null {
+    return this.#entryDecreases;
+  }
+
   /**
    * What the translation supposed of the objects whose fields it read,
    * from their classes' constructors (`#supposeMade`): for each, that
@@ -1537,8 +1583,22 @@ final class Translator {
     this.#readsBodiesForRequires = true;
   }
 
+  /** Whether `inst` is inside any non-runtime-only contract clause of this body. */
+  #isInClause(inst: i32): boolean {
+    let sources = this.#body.sources;
+    if (sources == null) {
+      return false;
+    }
+    for (let record in sources.clauses) {
+      if (!record.isRuntimeOnly && inst >= record.first && inst <= record.check) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /**
-   * Whether `inst` is an instruction of a `requires` check of the
+   * Whether `inst` is an instruction of a `requires` or `ensures` check of the
    * body: one from the first instruction of the condition to the
    * check's `br_if`.
    */
@@ -1552,7 +1612,8 @@ final class Translator {
         continue;
       }
       if (
-        record.clause.kind == ContractKind.Requires && inst >= record.first && inst <= record.check
+        (record.clause.kind == ContractKind.Requires || record.clause.kind == ContractKind.Ensures) &&
+        inst >= record.first && inst <= record.check
       ) {
         return true;
       }
@@ -1835,6 +1896,7 @@ final class Translator {
       return this.#result;
     }
     this.#askAboutInvariants();
+    this.#askAboutDecreases();
     this.#collectNames();
     this.#keepReadable();
     return this.#result;
@@ -1986,6 +2048,9 @@ final class Translator {
       }
     }
     let unset = this.#terms.booleanConstant(true);
+    for (let dec in sources.decreases) {
+      this.#decreasesByFirst[dec.first] = dec;
+    }
     for (let record in sources.olds) {
       // An `e` that made no instruction has a value from before
       // `first`, such as a parameter, and nothing to compute.
@@ -2334,6 +2399,34 @@ final class Translator {
         }
       }
       this.#formulas[inst] = new ClauseFormula(began, holds, isTrue, this.#granted);
+      if (clause.kind == ContractKind.Decreases) {
+        if (let (true, dec) = this.#decreasesByFirst.get(record.first)) {
+          let values = new GrowableArray<Term>();
+          let isUnsigned = new GrowableArray<boolean>();
+          for (let v in dec.values) {
+            values.push(this.#termOf(v));
+            isUnsigned.push(isOpenUnsignedInteger(this.#resolvedTypeOf(v)));
+          }
+          let measured = new MeasuredTerms(
+            clause,
+            dec.header,
+            dec.isBackEdge,
+            began,
+            reached,
+            this.#granted,
+            values,
+            isUnsigned,
+          );
+          if (dec.header < 0 && !dec.isBackEdge) {
+            this.#entryDecreases = measured;
+          }
+          if (this.#view == null) {
+            this.#decreasesSnapshots.push(measured);
+          }
+        }
+        this.#addEdge(passing.target, began, passing.argStart);
+        return;
+      }
       if (
         this.#isInvariantView ||
         (this.#view != null && !this.#isRead && this.#watched < 0 &&
@@ -3823,6 +3916,140 @@ final class Translator {
     }
   }
 
+  /** Whether every signed component of `measured` is non-negative (`>= 0`). */
+  #measureNonNegative(measured: MeasuredTerms): Term {
+    let terms = this.#terms;
+    var ok = terms.booleanConstant(true);
+    for (var i = 0; i < measured.values.length; i += 1) {
+      if (!measured.isUnsigned[i]) {
+        let v = measured.values[i];
+        let zero = terms.bitVectorConstant(0, terms.width(v));
+        ok = terms.and(ok, terms.signedGreaterOrEqual(v, zero));
+      }
+    }
+    return ok;
+  }
+
+  /** Compares one component pair `(a < b, a == b)`, handling width or signedness mismatches. */
+  #compareMeasureComponent(
+    a: Term,
+    aUnsigned: boolean,
+    b: Term,
+    bUnsigned: boolean,
+  ): inline (Term, Term) {
+    let terms = this.#terms;
+    let wa = terms.width(a);
+    let wb = terms.width(b);
+    if (wa == wb && aUnsigned == bUnsigned) {
+      let lt = if (aUnsigned) terms.unsignedLess(a, b) else terms.signedLess(a, b);
+      return (lt, terms.equal(a, b));
+    }
+    var target = if (wa > wb) wa else wb;
+    if (aUnsigned != bUnsigned && target < 64) {
+      target = 64 as Width;
+    }
+    let ea = if (aUnsigned) terms.zeroExtend(a, target) else terms.signExtend(a, target);
+    let eb = if (bUnsigned) terms.zeroExtend(b, target) else terms.signExtend(b, target);
+    if (aUnsigned == bUnsigned) {
+      let lt = if (aUnsigned) terms.unsignedLess(ea, eb) else terms.signedLess(ea, eb);
+      return (lt, terms.equal(ea, eb));
+    }
+    if (target < 64) {
+      return (terms.signedLess(ea, eb), terms.equal(ea, eb));
+    }
+    let zero64 = terms.bitVectorConstant(0, 64 as Width);
+    if (aUnsigned) {
+      // a is u64 (>= 0), b is i64: a < b iff b >= 0 && u(a) < u(b).
+      let bNonNeg = terms.signedGreaterOrEqual(eb, zero64);
+      return (
+        terms.and(bNonNeg, terms.unsignedLess(ea, eb)),
+        terms.and(bNonNeg, terms.equal(ea, eb)),
+      );
+    }
+    // a is i64, b is u64 (>= 0): a < b iff a < 0 || u(a) < u(b).
+    let aNonNeg = terms.signedGreaterOrEqual(ea, zero64);
+    return (
+      terms.or(terms.not(aNonNeg), terms.unsignedLess(ea, eb)),
+      terms.and(aNonNeg, terms.equal(ea, eb)),
+    );
+  }
+
+  /** Whether `next` is strictly lexicographically smaller than `prev`. */
+  #measureDecreases(next: MeasuredTerms, prev: MeasuredTerms): Term {
+    let terms = this.#terms;
+    let len = if (next.values.length > prev.values.length) {
+      next.values.length
+    } else {
+      prev.values.length
+    };
+    let zero64 = terms.bitVectorConstant(0, 64 as Width);
+    var dec = terms.booleanConstant(false);
+    var eqPrefix = terms.booleanConstant(true);
+    for (var i = 0; i < len; i += 1) {
+      let a = if (i < next.values.length) next.values[i] else zero64;
+      let au = if (i < next.isUnsigned.length) next.isUnsigned[i] else false;
+      let b = if (i < prev.values.length) prev.values[i] else zero64;
+      let bu = if (i < prev.isUnsigned.length) prev.isUnsigned[i] else false;
+      let (lt, eq) = this.#compareMeasureComponent(a, au, b, bu);
+      dec = terms.or(dec, terms.and(eqPrefix, lt));
+      eqPrefix = terms.and(eqPrefix, eq);
+    }
+    return dec;
+  }
+
+  /** Emits termination checks for function-entry and loop `decreases` measures. */
+  #askAboutDecreases(): void {
+    let terms = this.#terms;
+    let none = new GrowableArray<Term>();
+    let loopStarts = new HashMap<i32, MeasuredTerms>();
+    let loopBacks = new HashMap<i32, MeasuredTerms>();
+    let loopHeaders = new GrowableArray<i32>();
+
+    for (let snap in this.#decreasesSnapshots) {
+      if (snap.header < 0 && !snap.isBackEdge) {
+        let nonNeg = this.#measureNonNegative(snap);
+        let holds = terms.and(snap.evaluated, nonNeg);
+        let questions = new GrowableArray<Question>();
+        questions.push(
+          new Question(Stage.AtCheck, terms.and(snap.began, terms.not(holds)), none, snap.granted)
+        );
+        let established = this.#unknown('proved decreases entry', Sort.boolean(), -1);
+        this.#result.checks.push(new ClauseCheck(snap.clause, questions, established, null, null));
+      } else if (snap.header >= 0) {
+        if (!snap.isBackEdge) {
+          if (!loopStarts.has(snap.header)) {
+            loopHeaders.push(snap.header);
+          }
+          loopStarts[snap.header] = snap;
+        } else {
+          loopBacks[snap.header] = snap;
+        }
+      }
+    }
+
+    for (let header in loopHeaders) {
+      if (let (true, start) = loopStarts.get(header)) {
+        let questions = new GrowableArray<Question>();
+        let nonNegHolds = terms.and(start.evaluated, this.#measureNonNegative(start));
+        questions.push(
+          new Question(
+            Stage.AtCheck, terms.and(start.began, terms.not(nonNegHolds)), none, start.granted
+          )
+        );
+        if (let (true, back) = loopBacks.get(header)) {
+          let decHolds = terms.and(back.evaluated, this.#measureDecreases(back, start));
+          questions.push(
+            new Question(
+              Stage.AtCheck, terms.and(back.began, terms.not(decHolds)), none, back.granted
+            )
+          );
+        }
+        let established = this.#unknown(`proved decreases loop ${header}`, Sort.boolean(), -1);
+        this.#result.checks.push(new ClauseCheck(start.clause, questions, established, null, null));
+      }
+    }
+  }
+
   /**
    * `formula`, which is about a turn of `loop`, as it reads for the turn
    * that begins by edge number `edge` into the header. The header's
@@ -3925,7 +4152,8 @@ final class Translator {
     let body = this.#body;
     let terms = this.#terms;
     let heapBefore = this.#stateNow();
-    let readable = this.#readableBody(callee);
+    let inClause = this.#inClauseContext || this.#readsBodiesForRequires || this.#isInClause(inst);
+    let readable = this.#readableBody(callee, inClause);
     let inner = this.#reading?.of(inst);
     let path = this.#path;
     let mayRead = readable != null && path != null &&
@@ -3948,7 +4176,7 @@ final class Translator {
     }
     let grantedBefore = this.#granted;
     let bodyReturned = if (isRead && readable != null && inner != null && path != null) {
-      this.#readBody(inst, callee, arguments, readable, inner, pathTo(path, inst), heapBefore, reached)
+      this.#readBody(inst, callee, arguments, readable, inner, pathTo(path, inst), heapBefore, reached, inClause)
     } else {
       terms.booleanConstant(true)
     };
@@ -4088,8 +4316,24 @@ final class Translator {
     let body = this.#body;
     let terms = this.#terms;
     let inst = at;
+    let inSameScc = this.#view == null &&
+      this.#func != null &&
+      this.#termination != null &&
+      this.#termination.inSameScc(this.#func as OpenFunction, callee);
+    let callerDec = this.#entryDecreases;
     let calleeBody = this.#bodyWithClauses(callee);
     if (calleeBody == null) {
+      if (inSameScc && callerDec != null) {
+        let questions = new GrowableArray<Question>();
+        questions.push(new Question(Stage.AtCall, reached, new GrowableArray<Term>(), grantedBefore));
+        let established = this.#unknown(`proved decreases at %${inst}`, Sort.boolean(), -1);
+        let check = new ClauseCheck(
+          callerDec.clause, questions, established, displayName(callee), callSite
+        );
+        check.callInst = inst;
+        check.calleeFunc = callee;
+        this.#result.checks.push(check);
+      }
       return returned;
     }
     let calleeSources = calleeBody.sources;
@@ -4235,6 +4479,9 @@ final class Translator {
       false,
       this.#openWorld,
       false,
+      this.#termination,
+      this.#provedTermination,
+      true,
     );
     let path = this.#path;
     if (path != null && this.#readsCallees) {
@@ -4307,16 +4554,55 @@ final class Translator {
         }
       }
     }
+    if (inSameScc && callerDec != null) {
+      let calleeDec = seen.entryDecreases();
+      let questions = new GrowableArray<Question>();
+      if (calleeDec == null) {
+        questions.push(new Question(Stage.AtCall, reached, new GrowableArray<Term>(), grantedAtCall));
+      } else {
+        let decHolds = terms.and(
+          this.#measureNonNegative(calleeDec),
+          this.#measureDecreases(calleeDec, callerDec),
+        );
+        let fails = terms.and(
+          reached,
+          terms.and(calleeDec.began, terms.not(terms.and(calleeDec.evaluated, decHolds))),
+        );
+        questions.push(
+          new Question(
+            Stage.AtCall,
+            fails,
+            new GrowableArray<Term>(),
+            terms.and(grantedAtCall, terms.implies(reached, calleeDec.granted)),
+          )
+        );
+      }
+      let established = this.#unknown(`proved decreases at %${inst}`, Sort.boolean(), -1);
+      let check = new ClauseCheck(
+        callerDec.clause, questions, established, displayName(callee), callSite
+      );
+      check.callInst = inst;
+      check.calleeFunc = callee;
+      this.#result.checks.push(check);
+    }
     return after;
   }
 
-  #readableBody(callee: OpenFunction): OpenBody | null {
+  #readableBody(callee: OpenFunction, inClause: boolean = false): OpenBody | null {
     if (
       (!this.#readsCallees && !this.#readsBodiesForRequires) ||
       callee.kind == OpenFunctionKind.ClauseOnly ||
       callee.isExternal ||
       !openReturnsAtOnce(callee) ||
       (!this.#isVerified(callee) && !callee.isTransparent)
+    ) {
+      return null;
+    }
+    if (
+      inClause &&
+      this.#termination != null &&
+      this.#termination.isRecursive(callee) &&
+      (this.#provedTermination == null || !this.#provedTermination.has(callee.key))
     ) {
       return null;
     }
@@ -4336,6 +4622,7 @@ final class Translator {
     path: GrowableArray<CallStep>,
     heapBefore: State,
     reached: Term,
+    inClause: boolean = false,
   ): Term {
     let body = this.#body;
     let terms = this.#terms;
@@ -4390,6 +4677,9 @@ final class Translator {
       false,
       this.#openWorld,
       this.#readsCallees || this.#readsBodiesForRequires,
+      this.#termination,
+      this.#provedTermination,
+      inClause,
     );
     seen.readForCall(path);
     let read = seen.run();

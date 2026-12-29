@@ -15,7 +15,7 @@ import {
   Statement, VariableDeclaration, UsingStatement, ShieldedStatement, AssertStatement, FunctionDeclaration, ModuleAccessorDeclaration, ExpressionStatement, BlockStatement, ReturnStatement, YieldStatement, BreakStatement, ContinueStatement, IfStatement, WhileStatement, ForStatement, ForInStatement, ClassDeclaration, InterfaceDeclaration, EnumDeclaration, MixinDeclaration, TypeAliasDeclaration, Decorator, ImportDeclaration, ExportAllDeclaration, ExportFromDeclaration, DeclareFunction, SymbolDeclaration, isSymbolFieldDeclaration, // Patterns
   Pattern, BindingPattern, IdentifierPattern, RecordPattern, TuplePattern, ArrayPattern, RestPattern, AsPattern, ClassPattern, LogicalPattern, AssignmentPattern, AbsencePattern, LiteralPattern, // Type Annotations
   TypeAnnotation, NamedTypeAnnotation, UnionTypeAnnotation, NullableTypeAnnotation, FunctionTypeAnnotation, LiteralTypeAnnotation, TemplateLiteralTypeAnnotation, RecordTypeAnnotation, TupleTypeAnnotation, InlineTypeAnnotation, ThisTypeAnnotation, // Direct Node variants
-  TemplateElement, PropertyAssignment, SpreadElement, MapEntry, BindingProperty, LetPatternCondition, TypeParameter, Parameter, CaseClassParam, SealedVariant, FieldDefinition, MethodDefinition, AccessorDeclaration, SetterInfo, ConditionalConstraint, ConditionalBlock, FieldInitializer, SuperInitializer, MethodSignature, AccessorSignature, CatchClause, PropertySignature, ImportSpecifier, SymbolPropertyName, ContractClause, ContractMode, contractKeyword, contractModifier,
+  TemplateElement, PropertyAssignment, SpreadElement, MapEntry, BindingProperty, LetPatternCondition, TypeParameter, Parameter, CaseClassParam, SealedVariant, FieldDefinition, MethodDefinition, AccessorDeclaration, SetterInfo, ConditionalConstraint, ConditionalBlock, FieldInitializer, SuperInitializer, MethodSignature, AccessorSignature, CatchClause, PropertySignature, ImportSpecifier, SymbolPropertyName, ContractClause, ContractKind, ContractMode, contractKeyword, contractModifier, decreasesMeasuresOf,
 } from 'compiler/ast';
 import {
   Doc, text, concat, group, groupWithBreak, ifBreak, indent, line, softline, hardline, join, lineSuffix,
@@ -653,11 +653,19 @@ function printContractClauses(clauses: GrowableArray<ContractClause> | null, bef
   let lines = new Array<Doc>();
   for (let clause in clauses) {
     lines.push(line);
-    if (clause.mode != ContractMode.Checked) {
+    if (clause.mode != ContractMode.Checked && clause.kind != ContractKind.Decreases) {
       lines.push(text(`${contractModifier(clause.mode)} `));
     }
     lines.push(text(`${contractKeyword(clause.kind)} (`));
-    lines.push(printExpression(clause.condition));
+    if (clause.kind == ContractKind.Decreases) {
+      let ms = decreasesMeasuresOf(clause);
+      for (var i = 0; i < ms.length; i += 1) {
+        if (i > 0) { lines.push(text(', ')); }
+        lines.push(printExpression(ms[i]));
+      }
+    } else {
+      lines.push(printExpression(clause.condition));
+    }
     lines.push(text(')'));
   }
   let parts = growable<Doc>([indent(concat(lines))]);

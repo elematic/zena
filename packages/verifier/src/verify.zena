@@ -45,6 +45,7 @@ import {
 } from './translate.zena';
 import {Boundary} from './boundary.zena';
 import {Constructors, isConstructorFunction} from './constructors.zena';
+import {TerminationGraph} from './termination.zena';
 import {
   DirectCall,
   InterfaceCall,
@@ -1010,6 +1011,10 @@ export final class Verifier {
   #waiting = new GrowableArray<Waiting>();
   /** What was found out about each body verified so far that checks a clause. */
   #verified = new HashMap<String, Verified>();
+  /** Call-graph SCCs for termination verification (`decreases`). */
+  var #termination: TerminationGraph | null = null;
+  /** Recursive functions whose `decreases` termination obligations were proved. */
+  #provedTermination = new HashSet<String>();
   /**
    * Which functions are private to the code being verified. With it, a
    * failure in a private function is a fault only when a call leads to
@@ -1231,6 +1236,9 @@ export final class Verifier {
       null
     };
     let vaProgram = new OpenValueProgram(openProgram, bounds, allowGetter);
+    this.#termination = new TerminationGraph(openProgram, this.#openWorld);
+    this.#provedTermination.clear();
+    this.#proveTerminationSccs(openProgram, waiting, bounds, constructors);
     for (let subject in activeWaiting) {
       try {
         this.#verify(openProgram, subject, bounds, constructors, vaProgram, funcsWithRequires);
@@ -1243,6 +1251,164 @@ export final class Verifier {
       this.#settlePrivate(openProgram, waiting, boundary, bounds, constructors);
     }
     waiting.clear();
+  }
+
+  /**
+   * Proves termination of recursive SCCs in reverse topological order (callees
+   * before callers) before the main verification pass, populating
+   * `#provedTermination` so recursive pure functions with proved `decreases`
+   * may be unfolded.
+   */
+  #proveTerminationSccs(
+    openProgram: OpenProgram,
+    waiting: GrowableArray<Waiting>,
+    bounds: OpenWriteBounds,
+    constructors: Constructors,
+  ): void {
+    let termination = this.#termination;
+    if (termination == null) {
+      return;
+    }
+    let subjectByKey = new HashMap<String, Waiting>();
+    for (let w in waiting) {
+      subjectByKey[w.func.key] = w;
+    }
+    for (let scc in termination.sccs()) {
+      if (scc.length == 0) {
+        continue;
+      }
+      if (scc.length == 1 && !termination.isRecursive(scc[0])) {
+        continue;
+      }
+      var allHaveDecreases = true;
+      for (let fn in scc) {
+        if (termination.entryDecreasesOf(fn) == null) {
+          allHaveDecreases = false;
+          break;
+        }
+      }
+      if (!allHaveDecreases) {
+        continue;
+      }
+      var allProved = true;
+      for (let fn in scc) {
+        let body = openProgram.ensureLowered(fn);
+        if (body == null) {
+          allProved = false;
+          break;
+        }
+        let subject = subjectByKey.get(fn.key) ?? new Waiting(
+          fn,
+          displayName(fn),
+          body,
+          fn.classType != null && !fn.isStatic && fn.kind != OpenFunctionKind.Constructor,
+        );
+        if (!this.#proveTerminationOf(openProgram, subject, bounds, constructors)) {
+          allProved = false;
+          break;
+        }
+      }
+      if (allProved) {
+        for (let fn in scc) {
+          this.#provedTermination.add(fn.key);
+        }
+      }
+    }
+  }
+
+  #proveTerminationOf(
+    openProgram: OpenProgram,
+    subject: Waiting,
+    bounds: OpenWriteBounds,
+    constructors: Constructors,
+  ): boolean {
+    if (this.trustSpec) {
+      return true;
+    }
+    try {
+      let first = new Asked(
+        this.#translate(openProgram, subject, bounds, constructors, null, false),
+        new Reading(),
+      );
+      let checks = first.translation.checks;
+      let proved = new Proved(first.translation);
+      let recordedLookup = this.recordedSpecLookup;
+      let occurrences = new GrowableArray<i32>();
+      let seenOcc = new HashMap<String, i32>();
+      var hasDecreases = false;
+      for (var i = 0; i < checks.length; i += 1) {
+        let check = checks[i];
+        let occKey = `${check.clause.id as i32}:${check.callee ?? ''}`;
+        let occ = seenOcc.get(occKey) ?? 0;
+        seenOcc[occKey] = occ + 1;
+        occurrences.push(occ);
+        if (check.clause.kind == ContractKind.Decreases) {
+          hasDecreases = true;
+        }
+        if (
+          check.clause.mode == ContractMode.Spec &&
+          recordedLookup != null &&
+          recordedLookup(subject.func, check.clause, check.calleeFunc, occ)
+        ) {
+          proved.checks[i] = true;
+        }
+      }
+      if (!hasDecreases) {
+        return false;
+      }
+      let readings = new GrowableArray<Asked>();
+      var hasNews = true;
+      while (hasNews) {
+        hasNews = false;
+        for (var i = 0; i < checks.length; i += 1) {
+          if (proved.checks[i]) {
+            continue;
+          }
+          // Skip `ensures` checks during the termination pre-pass (they may
+          // depend on unfolding the function itself); only prove `decreases`
+          // and any earlier `assert`/`invariant`/`requires` clauses that can
+          // establish facts before recursive calls.
+          if (checks[i].clause.kind == ContractKind.Ensures) {
+            continue;
+          }
+          let result = this.#askIn(first, checks[i], subject.name, proved, 0);
+          if (result.verdict == Verdict.Proved) {
+            proved.checks[i] = true;
+            hasNews = true;
+          } else if (checks[i].clause.kind == ContractKind.Decreases && result.verdict == Verdict.NotProved) {
+            let place = new CheckPlace(null, i);
+            var before = result;
+            var asked = first;
+            for (var level = 1; level <= LEVELS && before.verdict == Verdict.NotProved; level += 1) {
+              if (!before.isExact && checks[i].hasUnknownOfItsOwn) {
+                break;
+              }
+              let next = this.#reading(
+                openProgram, asked, place, level, before.isExact, readings, first, proved, subject, bounds, constructors
+              );
+              if (next == null) {
+                break;
+              }
+              let answer = this.#askIn(next, next.translation.checks[i], subject.name, proved, 0);
+              if (answer.verdict == Verdict.Proved) {
+                proved.checks[i] = true;
+                hasNews = true;
+              }
+              before = answer;
+              asked = next;
+            }
+          }
+        }
+      }
+      for (var i = 0; i < checks.length; i += 1) {
+        if (checks[i].clause.kind == ContractKind.Decreases && !proved.checks[i]) {
+          return false;
+        }
+      }
+      return true;
+    } catch (_error) {
+      return false;
+    }
   }
 
   #settlePrivate(
@@ -1473,7 +1639,7 @@ export final class Verifier {
     check: ClauseCheck,
     bounds: OpenWriteBounds,
   ): boolean {
-    if (va == null || !va.isSettled) {
+    if (va == null || !va.isSettled || check.clause.kind == ContractKind.Decreases) {
       return false;
     }
     let record = check.record;
@@ -1518,7 +1684,7 @@ export final class Verifier {
     if (sources == null) {
       return false;
     }
-    if (isConstructorFunction(subject.func)) {
+    if (isConstructorFunction(subject.func) || sources.decreases.length > 0) {
       return false;
     }
     var expected = 0;
@@ -1881,6 +2047,8 @@ export final class Verifier {
       subject.func,
       checkTraps,
       this.#openWorld,
+      this.#termination,
+      this.#provedTermination,
     );
   }
 

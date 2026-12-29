@@ -2602,4 +2602,56 @@ export let tests = suite('zena-lang:verifier', () => {
     equal(wrong.verdict, Verdict.NotProved, wrong.describe());
     isTrue(wrong.isFault, wrong.describe());
   });
+
+  test('termination verification with decreases clauses and gated recursive unfolding', async () => {
+    let verifier = await verifiedAsLibrary('decreases.zena');
+
+    let allProved = (fnName: String) => {
+      var count = 0;
+      for (let r in verifier.results) {
+        if (r.functionName == fnName) {
+          equal(r.verdict, Verdict.Proved, r.describe());
+          count += 1;
+        }
+      }
+      isTrue(count >= 1, `${fnName} has at least one result`);
+    };
+
+    let hasFault = (fnName: String) => {
+      var sawFault = false;
+      for (let r in verifier.results) {
+        if (r.functionName == fnName && r.isFault) {
+          sawFault = true;
+        }
+      }
+      isTrue(sawFault, `${fnName} must report a fault`);
+    };
+
+    // Valid direct, lexicographic, mutual, and loop termination.
+    allProved('countdown');
+    allProved('ackStep');
+    allProved('isEven');
+    allProved('isOdd');
+    allProved('ping');
+    allProved('pong');
+    allProved('loopWhileOk');
+    allProved('loopWhileStepTwo');
+    allProved('loopForOk');
+    allProved('loopLexOk');
+
+    // Invalid termination clauses report faults.
+    hasFault('missingNonNeg');
+    hasFault('noDecrease');
+    hasFault('badLex');
+    hasFault('mutualWithDec');
+    hasFault('loopWhileNoProgress');
+
+    // Recursive unfolding in clauses requires proved `decreases`.
+    allProved('unfoldWithProvedDecreases');
+    hasFault('noUnfoldWithoutDecreases');
+    hasFault('noUnfoldWithUnprovedDecreases');
+
+    // Pure call in a callee's `ensures` is unfolded.
+    allProved('usesPureCallInCalleeEnsures');
+  });
 });
