@@ -40,7 +40,8 @@ import { reportCensus } from './census.zena';
 import { markTypes, setCensusEnabled, TypeInterner } from './types.zena';
 import { ProvedChecks } from './codegen/ir/ir.zena';
 import {
-  OpenZirDiskState, loadOpenZirDiskCache, saveOpenZirDiskCache,
+  OpenZirDiskState, listOpenZirCacheKeys, loadOpenZirDiskCache,
+  saveOpenZirDiskCache,
 } from './codegen/ir/open-disk-cache.zena';
 import { makeImportEncoder } from './codegen/wit-imports.zena';
 import {
@@ -881,7 +882,12 @@ export final class CompileSession {
    */
   async #check(compiler: Compiler, entry: String): Future<CheckedProgram | null> {
     let options = this.#options;
-    let {progress = false, worldName = ""} = options;
+    let {
+      progress = false,
+      worldName = "",
+      zirCacheDir = "",
+      zirCompilerVersion = "",
+    } = options;
     let target = options.target ?? defaultTarget;
     let filename = entry;
     let host = this.#host;
@@ -918,7 +924,15 @@ export final class CompileSession {
     }
     this.#sources = sources;
 
-    let checkResults = checkCompilation(compResult, this.#previous);
+    let useZirDiskCache = zirCacheDir != "" && getEnv("ZENA_ZIR_CACHE") != "0";
+    let zirKeys = if (useZirDiskCache) {
+      await listOpenZirCacheKeys(zirCacheDir)
+    } else {
+      null
+    };
+    let checkResults = checkCompilation(
+      compResult, this.#previous, zirKeys, zirCompilerVersion,
+    );
     this.#previous = checkResults;
     if (this.#printDiagnostics(checkResults.diagnostics)) {
       return null;

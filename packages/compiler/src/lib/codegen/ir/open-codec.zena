@@ -3740,6 +3740,83 @@ export final class DecodedOpenZirModule {
   );
 }
 
+/** Computes a deterministic 64-bit FNV-1a hex digest of `text`. */
+export function fnv1aHex(text: String): String {
+  var h = 14695981039346656037 as u64;
+  let prime = 1099511628211 as u64;
+  for (var i = 0; i < text.length; i += 1) {
+    h = (h ^ ((text.getByteAt(i) & 0xFF) as u64)) * prime;
+  }
+  let hexChars = '0123456789abcdef';
+  let sb = new StringBuilder();
+  var shift = 60;
+  while (shift >= 0) {
+    let nibble = ((h >> (shift as u64)) & (15 as u64)) as i32;
+    sb.append(hexChars.sliceBytes(nibble, nibble + 1));
+    shift -= 4;
+  }
+  return sb.toString();
+}
+
+/**
+ * Computes a deterministic hash over one module's export signature map,
+ * using canonical process-independent type signatures.
+ */
+export function computeSingleUnitExportHash(sig: HashMap<String, Type>): String {
+  let names = new Array<String>();
+  for (let {key as n} in sig) { names.push(n); }
+  sortStrings(names);
+  let sb = new StringBuilder();
+  for (let n in names) {
+    sb.append(n);
+    sb.append('=');
+    sb.append(canonicalTypeSignature(sig[n]));
+    sb.append('\n');
+  }
+  return fnv1aHex(sb.toString());
+}
+
+/**
+ * Computes a deterministic hash over the transitive dependency export
+ * interfaces of `unitPath` (excluding `unitPath` itself).
+ */
+export function computeTransitiveDepInterfaceHash(
+  unitPath: String,
+  imports: HashMap<String, GrowableArray<String>>,
+  unitExportHashes: HashMap<String, String>,
+): String {
+  let visited = new HashSet<String>();
+  let deps = new Array<String>();
+  let stack = new Array<String>();
+  if (let (true, direct) = imports.get(unitPath)) {
+    for (let d in direct) {
+      if (d != unitPath && visited.add(d)) {
+        stack.push(d);
+      }
+    }
+  }
+  while (stack.length > 0) {
+    let cur = stack.pop();
+    deps.push(cur);
+    if (let (true, next) = imports.get(cur)) {
+      for (let d in next) {
+        if (d != unitPath && visited.add(d)) {
+          stack.push(d);
+        }
+      }
+    }
+  }
+  sortStrings(deps);
+  let sb = new StringBuilder();
+  for (let p in deps) {
+    sb.append(p);
+    sb.append('=');
+    sb.append(unitExportHashes.get(p) ?? '');
+    sb.append('\n');
+  }
+  return fnv1aHex(sb.toString());
+}
+
 /**
  * Computes a process-independent canonical signature string for `t` (free of
  * process-local `SymbolId` suffixes) for stable dependency-interface hashing.

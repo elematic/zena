@@ -703,14 +703,14 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
         func.isReached = true;
 
         // A reached function is a lowered function, and lowering reads
-        // the node types of its body. The queue walk checks the bodies
-        // it dequeues, and a function can be reached without ever
-        // being dequeued — a vtable slot, a synthesized trampoline's
-        // target — so a module with deferred bodies is asked here too.
+        // the node types of its body — unless its `OpenBody` is already
+        // cached (e.g. loaded from `.zir`), in which case specialization
+        // operates directly on `OpenBody` without touching AST node types.
         let deferred = func.model.deferredBodies;
         if (deferred != null) {
           let {node} = func;
-          if (node != null) {
+          if (node != null && !this.visitor.hasCachedOpenBodyForFunc(
+              node, func.model, func.classType, func.declaringType, func.methodName)) {
             deferred.checkBodyOfNode(node.id as i32);
           }
         }
@@ -6255,10 +6255,24 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
             }
 
             // A global of a module whose bodies waited to be reached.
-            // Check it before reading its node types or its dependency
-            // record, both of which checking is what writes.
+            // Skip deferred body checking when a warm `.zir` cache already
+            // holds a self-sufficient `OpenBody` + `OpenBodySummary` for it.
             let deferredGlobal = model.deferredBodies;
-            if (deferredGlobal != null) {
+            var skippedGlobalCheck = false;
+            if (deferredGlobal != null && model.getBindingTypeById(symId) != null) {
+              let preDecls = model.getGlobalDeclarations(symId);
+              if (preDecls != null && preDecls.length == 1) {
+                let d0 = preDecls[0];
+                if (d0 is FunctionDeclaration && !d0.func.isAsync && !d0.func.isGenerator &&
+                    this.visitor.hasSelfSufficientOpenCache(d0.func as Node, model, null, null)) {
+                  skippedGlobalCheck = true;
+                } else if (d0 is VariableDeclaration && !(d0.init is FunctionExpression) &&
+                    this.visitor.hasSelfSufficientOpenCache(d0 as Node, model, null, null)) {
+                  skippedGlobalCheck = true;
+                }
+              }
+            }
+            if (deferredGlobal != null && !skippedGlobalCheck) {
               deferredGlobal.checkGlobalBody(symId);
             }
 
@@ -6269,13 +6283,14 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
               let resolver = (t: Type) => t;
               let declList = decls;
               for (let decl in declList) {
-                if (decl is FunctionDeclaration && model.symbolDependencies.has(symId)) {
+                let hasDeps = skippedGlobalCheck || model.symbolDependencies.has(symId);
+                if (decl is FunctionDeclaration && hasDeps) {
                   if (decl.isSpec) { continue; }
                   visitor.discoverFunctionDeclaration(symId, decl, model);
                   if (!visitor.tryDriveFromOpenSummary(decl.func, model, resolver, null, null)) {
                     visitor.discoverNodeTypes(decl, model, resolver);
                   }
-                } else if (decl is VariableDeclaration && model.symbolDependencies.has(symId)) {
+                } else if (decl is VariableDeclaration && hasDeps) {
                   visitor.discoverVariableDeclaration(symId, decl, model);
                   if (decl.init is FunctionExpression) {
                     funcExpr = decl.init;
@@ -6346,16 +6361,33 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
             }
             
             // A member of a module whose bodies waited to be reached.
-            // Check it before anything below reads its node types or
-            // its dependency record, both of which checking is what
-            // writes.
+            // Skip deferred body checking when a warm `.zir` cache already
+            // holds a self-sufficient `OpenBody` + `OpenBodySummary` for it.
+            let ref = refItem;
+            let node = if (this.nodeIdToNode.has(nodeId)) this.nodeIdToNode[nodeId] else null;
             let deferredMember = model.deferredBodies;
-            if (deferredMember != null) {
+            var skippedMemberCheck = false;
+            if (deferredMember != null && node != null && ref.classType != null &&
+                !containsErasedType(ref.classType as Type)) {
+              let ct = ref.classType as ClassType;
+              let preDecs = if (!ct.isMixinIntermediate) {
+                findDecoratorIntermediates(ct, this.classDecls, node)
+              } else {
+                new Array<ClassType>()
+              };
+              if (preDecs.length == 0) {
+                let preDeclaring = findDeclaringMixinIntermediate(ct, this.classDecls, node);
+                if (preDeclaring == null &&
+                    (node is MethodDefinition || node is AccessorDeclaration || node is FieldDefinition) &&
+                    this.visitor.hasSelfSufficientOpenCache(node, model, ct, null)) {
+                  skippedMemberCheck = true;
+                }
+              }
+            }
+            if (deferredMember != null && !skippedMemberCheck) {
               deferredMember.checkBodyOfNode(nodeId);
             }
 
-            let ref = refItem;
-            let node = if (this.nodeIdToNode.has(nodeId)) this.nodeIdToNode[nodeId] else null;
             var handledDecoratorDeps = false;
              if (node != null) {
               let {classType, typeArguments as refTypeArgs} = ref;
@@ -6500,7 +6532,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
                   }
                   return res;
                 };
-                if (!model.nodeDependencies.has(nodeId)) {
+                if (!skippedMemberCheck && !model.nodeDependencies.has(nodeId)) {
                   visitor.discoverNodeTypes(node, model, resolver);
                 } else {
                   let declaring = if (classType != null && !refClassIsErasure) {
