@@ -2013,7 +2013,7 @@ final class Translator {
       // Only non-runtime (`spec`/`debug`) checks read `#clauseBegan` and
       // `#supposedInClause`; nested `isFact` checks (such as reading a
       // refinement-typed getter inside a `spec` clause) must not reset them.
-      if (!record.isFact && record.clause.mode != ContractMode.Checked) {
+      if (!record.isFact && !record.isSpecRegion && record.clause.mode != ContractMode.Checked) {
         this.#clauseStarts[record.first] = record.check;
       }
       for (let successor in body.successors(record.check)) {
@@ -2343,6 +2343,13 @@ final class Translator {
       let failsWhenTrue = taken.target != record.passes;
       let isTrue = if (failsWhenTrue) terms.not(condition) else condition;
       let passing = if (failsWhenTrue) other else taken;
+      if (record.isSpecRegion) {
+        // Proof-only statement region (`spec { ... }`, `spec call(...);`,
+        // `spec let/var`): advance with `reached` so lemma `ensures` and
+        // `spec assert` facts inside the region flow into subsequent code.
+        this.#addEdge(passing.target, reached, passing.argStart);
+        return;
+      }
       if (record.isFact) {
         // The condition of a refinement type for a value of the type,
         // which lowering emits in this compile alone: at the

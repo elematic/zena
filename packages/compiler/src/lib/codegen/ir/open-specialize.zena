@@ -376,6 +376,41 @@ export function specializeOpenBody(
   let hasExceptionMachinery = wasm.exceptionTag != null && wasm.exceptionPayload != null;
   let rpo = computeRpo(openBody, skipBlock, wasm.cancellationTag != null, hasExceptionMachinery, wasm, func);
   let fusedBlocks = computeFusedBlocks(openBody, rpo, skipBlock, inheritedParams, wasm.cancellationTag != null, hasExceptionMachinery, wasm, func);
+  // Any non-entry block parameter fed by an SSA value defined inside a skipped
+  // `spec` region (not in `rpo`) belongs exclusively to `spec` variables and
+  // is dropped from both block headers and branch edges.
+  let skippedSpecParams = new HashSet<i32>();
+  if (skipBlock.size > 0) {
+    let inRpo = new FixedArray<boolean>(openBody.blocks.length, false);
+    for (let obi in rpo) { inRpo[obi] = true; }
+    var changedSpecParams = true;
+    while (changedSpecParams) {
+      changedSpecParams = false;
+      for (let obi in rpo) {
+        let ob = openBody.blocks[obi];
+        if (ob.insts.length == 0) { continue; }
+        let term = ob.insts[ob.insts.length - 1];
+        for (let s in openBody.successors(term)) {
+          let targetObi = resolveTarget(s.target, skipBlock);
+          if (targetObi == 0 || !inRpo[targetObi]) { continue; }
+          let tParams = inheritedParams.get(targetObi) ?? openBody.blocks[targetObi].params;
+          let count = if (s.argCount < tParams.length) s.argCount else tParams.length;
+          for (var ai = 0; ai < count; ai += 1) {
+            let argId = openBody.extra[s.argStart + ai];
+            let pId = tParams[ai];
+            if (skippedSpecParams.has(pId)) { continue; }
+            if (argId >= 0 && argId < openBody.instBlock.length) {
+              let defB = openBody.instBlock[argId];
+              if (defB < 0 || defB >= inRpo.length || !inRpo[defB] || skippedSpecParams.has(argId)) {
+                skippedSpecParams.add(pId);
+                changedSpecParams = true;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
   let blockMap = new HashMap<i32, i32>();
   let valMap = new HashMap<i32, i32>();
   let multiValMap = new HashMap<i32, GrowableArray<i32>>();
@@ -434,6 +469,9 @@ export function specializeOpenBody(
     var sigIdx = 0;
     for (var opIdx = 0; opIdx < effectiveParams.length; opIdx += 1) {
       let opId = effectiveParams[opIdx];
+      if (obi != 0 && skippedSpecParams.has(opId)) {
+        continue;
+      }
       let tid = openBody.typeId[opId];
       if (obi == 0 && explodedParams != null && opIdx >= expLeading &&
           opIdx - expLeading < explodedParams.length) {
@@ -676,7 +714,7 @@ export function specializeOpenBody(
           openBody, oi, op, obi, mappedTypes, mappedLanes, blockMap, skipBlock, fusedBlocks, valMap, multiValMap,
           castedCtxMap, explodedTuples, inheritedParams, blockExplodedRecords, blockExplodedTuples,
           varMap, varMultiMap, explodedVarRecords, explodedVarTuples,
-          explodedVarSlots, inactiveFailBlocks, b, cx, wasm, func, presplit,
+          explodedVarSlots, inactiveFailBlocks, b, cx, wasm, func, presplit, skippedSpecParams,
         )
       } catch (e) {
         if (e is ZirUnsupported) {
@@ -1143,9 +1181,11 @@ function mapEdgeArgs(
   blockExplodedTuples: HashMap<i32, WasmStruct>,
   b: IrBuilder,
   cx: LoweringContext,
+  skippedSpecParams: HashSet<i32> | null = null,
 ) {
   let targetParams = b.body.blocks[targetBlockId].params;
-  let targetOpenParams = if (blockExplodedRecords.size > 0 || blockExplodedTuples.size > 0) {
+  let targetOpenParams = if (blockExplodedRecords.size > 0 || blockExplodedTuples.size > 0 ||
+      (skippedSpecParams != null && skippedSpecParams.size > 0)) {
     inheritedParams.get(targetObi) ?? body.blocks[targetObi].params
   } else {
     null
@@ -1156,6 +1196,9 @@ function mapEdgeArgs(
     let ov = body.extra[argStart + i];
     if (targetOpenParams != null && i < targetOpenParams.length) {
       let targetOpenId = targetOpenParams[i];
+      if (skippedSpecParams != null && skippedSpecParams.has(targetOpenId)) {
+        continue;
+      }
       if (let (true, d) = blockExplodedRecords.get(targetOpenId)) {
         let rawVal = lookupVal(ov, valMap);
         let recVal = cx.conformToSlot(rawVal, new ValTypeRef(d.fatPtrType) as ValType, 'exploded edge record');
@@ -1276,6 +1319,7 @@ function emitConcreteInst(
   wasm: WasmModule,
   func: WasmFunction,
   presplit: OpenPresplitContext | null = null,
+  skippedSpecParams: HashSet<i32> | null = null,
 ): i32 {
   let otid = openBody.typeId[oi];
   let vt = if (otid >= 0) mappedTypes[otid] else null;
@@ -3921,6 +3965,7 @@ function emitConcreteInst(
       mapEdgeArgs(
         openBody, s.argStart, s.argCount, targetObi, targetCbi, valMap, multiValMap,
         explodedTuples, inheritedParams, blockExplodedRecords, blockExplodedTuples, b, cx,
+        skippedSpecParams,
       ),
     );
     return -1;
@@ -3938,11 +3983,13 @@ function emitConcreteInst(
       mapEdgeArgs(
         openBody, succs[0].argStart, succs[0].argCount, thenObi, thenCbi, valMap, multiValMap,
         explodedTuples, inheritedParams, blockExplodedRecords, blockExplodedTuples, b, cx,
+        skippedSpecParams,
       ),
       elseCbi,
       mapEdgeArgs(
         openBody, succs[1].argStart, succs[1].argCount, elseObi, elseCbi, valMap, multiValMap,
         explodedTuples, inheritedParams, blockExplodedRecords, blockExplodedTuples, b, cx,
+        skippedSpecParams,
       ),
     );
     return -1;
@@ -3971,6 +4018,7 @@ function emitConcreteInst(
         mapEdgeArgs(
           openBody, succs[0].argStart, succs[0].argCount, bodyObi, bodyCbi, valMap, multiValMap,
           explodedTuples, inheritedParams, blockExplodedRecords, blockExplodedTuples, b, cx,
+          skippedSpecParams,
         ),
       );
       return -1;
@@ -3984,11 +4032,13 @@ function emitConcreteInst(
       mapEdgeArgs(
         openBody, succs[0].argStart, succs[0].argCount, bodyObi, bodyCbi, valMap, multiValMap,
         explodedTuples, inheritedParams, blockExplodedRecords, blockExplodedTuples, b, cx,
+        skippedSpecParams,
       ),
       catchCbi,
       mapEdgeArgs(
         openBody, succs[1].argStart, succs[1].argCount, catchObi, catchCbi, valMap, multiValMap,
         explodedTuples, inheritedParams, blockExplodedRecords, blockExplodedTuples, b, cx,
+        skippedSpecParams,
       ),
     );
     if (let (true, oJoin) = openBody.tryJoin.get(oi)) {
@@ -5807,6 +5857,41 @@ export function specializeOpenBodyInto(
   let hasExceptionMachinery = wasm.exceptionTag != null && wasm.exceptionPayload != null;
   let rpo = computeRpo(openBody, skipBlock, wasm.cancellationTag != null, hasExceptionMachinery, wasm, func);
   let fusedBlocks = computeFusedBlocks(openBody, rpo, skipBlock, inheritedParams, wasm.cancellationTag != null, hasExceptionMachinery, wasm, func);
+  // Any non-entry block parameter fed by an SSA value defined inside a skipped
+  // `spec` region (not in `rpo`) belongs exclusively to `spec` variables and
+  // is dropped from both block headers and branch edges.
+  let skippedSpecParams = new HashSet<i32>();
+  if (skipBlock.size > 0) {
+    let inRpo = new FixedArray<boolean>(openBody.blocks.length, false);
+    for (let obi in rpo) { inRpo[obi] = true; }
+    var changedSpecParams = true;
+    while (changedSpecParams) {
+      changedSpecParams = false;
+      for (let obi in rpo) {
+        let ob = openBody.blocks[obi];
+        if (ob.insts.length == 0) { continue; }
+        let term = ob.insts[ob.insts.length - 1];
+        for (let s in openBody.successors(term)) {
+          let targetObi = resolveTarget(s.target, skipBlock);
+          if (targetObi == 0 || !inRpo[targetObi]) { continue; }
+          let tParams = inheritedParams.get(targetObi) ?? openBody.blocks[targetObi].params;
+          let count = if (s.argCount < tParams.length) s.argCount else tParams.length;
+          for (var ai = 0; ai < count; ai += 1) {
+            let argId = openBody.extra[s.argStart + ai];
+            let pId = tParams[ai];
+            if (skippedSpecParams.has(pId)) { continue; }
+            if (argId >= 0 && argId < openBody.instBlock.length) {
+              let defB = openBody.instBlock[argId];
+              if (defB < 0 || defB >= inRpo.length || !inRpo[defB] || skippedSpecParams.has(argId)) {
+                skippedSpecParams.add(pId);
+                changedSpecParams = true;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
   let blockMap = new HashMap<i32, i32>();
   let valMap = new HashMap<i32, i32>();
   let multiValMap = new HashMap<i32, GrowableArray<i32>>();

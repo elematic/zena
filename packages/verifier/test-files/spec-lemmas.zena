@@ -1,0 +1,106 @@
+// Spec functions, lemmas, spec methods, and proof-only statements.
+
+// 1. Recursive pure spec function with `decreases` + inductive lemma proof.
+spec function countNegatives(xs: FixedArray<i32>, hi: i32): i32
+  requires (0 <= hi && hi <= xs.length)
+  decreases (hi)
+{
+  if (hi == 0) {
+    return 0;
+  }
+  let prev = countNegatives(xs, hi - 1);
+  return if (xs[hi - 1] < 0) prev + 1 else prev;
+}
+
+spec function negativesIsBounded(xs: FixedArray<i32>, hi: i32): void
+  requires (0 <= hi && hi <= xs.length)
+  decreases (hi)
+  ensures (0 <= countNegatives(xs, hi) && countNegatives(xs, hi) <= hi)
+{
+  if (hi > 0) {
+    negativesIsBounded(xs, hi - 1);
+  }
+}
+
+export function boundedViaLemma(xs: FixedArray<i32>): i32
+  spec ensures (countNegatives(xs, xs.length) <= xs.length)
+{
+  spec negativesIsBounded(xs, xs.length);
+  return xs.length;
+}
+
+// 2. Value-returning spec helper used in clauses and spec statements.
+spec function inBand(x: i32, lo: i32, hi: i32): boolean {
+  return lo <= x && x <= hi;
+}
+
+export function clampWithSpecHelper(x: i32, lo: i32, hi: i32): i32
+  requires (lo <= hi)
+  spec ensures (inBand(result, lo, hi))
+{
+  if (x < lo) {
+    return lo;
+  }
+  if (x > hi) {
+    return hi;
+  }
+  return x;
+}
+
+// 3. Proof-only statements: `spec let`, `spec var`, `spec { ... }`, and ghost
+//    counter tracked across a loop.
+export function ghostCounterLoop(n: i32): i32
+  requires (n >= 0)
+  spec ensures (result == n)
+{
+  spec let target = n;
+  spec var steps = 0;
+  var i = 0;
+  while (i < n)
+    invariant (0 <= i && i <= n)
+    spec invariant (steps == i)
+    decreases (n - i)
+  {
+    spec {
+      assert (steps < target);
+      steps += 1;
+    }
+    i += 1;
+  }
+  spec assert (steps == target);
+  return i;
+}
+
+// 4. `spec` methods (instance and static) on a class.
+export final class Counter {
+  value: i32;
+
+  new(this.value) requires (value >= 0);
+
+  spec isNonNegative(): boolean {
+    return this.value >= 0;
+  }
+
+  static spec sumNonNeg(a: i32, b: i32): void
+    requires (a >= 0 && b >= 0 && a <= 1000 && b <= 1000)
+    ensures (a + b >= 0)
+  {
+    assert (a + b >= a);
+  }
+
+  addSafe(delta: i32): i32
+    requires (delta >= 0 && this.value <= 1000 && delta <= 1000)
+    spec requires (this.isNonNegative())
+    spec ensures (result >= 0)
+  {
+    spec Counter.sumNonNeg(this.value, delta);
+    return this.value + delta;
+  }
+}
+
+// 5. Broken lemma: fails to prove its postcondition (reported as a fault).
+spec function brokenLemma(n: i32): void
+  requires (n >= 0)
+  ensures (n > 0)
+{
+}

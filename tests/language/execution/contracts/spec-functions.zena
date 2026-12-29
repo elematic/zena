@@ -1,0 +1,58 @@
+// @mode: run
+// @result: 10
+// `spec` functions, `spec` methods, and proof-only statements (`spec { ... }`,
+// `spec let`, `spec var`, `spec call(...);`) are erased completely at runtime.
+
+export spec function trapHelper(n: i32): i32 {
+  let zero = 0;
+  return n % zero;
+}
+
+spec function trapLemma(n: i32): void
+  requires (n >= 0)
+  ensures (n >= 0)
+{
+  let zero = 0;
+  let _ = n % zero;
+}
+
+final class Box {
+  value: i32;
+  new(this.value);
+
+  spec checkTrap(): boolean {
+    let zero = 0;
+    return (this.value % zero) == 0;
+  }
+
+  read(): i32
+    spec requires (this.checkTrap())
+  {
+    spec trapLemma(this.value);
+    return this.value;
+  }
+}
+
+function sumWithGhost(n: i32): i32 {
+  spec let zero = 0;
+  spec let bad = trapHelper(n);
+  spec var ghost = 0;
+  var i = 0;
+  var total = 0;
+  while (i < n)
+    spec invariant (ghost == i && bad == 0 && (i % zero) == 0)
+  {
+    spec {
+      ghost += 1;
+      assert (ghost == i + 1);
+    }
+    i += 1;
+    total += i;
+  }
+  return total;
+}
+
+export function main(): i32 {
+  let b = new Box(4);
+  return sumWithGhost(3) + b.read();
+}

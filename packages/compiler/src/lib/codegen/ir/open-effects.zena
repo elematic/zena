@@ -9,7 +9,7 @@
  * (`openCauseLocation`), and evaluates `ReadOnlyObligation` / `PurityObligation`
  * checks via `OpenPurityChecker`.
  */
-import { HashMap } from 'zena:collections';
+import { HashMap, HashSet } from 'zena:collections';
 import { growable } from 'zena:core';
 import {
   CallExpression, ContractClause, ContractKind, Expression, Identifier, Node,
@@ -375,6 +375,107 @@ export final class OpenPurityChecker {
     return openEffectsOf(
       this.bounds.analyzeStandalone(ownerFn, body, obligation.allowThisMutableFields),
     );
+  }
+
+  /**
+   * Returns every recursive `spec` function/method belonging to `model` that
+   * participates in a direct or mutual call cycle without a `decreases` clause.
+   */
+  recursiveSpecWithoutDecreases(model: SemanticModel): GrowableArray<OpenFunction> {
+    let prog = this.openProgram;
+    let specFns = new Array<OpenFunction>();
+    for (let fn in prog.functions) {
+      if (fn.isSpec && fn.unitPath == model.sourcePath && fn.kind != OpenFunctionKind.ClauseOnly) {
+        specFns.push(fn);
+      }
+    }
+    let missing = new Array<OpenFunction>();
+    if (specFns.length == 0) {
+      return missing;
+    }
+
+    let hasEntryDecreases = (fn: OpenFunction) => {
+      let body = prog.ensureLowered(fn);
+      let sources = body?.sources ?? null;
+      if (sources == null) { return false; }
+      for (let dec in sources.decreases) {
+        if (dec.header < 0 && !dec.isBackEdge) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    let calleesOf = (fn: OpenFunction) => {
+      let out = new Array<OpenFunction>();
+      let seen = new HashSet<String>();
+      let body = prog.ensureLowered(fn);
+      if (body == null) { return out; }
+      for (let block in body.blocks) {
+        for (let inst in block.insts) {
+          let op = body.op(inst);
+          var callee: OpenFunction | null = null;
+          if (op == IrOp.call || op == IrOp.ret_call) {
+            let ref = body.refTable[body.b[inst]];
+            if (ref is OpenRefFunc) {
+              callee = prog.resolveFuncRef(ref);
+            } else if (ref is OpenRefStaticMethod) {
+              callee = prog.resolveStaticMethodRef(ref);
+            } else if (ref is OpenRefSuperMethod) {
+              callee = prog.resolveSuperMethodRef(ref);
+            }
+          } else if (op == IrOp.open_method_call || op == IrOp.open_ret_method_call) {
+            let ref = body.refTable[body.b[inst]];
+            if (ref is OpenRefMethod) {
+              callee = prog.resolveMethodRef(ref);
+            }
+          }
+          if (callee != null && !seen.has(callee.key)) {
+            seen.add(callee.key);
+            out.push(callee);
+          }
+        }
+      }
+      return out;
+    };
+
+    let edgeCache = new HashMap<String, GrowableArray<OpenFunction>>();
+    let getCallees = (fn: OpenFunction) => {
+      if (let (true, cached) = edgeCache.get(fn.key)) {
+        return cached;
+      }
+      let computed = calleesOf(fn);
+      edgeCache[fn.key] = computed;
+      return computed;
+    };
+
+    for (let start in specFns) {
+      if (hasEntryDecreases(start)) { continue; }
+      let visited = new HashSet<String>();
+      let stack = new Array<OpenFunction>();
+      for (let first in getCallees(start)) {
+        stack.push(first);
+      }
+      var reachesSelf = false;
+      while (stack.length > 0) {
+        let cur = stack.pop();
+        if (cur.key == start.key) {
+          reachesSelf = true;
+          break;
+        }
+        if (visited.has(cur.key)) { continue; }
+        visited.add(cur.key);
+        for (let nxt in getCallees(cur)) {
+          if (!visited.has(nxt.key)) {
+            stack.push(nxt);
+          }
+        }
+      }
+      if (reachesSelf) {
+        missing.push(start);
+      }
+    }
+    return missing;
   }
 }
 

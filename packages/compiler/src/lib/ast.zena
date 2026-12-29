@@ -319,7 +319,8 @@ export sealed class Statement extends Node {
      * (docs/design/sendable-functions.md).
      */
     isLocal: boolean,
-    loc: SourceLocation | null)
+    loc: SourceLocation | null,
+    isSpec: boolean = false)
   /**
    * A top-level `function` declaration.
    *
@@ -345,7 +346,8 @@ export sealed class Statement extends Node {
      */
     isReadonly: boolean,
     decorators: GrowableArray<Decorator>,
-    loc: SourceLocation | null)
+    loc: SourceLocation | null,
+    isSpec: boolean = false)
   /**
    * A top-level module accessor declaration:
    * `export? name: Type { mutating? get { ... } set(v) { ... } }`.
@@ -389,6 +391,11 @@ export sealed class Statement extends Node {
    * lowering, value analysis, and verification share the contract machinery.
    */
   case AssertStatement(clause: ContractClause, loc: SourceLocation | null)
+  /**
+   * A proof-only statement: `spec { ... }` or `spec lemma(...);`.
+   * Type-checked and verified, and erased completely from runtime builds.
+   */
+  case SpecStatement(body: Statement, loc: SourceLocation | null)
   case ExpressionStatement(expression: Expression, loc: SourceLocation | null)
   case BlockStatement(body: GrowableArray<Statement>, loc: SourceLocation | null)
   /**
@@ -819,7 +826,9 @@ export final class MethodDefinition(
   isReadonly: boolean,
   /** The `requires` and `ensures` clauses, in source order; null when there are none. */
   contracts: GrowableArray<ContractClause> | null,
-  loc: SourceLocation | null) extends Node
+  loc: SourceLocation | null,
+  /** `spec`: proof-only method or lemma, erased from runtime builds. */
+  isSpec: boolean = false) extends Node
 
 // ============================================================================
 // Accessors
@@ -889,7 +898,8 @@ export final class MethodSignature(
   /** The `requires` and `ensures` clauses, in source order; null when there are none. */
   contracts: GrowableArray<ContractClause> | null,
   decorators: GrowableArray<Decorator> | null,
-  loc: SourceLocation | null) extends Node
+  loc: SourceLocation | null,
+  isSpec: boolean = false) extends Node
 
 export final class AccessorSignature(
   name: Identifier,
@@ -899,7 +909,8 @@ export final class AccessorSignature(
   isMutating: boolean,
   hasSetter: boolean,
   decorators: GrowableArray<Decorator> | null,
-  loc: SourceLocation | null) extends Node
+  loc: SourceLocation | null,
+  isSpec: boolean = false) extends Node
 
 // ============================================================================
 // Enum Members
@@ -1023,22 +1034,40 @@ export function contractModifier(mode: ContractMode): String {
   };
 }
 
-export final class ContractClause(
-  kind: ContractKind,
-  condition: Expression,
-  mode: ContractMode,
+export final class ContractClause extends Node implements Hashable {
+  kind: ContractKind;
+  condition: Expression;
+  var mode: ContractMode;
   /**
    * The clause as written, `requires (n > 0)`, for the failure's message.
    * A `where` clause's text names its type, `Positive requires (self > 0)`:
    * the failure is of a cast, which is not written beside the clause.
    */
-  text: String,
-  loc: SourceLocation | null,
+  text: String;
+  loc: SourceLocation | null;
   /**
    * All measure expressions of a `decreases (e1, e2, ...)` clause, in order
    * (with `condition == measures[0]`), or null for other clause kinds.
    */
-  measures: GrowableArray<Expression> | null = null) extends Node
+  measures: GrowableArray<Expression> | null;
+
+  new(
+    this.kind,
+    this.condition,
+    this.mode,
+    this.text,
+    this.loc,
+    this.measures = null,
+  ) : super();
+
+  operator ==(other: ContractClause): boolean {
+    return this === other;
+  }
+
+  hashCode(): i32 {
+    return this.id as i32;
+  }
+}
 
 /** The measure expressions of a `decreases` clause, in lexicographic order. */
 export function decreasesMeasuresOf(clause: ContractClause): GrowableArray<Expression> {

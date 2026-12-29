@@ -19,8 +19,8 @@ import { HashMap } from 'zena:collections';
 import { ByteBuffer, StringBuilder, growable } from 'zena:core';
 import { f64_reinterpret_i64, i64_reinterpret_f64 } from 'zena:math';
 import {
-  AsExpression, CallExpression, ClassDeclaration, ContractClause,
-  DecoratedExpression, Expression, FunctionExpression, Module, Node, NodeId,
+  AsExpression, BooleanLiteral, CallExpression, ClassDeclaration, ContractClause, ContractKind,
+  ContractMode, DecoratedExpression, Expression, FunctionExpression, Module, Node, NodeId,
   Parameter, RecordLiteral, TaggedTemplateExpression,
 } from '../../ast.zena';
 import { walkEnter } from '../../visitor.zena';
@@ -1900,7 +1900,7 @@ function writeOpenSources(w: BinaryWriter, sources: OpenSources) {
   // Contract clause checks (always recorded when sources != null).
   w.i32(sources.clauses.length);
   for (let c in sources.clauses) {
-    w.optNodeId(c.clause as Node);
+    w.optNodeId(if (c.isSpecRegion) null else c.clause as Node);
     w.i32(c.condition);
     w.i32(c.first);
     w.i32(c.check);
@@ -1913,6 +1913,7 @@ function writeOpenSources(w: BinaryWriter, sources: OpenSources) {
     w.bool(c.isFact);
     w.bool(c.isHostCheck);
     w.bool(c.isRuntimeOnly);
+    w.bool(c.isSpecRegion);
   }
 
   // old(e) evaluations.
@@ -2021,7 +2022,16 @@ function readOpenSources(
     let isFact = r.bool();
     let isHostCheck = r.bool();
     let isRuntimeOnly = r.bool();
-    let clauseNode = if (nodeTable != null) nodeTable.get(clauseId) else null;
+    let isSpecRegion = r.bool();
+    let clauseNode = if (isSpecRegion) {
+      new ContractClause(
+        ContractKind.Assert, new BooleanLiteral(true, null), ContractMode.Spec, 'spec', null
+      ) as Node
+    } else if (nodeTable != null) {
+      nodeTable.get(clauseId)
+    } else {
+      null
+    };
     if (!(clauseNode is ContractClause)) { r.ok = false; return null; }
     let subjNode = if (subjId >= 0 && nodeTable != null) nodeTable.get(subjId) else null;
     let subject: Parameter | Expression | null = if (subjNode is Parameter) {
@@ -2033,7 +2043,7 @@ function readOpenSources(
     };
     sources.clauses.push(new OpenClauseCheck(
       clauseNode, condition, first, check, passes, entryBlock, entryPos,
-      header, subject, isFact, isHostCheck, isRuntimeOnly,
+      header, subject, isFact, isHostCheck, isRuntimeOnly, isSpecRegion,
     ));
   }
 

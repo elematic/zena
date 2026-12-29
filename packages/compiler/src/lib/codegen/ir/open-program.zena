@@ -91,6 +91,8 @@ export final class OpenFunction {
   lexicalClass: ClassType | null;
   /** True for module `let f = (...) => ...` arrow function bindings. */
   isArrowValue: boolean;
+  /** True for `spec function` and `spec` methods (erased from runtime builds). */
+  isSpec: boolean;
   var body: OpenBody | null = null;
   var lowerReason: String = '';
   var lowered: boolean = false;
@@ -114,6 +116,7 @@ export final class OpenFunction {
     this.classDecl = null,
     this.lexicalClass = null,
     this.isArrowValue = false,
+    this.isSpec = false,
   );
 }
 
@@ -913,8 +916,15 @@ export final class OpenProgram {
       null,
       null,
       false,
-      decl.isReadonly,
+      decl.isReadonly || decl.isSpec,
       hasDecorator(decl.decorators, 'transparent'),
+      false,
+      null,
+      null,
+      null,
+      null,
+      false,
+      decl.isSpec,
     ));
     if (!this.byNodeId.has(decl.id)) {
       this.byNodeId[decl.id] = fn;
@@ -1010,8 +1020,15 @@ export final class OpenProgram {
       null,
       mKey,
       md.isStatic,
-      md.isReadonly,
+      md.isReadonly || md.isSpec,
       hasDecorator(md.decorators, 'transparent'),
+      false,
+      null,
+      null,
+      null,
+      null,
+      false,
+      md.isSpec,
     ));
   }
 
@@ -1697,7 +1714,7 @@ export function collectReachableOpenProgramFrom(
       }
     }
     for (let stmt in unit.ast.body) {
-      if (stmt is FunctionDeclaration && (stmt.exported || (includeMain && stmt.name.name == 'main'))) {
+      if (stmt is FunctionDeclaration && (stmt.exported || stmt.isSpec || (includeMain && stmt.name.name == 'main'))) {
         enqueue(openProg.registerTopFunction(unit, stmt));
       } else if (stmt is ModuleAccessorDeclaration && stmt.exported) {
         if (stmt.getter != null) { enqueue(openProg.registerModuleAccessor(unit, stmt, false)); }

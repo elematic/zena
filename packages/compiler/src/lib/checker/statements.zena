@@ -1,13 +1,13 @@
 import { growable } from 'zena:core';
 import { analyzeTryBodyAssignments } from '../analysis/capture.zena';
 import {
-  AssertStatement, BlockStatement, BreakStatement, CallExpression, ClassDeclaration,
+  AssertStatement, AssignmentExpression, BlockStatement, BreakStatement, CallExpression, ClassDeclaration,
   ContinueStatement, DeclareFunction, EnumDeclaration, ExportAllDeclaration,
   ExportFromDeclaration, Expression, ExpressionStatement, ForInStatement,
   ForStatement, FunctionDeclaration, Identifier, IdentifierPattern, ModuleAccessorDeclaration, SetterInfo,
   IfStatement, ImportDeclaration, InterfaceDeclaration, LetPatternCondition,
   MemberExpression, MixinDeclaration, Node, NullLiteral, Pattern,
-  ReturnStatement, ShieldedStatement, SourceLocation, Statement,
+  ReturnStatement, ShieldedStatement, SourceLocation, SpecStatement, Statement,
   SymbolDeclaration, ThisExpression, TuplePattern, TypeAliasDeclaration,
   TypeAnnotation, UnaryExpression, UsingStatement, VariableDeclaration,
   WhileStatement, YieldStatement
@@ -20,7 +20,8 @@ import {
   isSecondClass, ownershipHandleInner, scopedInner, typeCarriesOwner,
   typeToString, unwrapAliases
 } from '../types.zena';
-import { ReadOnlyObligation, SemanticModel } from '../semantic-model.zena';
+import { PurityObligation, ReadOnlyObligation, SemanticModel } from '../semantic-model.zena';
+import { walkEnter } from '../visitor.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
 import { WellKnown } from '../well-known.zena';
 import { Symbol } from '../scope/symbol.zena';
@@ -70,9 +71,19 @@ import { widenVarType } from './unions.zena';
 
 export function checkStatement(ctx: CheckerContext, stmt: Statement): void {
   match (stmt) {
-    case VariableDeclaration {kind, pattern, typeAnnotation, init, decorators, loc}: {
+    case VariableDeclaration {kind, pattern, typeAnnotation, init, decorators, loc, isSpec}: {
       validateOnlyTransparentDecorators(ctx, decorators, false, 'a variable declaration');
-      checkVariableDeclaration(ctx, kind, pattern, typeAnnotation, init, loc);
+      let prevSpec = ctx.inSpecContext;
+      if (isSpec) {
+        ctx.inSpecContext = true;
+      }
+      checkVariableDeclaration(ctx, kind, pattern, typeAnnotation, init, loc, isSpec || ctx.inSpecContext);
+      ctx.inSpecContext = prevSpec;
+      if (isSpec && !ctx.inSpecFunction && !(init is NullLiteral && init.loc == null)) {
+        ctx.model.addPurityObligation(new PurityObligation(
+          init, "A 'spec' variable initializer", false
+        ));
+      }
     }
     case UsingStatement {pattern, typeAnnotation, init, loc}: {
       checkUsingStatement(ctx, pattern, typeAnnotation, init, loc);
@@ -102,14 +113,50 @@ export function checkStatement(ctx: CheckerContext, stmt: Statement): void {
     case AssertStatement {clause}: {
       checkAssertStatement(ctx, clause);
     }
-    case FunctionDeclaration {name as namePat, func, isReadonly, decorators}: {
+    case SpecStatement {body}: {
+      let prevSpec = ctx.inSpecContext;
+      let prevStmt = ctx.inSpecStatement;
+      let prevFloor = ctx.specBlockLoopFloor;
+      ctx.inSpecContext = true;
+      ctx.inSpecStatement = true;
+      if (prevFloor < 0) {
+        ctx.specBlockLoopFloor = ctx.loopDepth;
+      }
+      checkStatement(ctx, body);
+      ctx.inSpecContext = prevSpec;
+      ctx.inSpecStatement = prevStmt;
+      ctx.specBlockLoopFloor = prevFloor;
+      if (!ctx.inSpecFunction) {
+        walkEnter(body as Node, (n) => {
+          if (n is ExpressionStatement) {
+            let exprToCheck = if (let AssignmentExpression {value} = n.expression) {
+              value
+            } else {
+              n.expression
+            };
+            ctx.model.addPurityObligation(new PurityObligation(
+              exprToCheck, "A 'spec' statement", false
+            ));
+          } else if (n is VariableDeclaration && !(n.init is NullLiteral && n.init.loc == null)) {
+            ctx.model.addPurityObligation(new PurityObligation(
+              n.init, "A 'spec' variable initializer", false
+            ));
+          }
+        });
+      }
+    }
+    case FunctionDeclaration {name as namePat, func, isReadonly, decorators, isSpec}: {
       let isTrans = validateOnlyTransparentDecorators(
-        ctx, decorators, isReadonly && !func.isAsync && !func.isGenerator, 'a function declaration'
+        ctx, decorators, (isReadonly || isSpec) && !func.isAsync && !func.isGenerator, 'a function declaration'
       );
       if (isTrans) {
         checkTransparentEncapsulation(ctx, func.body);
       }
-      if (isReadonly) {
+      if (isSpec) {
+        ctx.model.addReadOnlyObligation(new ReadOnlyObligation(
+          stmt, `The 'spec' function '${namePat.name}'`
+        ));
+      } else if (isReadonly) {
         // Whether the body keeps the promise depends on the bodies of
         // what it calls, and is settled when every module is checked.
         ctx.model.addReadOnlyObligation(new ReadOnlyObligation(
@@ -122,7 +169,21 @@ export function checkStatement(ctx: CheckerContext, stmt: Statement): void {
           ctx.model.getBindingTypeDirect(info) == null) {
         ctx.lazyResolveFunction(info, func as Node);
       }
+      let prevSpec = ctx.inSpecContext;
+      let prevSpecFn = ctx.inSpecFunction;
+      let prevSpecStmt = ctx.inSpecStatement;
+      let prevSpecFloor = ctx.specBlockLoopFloor;
+      if (isSpec) {
+        ctx.inSpecContext = true;
+        ctx.inSpecFunction = true;
+        ctx.inSpecStatement = false;
+        ctx.specBlockLoopFloor = -1;
+      }
       let funcType = checkExpression(ctx, func as Expression, null);
+      ctx.inSpecContext = prevSpec;
+      ctx.inSpecFunction = prevSpecFn;
+      ctx.inSpecStatement = prevSpecStmt;
+      ctx.specBlockLoopFloor = prevSpecFloor;
       if (info != null && pendingOvs != null && pendingOvs.length > 1) {
         let sym = info;
         let {declaration} = sym;
@@ -259,6 +320,11 @@ export function checkStatement(ctx: CheckerContext, stmt: Statement): void {
       ctx.exitScope();
     }
     case ReturnStatement {argument, isTail, loc}: {
+      if (ctx.inSpecStatement && !ctx.inSpecFunction) {
+        ctx.error(
+          "Cannot 'return' from inside a 'spec' statement.",
+          DiagnosticCode.TypeMismatch, loc);
+      }
       if (ctx.cancelBlockFloor >= 0) {
         ctx.error(
           "Cannot 'return' out of a 'cancel' block; the cancellation unwind continues.",
@@ -634,6 +700,11 @@ case _: {
     case BreakStatement {loc}: {
       if (!ctx.inLoop()) {
         ctx.error("'break' outside of loop.", DiagnosticCode.BreakOutsideLoop, loc);
+      } else if (ctx.specBlockLoopFloor >= 0 &&
+          ctx.loopDepth <= ctx.specBlockLoopFloor) {
+        ctx.error(
+          "Cannot 'break' out of a 'spec' statement.",
+          DiagnosticCode.BreakOutsideLoop, loc);
       } else if (ctx.cancelBlockFloor >= 0 &&
           ctx.loopDepth <= ctx.cancelBlockFloor) {
         ctx.error(
@@ -646,6 +717,11 @@ case _: {
     case ContinueStatement {loc}: {
       if (!ctx.inLoop()) {
         ctx.error("'continue' outside of loop.", DiagnosticCode.ContinueOutsideLoop, loc);
+      } else if (ctx.specBlockLoopFloor >= 0 &&
+          ctx.loopDepth <= ctx.specBlockLoopFloor) {
+        ctx.error(
+          "Cannot 'continue' out of a 'spec' statement.",
+          DiagnosticCode.ContinueOutsideLoop, loc);
       } else if (ctx.cancelBlockFloor >= 0 &&
           ctx.loopDepth <= ctx.cancelBlockFloor) {
         ctx.error(
@@ -1013,8 +1089,19 @@ function checkVariableDeclaration(
   pattern: Pattern,
   typeAnnotation: TypeAnnotation | null,
   init: Expression,
-  loc: SourceLocation | null
+  loc: SourceLocation | null,
+  markSpec: boolean = false
 ): void {
+  if (markSpec) {
+    walkEnter(pattern as Node, (n) => {
+      if (n is IdentifierPattern) {
+        let sym = ctx.model.resolveDeclaration(n);
+        if (sym != null) {
+          sym.isSpec = true;
+        }
+      }
+    });
+  }
   // A `let` or `var` in a function body may hold an inline value; a
   // module-level one is a global (docs/design/inline-parameters.md). A
   // `var`'s slots cross every join its writes reach.
