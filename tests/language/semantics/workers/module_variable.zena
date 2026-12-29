@@ -1,0 +1,37 @@
+// @mode: check
+// @compileTarget: zena-component
+
+// A function that crosses to a worker may not use an ordinary module
+// variable: each instance of the program has its own copy. A function
+// crosses where its name is written for a `SendableFunction<F>`
+// parameter or a `FunctionId<F>` one.
+
+import {FunctionId, SendableFunction} from 'zena:worker';
+
+var hashed = 0;
+var started = 0;
+
+function hashFile(path: String): i32 {
+  hashed += 1;
+  return 1;
+}
+
+function hashedSoFar(): i32 {
+  return hashed;
+}
+
+function entry(): void {
+  started = 1;
+}
+
+function each(work: SendableFunction<(path: String) => i32>): void {}
+
+function later(work: SendableFunction<() => i32>): void {}
+
+function start(entry: FunctionId<() => void>): void {}
+
+export function main(): void {
+  each(hashFile); // @error: 'hashFile' crosses to another instance, and it assigns the module variable 'hashed'. Each instance has its own 'hashed'. Declare it 'local var' if that is meant.
+  later(hashedSoFar); // @error: 'hashedSoFar' crosses to another instance, and it reads the module variable 'hashed'. Each instance has its own 'hashed'. Declare it 'local var' if that is meant.
+  start(entry); // @error: 'entry' crosses to another instance, and it assigns the module variable 'started'.
+}

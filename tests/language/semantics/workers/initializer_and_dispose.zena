@@ -1,0 +1,44 @@
+// @mode: check
+// @compileTarget: zena-component
+
+// Two bodies run in a worker without a call that names them. The
+// initializer of a module variable runs in the instance that reads the
+// variable first. And the end of a `using` block calls the `dispose`
+// of the value.
+
+import {Disposable} from 'zena:core';
+import {SendableFunction} from 'zena:worker';
+
+var builds = 0;
+var stopped = 0;
+
+function buildLimit(): i32 {
+  builds += 1;
+  return 4096;
+}
+
+let limit = buildLimit();
+
+function overLimit(size: i32): boolean {
+  return size > limit;
+}
+
+class Timer implements Disposable {
+  [Disposable.dispose](): void {
+    stopped += 1;
+  }
+}
+
+function timed(): i32 {
+  using timer = new Timer();
+  return 1;
+}
+
+function each(work: SendableFunction<(size: i32) => boolean>): void {}
+
+function later(work: SendableFunction<() => i32>): void {}
+
+export function main(): void {
+  each(overLimit); // @error: 'overLimit' crosses to another instance, and it reads 'limit', whose initializer calls 'buildLimit', which assigns the module variable 'builds'.
+  later(timed); // @error: 'timed' crosses to another instance, and it uses a 'Timer', whose 'dispose' assigns the module variable 'stopped'.
+}

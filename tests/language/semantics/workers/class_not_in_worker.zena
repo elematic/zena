@@ -1,0 +1,41 @@
+// @mode: check
+// @compileTarget: zena-component
+
+// A class that no code of a worker constructs, and that cannot arrive
+// in a message, has no object in a worker. Its methods are not checked:
+// `CountingLog.write` uses a module variable, and only the first
+// instance of the program ever calls it.
+
+import {SendableFunction} from 'zena:worker';
+
+var written = 0;
+
+interface Log {
+  write(line: String): void;
+}
+
+class CountingLog implements Log {
+  write(line: String): void {
+    written += 1;
+  }
+}
+
+class QuietLog implements Log {
+  write(line: String): void {}
+}
+
+function report(log: Log): void {
+  log.write('done');
+}
+
+function work(): i32 {
+  report(new QuietLog());
+  return 1;
+}
+
+function later(work: SendableFunction<() => i32>): void {}
+
+export function main(): void {
+  report(new CountingLog());
+  later(work);
+}

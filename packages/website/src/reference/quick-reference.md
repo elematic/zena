@@ -203,9 +203,24 @@ class Registry {
 ```
 
 It goes after `export` and `static`, and is an error on a variable inside a
-function or a field that is not `static`. The word is recorded and changes
-nothing yet; it is for a rule that refuses other library variables in code that
-runs in a worker.
+function or a field that is not `static`.
+
+Code that runs in a worker may use only `local` variables and constants. A
+function sent to a worker (`pool.run(() => …)`, `pool.map(items, f)`,
+`spawn(f)`) is an error when it, or anything it calls, reads or assigns another
+library variable or `static` field whose value can change: a `var`, or a `let`
+that holds something assignable, such as a `HashMap`.
+
+```zena
+var hashed = 0;
+
+function hashFile(path: String): i32 {
+  hashed += 1; // each worker would add to its own `hashed`
+  return path.utf8.length;
+}
+
+let sizes = await pool.map(paths, hashFile); // error: … assigns the module variable 'hashed'
+```
 
 ### Library-Level Accessors
 

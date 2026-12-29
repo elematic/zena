@@ -1,0 +1,36 @@
+// @mode: check
+// @compileTarget: zena-component
+
+// An object can arrive in a worker in a message, as an argument of a
+// function that crosses. The classes that such a value can hold count
+// as classes the worker has objects of, though no code of the worker
+// constructs them: here every class that implements `Shape`.
+
+import {Sendable, SendableFunction} from 'zena:worker';
+
+var measured = 0;
+
+interface Shape extends Sendable {
+  area(): i32;
+}
+
+final class Square implements Shape {
+  side: i32;
+
+  new(this.side);
+
+  area(): i32 {
+    measured += 1;
+    return this.side * this.side;
+  }
+}
+
+function measure(shape: Shape): i32 {
+  return shape.area();
+}
+
+function each(work: SendableFunction<(shape: Shape) => i32>): void {}
+
+export function main(): void {
+  each(measure); // @error: 'measure' crosses to another instance, and it calls 'area' of 'Square', which assigns the module variable 'measured'.
+}

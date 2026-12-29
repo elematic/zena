@@ -103,8 +103,8 @@ Not built: the last part of stage 2, an encoder that a class writes for
 itself, which waits for a program that needs one
 ([What a copy skips](#what-a-copy-skips)); the rest of stage 4, which
 is cancelling one call, several calls in a worker at a time and
-`PoolHandle`; the errors for a function that crosses and writes
-through a captured value or uses a module variable
+`PoolHandle`; the error for a function that crosses and writes
+through a captured value
 ([sendable-functions.md](./sendable-functions.md)); stages 5 to
 8 under [Design](#design); and starting a worker on a JavaScript host. The choices that are still open are listed under
 [Decisions](#decisions), each with a recommendation.
@@ -2852,8 +2852,8 @@ Not built:
   end in it is an error too. Whether the pool's code would compile with
   a `scoped` type parameter for the result has not been tried. A program that has to hand a
   worker a channel end starts that worker itself, with `spawn`.
-- The error for a write through a captured value, the error for a use
-  of a module variable, and the kinds of closure listed at the end of
+- The error for a write through a captured value, and the kinds of
+  closure listed at the end of
   [Closures that cross](#closures-that-cross).
 
 **How a call crosses.** A call is one message. It starts with the
@@ -2970,7 +2970,8 @@ with the method described below, as `run` and `map` do.
 and called, which a `SendableFunction<F>` cannot.
 
 Two more questions about what a function that crosses may do are
-decided ([decision 4](#decisions)). Neither rule is built:
+decided ([decision 4](#decisions)). The second rule is built and the
+first is not:
 
 - **A write through a captured value will be an error.** Suppose the
   closure captures `let results = new HashMap<String, Hash>()` and sets
@@ -2983,17 +2984,18 @@ decided ([decision 4](#decisions)). Neither rule is built:
   ([open-writes.zena](../../packages/compiler/src/lib/codegen/ir/open-writes.zena)),
   which cannot yet tell that a written object came from a captured
   variable.
-- **A use of a module variable will be an error**, unless the
-  variable's declaration says that each instance has its own. Suppose
-  `hashFile` adds one to a module variable `hashed`, and the program
-  calls `pool.map(paths, hashFile)`. Each worker adds to its own
-  `hashed`, and the parent's stays 0. The rule covers a read or an
-  assignment in the function's body and in any function the body
-  calls, for a closure and for a top-level function passed by name.
-  Today such a function compiles. A parser that keeps a string table
-  for each worker declares the table as one per instance.
+- **A use of a module variable is an error**, unless the variable's
+  declaration says that each instance has its own, with the word
+  `local`. Suppose `hashFile` adds one to a module variable `hashed`,
+  and the program calls `pool.map(paths, hashFile)`. Each worker would
+  add to its own `hashed`, and the parent's would stay 0. The rule
+  covers a read or an assignment in the function's body and in
+  everything the body leads to, for a closure and for a top-level
+  function passed by name. A parser that keeps a string table for each
+  worker declares the table `local`.
   [sendable-functions.md](./sendable-functions.md) has the rule, the
-  declaration and how the compiler follows the calls.
+  declaration, how the compiler follows the calls, and
+  [what is built](./sendable-functions.md#what-is-built).
 
 **How a closure crosses.** Take the closure of stage 4's first example:
 
@@ -3709,9 +3711,9 @@ class needs an encoder of its own. The others are still open. Rows 11
 and 13 are not decided, and their first option is what is built. The
 reasons for rows 14 to 16 are in
 [sendable-survey.md](./sendable-survey.md). Rows 14 and 17 are built.
-Of row 4, the error for a captured `var` is built, and the errors for
-a write through a captured value and for a use of a module variable
-are not ([Closures that cross](#closures-that-cross)). The lint rule of row 15
+Of row 4, the errors for a captured `var` and for a use of a module
+variable are built, and the error for a write through a captured value
+is not ([Closures that cross](#closures-that-cross)). The lint rule of row 15
 is not written yet
 ([#1980](https://github.com/elematic/zena/issues/1980)), and the getter
 of row 16 is built with stage 5.

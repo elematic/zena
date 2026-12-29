@@ -82,6 +82,33 @@ semantics without peeking into foreign bodies.
 verdicts directly, and `tests/language/semantics/contracts/static-*.zena` and
 `readonly.zena` are the programs.
 
+## So Is What a Worker Does With Module State
+
+A function that is sent to a worker may not read or assign a module
+variable or `static` field that can change, in its body or in anything
+the body leads to, unless the declaration is `local`
+([sendable-functions.md](../../docs/design/sendable-functions.md)).
+`checkWorkerReach` in `compiler.zena` settles that after the purity
+check, for the same reason: the answer depends on bodies in every
+library. It runs when the program loads a library of `zena:worker`,
+first takes out what the settling before reported
+(`DiagnosticCode.WorkerModuleState`), and starts from the libraries
+being checked that have no errors. The walk is `workerStateUses` in
+`src/lib/codegen/ir/open-worker-reach.zena`, on the purity check's
+`OpenAnalysisSession` when there is one.
+
+The walk asks for the deferred bodies it comes to, as reachability does
+in a build, so a check of a program that uses workers checks and lowers
+the standard library bodies its workers' code leads to. On
+`examples/workers/mandelbrot.zena` the walk takes about as long as the
+type check before it. A build pays less than that: the bodies are
+lowered into the libraries' `OpenZirCache`, where reachability and code
+generation find them.
+
+`tests/language/semantics/workers/` has the programs. They need
+`// @compileTarget: zena-component`, because `SendableFunction` is in
+the worker library of the component targets only.
+
 ## A Rule Only a Build Asks
 
 `src/lib/analysis/host-boundary.zena` (`refinementsAtHostBoundary`)
