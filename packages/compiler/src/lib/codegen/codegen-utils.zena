@@ -573,8 +573,11 @@ function getTypeKeyForSpecializationRaw(type: Type): String {
         `union(${joinKeys(unique)})`
       }
     }
-    case FunctionType as ft:
-      `fn(${specializationKeyList(ft.parameters)})=>${getTypeKeyForSpecialization(ft.returnType)}`
+    // A `sendable` function type and the ordinary one are two types.
+    case FunctionType as ft: {
+      let word = if (ft.isSendable) 'sfn' else 'fn';
+      `${word}(${specializationKeyList(ft.parameters)})=>${getTypeKeyForSpecialization(ft.returnType)}`
+    }
     case TypeAliasType as ta: aliasKeyForSpecialization(ta)
     case EnumType as et: getTypeKeyForSpecialization(et.backingType)
     case NeverType: "never"
@@ -994,8 +997,10 @@ export function getTypeKey(type: Type): String {
     case InlineRecordType {record}: `inline ${getTypeKey(record)}`
     case InlineTupleType {elementTypes}: `tup(${typeListKey(elementTypes)})`
     case UnionType {types}: `union(${unionListKey(types)})`
-    case FunctionType as ft:
-      `fn(${typeListKey(ft.parameters)})=>${getTypeKey(ft.returnType)}`
+    case FunctionType as ft: {
+      let word = if (ft.isSendable) 'sfn' else 'fn';
+      `${word}(${typeListKey(ft.parameters)})=>${getTypeKey(ft.returnType)}`
+    }
     // A type parameter and its erasure key the SAME — a specialization
     // named with `T` still standing and one named with `T` erased are
     // the same physical shape, a top-typed slot — and both key APART
@@ -1450,7 +1455,7 @@ export function substituteTypeParams(
         subParams.push(substituteTypeParams(typeParams, typeArgs, param));
       }
       let subRet = substituteTypeParams(typeParams, typeArgs, ft.returnType);
-      let res = internFunctionType(subParams, subRet, ft.info, ft.typeParameters, ft.typeArguments, ft.genericSource, ft.overloads);
+      let res = internFunctionType(subParams, subRet, ft.info, ft.typeParameters, ft.typeArguments, ft.genericSource, ft.overloads, ft.isSendable);
       res.functionSymbolId = ft.functionSymbolId;
       res.functionSymbolName = ft.functionSymbolName;
       countCodegenFunctionType(10);
@@ -1721,8 +1726,8 @@ function getTypeUniqueKeyRaw(t: Type): String {
     
     // Allocate FixedArray
     let parts = new Array<String>.fixed(numParts, "");
-    parts[0] = "(";
-    
+    parts[0] = if (ft.isSendable) "sendable (" else "(";
+
     // Second pass: fill parts
     var idx = 1;
     i = 0;

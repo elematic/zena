@@ -575,11 +575,15 @@ export final class ReadOnlyObligation(
 )
 
 /**
- * A function written as the argument for a `SendableFunction<F>`
- * parameter of `zena:worker` (checker/sendable-function.zena).
+ * A function that gets a type with which it can be sent to another
+ * instance, where it is written (checker/sendable-function.zena): a
+ * closure or the name of a top-level function, where a `sendable`
+ * function type is expected or as the argument for a
+ * `SendableFunction<F>` parameter of `zena:worker`, and a closure with
+ * `sendable` before it.
  */
 export final class SendableFunctionSite(
-  /** The function's type, `F`. */
+  /** The function's type without `sendable`, `F`. */
   functionType: FunctionType,
   /**
    * The type the captured values cross as: the type of the one captured
@@ -587,9 +591,19 @@ export final class SendableFunctionSite(
    * closure's captures, or null when nothing is captured.
    */
   environment: Type | null,
-  /** The `SendableFunction<F>` the function is converted to. */
+  /** The type the function gets: `sendable F`, or a `SendableFunction<F>`. */
   converted: Type
-)
+) {
+  /**
+   * Whether the function gets a `sendable` function type. It is then a
+   * function value like any other where it is written. For a
+   * `SendableFunction<F>` it is not: lowering puts a call of the
+   * standard library there.
+   */
+  isFunctionValue: boolean {
+    get { return this.converted is FunctionType; }
+  }
+}
 
 export final class SemanticModel {
   var typeIdGenerator: IdGenerator<TypeId> | null = null;
@@ -1043,22 +1057,36 @@ export final class SemanticModel {
   }
 
   /**
-   * Each function written as the argument for a `SendableFunction<F>`
-   * parameter: a closure or the name of a top-level function
-   * (checker/sendable-function.zena). Reachability registers the
-   * function that builds it again in another instance, and lowering
-   * puts a call of the standard library's `$sendableClosure` or
-   * `$sendableFunction` where the function is written.
+   * Each closure and each name of a top-level function that gets a
+   * type with which it can be sent, where it is written
+   * (checker/sendable-function.zena). For a `SendableFunction<F>`,
+   * reachability registers the function that builds it again in
+   * another instance, and lowering puts a call of the standard
+   * library's `$sendableClosure` or `$sendableFunction` where the
+   * function is written. For a `sendable` function type, lowering marks
+   * the function value (`OpenRefSendableFunction`).
+   *
+   * An entry is null when a later check of the node took the site back:
+   * an argument is checked against each overload, and the last check is
+   * the one against the overload that was selected.
    */
-  var #sendableFunctions: NodeMap<SendableFunctionSite> | null = null;
+  var #sendableFunctions: NodeMap<SendableFunctionSite | null> | null = null;
 
   setSendableFunction(node: Node, site: SendableFunctionSite): void {
     var sites = this.#sendableFunctions;
     if (sites == null) {
-      sites = new NodeMap<SendableFunctionSite>();
+      sites = new NodeMap<SendableFunctionSite | null>();
       this.#sendableFunctions = sites;
     }
     sites[node] = site;
+  }
+
+  /** Takes back what `setSendableFunction` recorded for `node`. */
+  clearSendableFunction(node: Node): void {
+    let sites = this.#sendableFunctions;
+    if (sites != null && sites.has(node)) {
+      sites[node] = null;
+    }
   }
 
   /** The site recorded by `setSendableFunction`, or null. */
@@ -1066,6 +1094,11 @@ export final class SemanticModel {
     let sites = this.#sendableFunctions;
     if (sites == null) { return null; }
     return sites.get(node) ?? null;
+  }
+
+  /** Whether `setSendableFunction` recorded a site in this library. */
+  hasSendableFunctions: boolean {
+    get { return this.#sendableFunctions != null; }
   }
 
   getFunctionIdReferenceDirect(node: Node): FunctionType | null {

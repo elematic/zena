@@ -1,0 +1,48 @@
+// @mode: check
+
+// A `sendable` parameter in a generic function and in an overload.
+
+function run<R>(work: sendable () => R): R {
+  return work();
+}
+
+function map<T, R>(items: Array<T>, work: sendable (item: T) => R): void {}
+
+function size(text: String): i32 {
+  return 1;
+}
+
+function pick(work: sendable () => i32): String {
+  return 'sendable';
+}
+
+function pick(work: () => i32): i32 {
+  return 1;
+}
+
+export function main(): void {
+  let base = 3;
+  // The result type is inferred from the closure.
+  let total: i32 = run(() => base + 1);
+  let text: String = run(() => 'a');
+  map(['a', 'b'], size);
+  map(['a', 'b'], (item) => item.utf8.length);
+
+  // A closure written as the argument takes the `sendable` overload,
+  // and a function value takes the ordinary one.
+  let chosen: String = pick(() => base);
+  var count = 0;
+  let counting = () => {
+    count += 1;
+    return count;
+  };
+  let other: i32 = pick(counting);
+
+  // A closure that cannot be sent still takes the `sendable` overload:
+  // the call does not go back to the ordinary one.
+  // @error: A closure that crosses to another instance cannot capture 'count', which is a 'var'
+  let failing: String = pick(() => {
+    count += 1;
+    return count;
+  });
+}

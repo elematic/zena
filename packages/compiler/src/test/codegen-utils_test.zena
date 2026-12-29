@@ -1,7 +1,7 @@
 import { suite, test, TestContext } from 'zena:test';
 import { equal, isTrue, isFalse } from 'zena:assert';
 import {
-  getClassKey, getInterfaceKey, getTypeKeyForSpecialization,
+  getClassKey, getInterfaceKey, getTypeKey, getTypeKeyForSpecialization, getTypeUniqueKey,
   sortStringsByLengthDescending, typeContainsTypeParameter,
 } from '../lib/codegen/codegen-utils.zena';
 import { noSymbolId } from '../lib/scope/symbol.zena';
@@ -276,6 +276,16 @@ export let tests = suite('codegen-utils: typeContainsTypeParameter', () => {
     equal(getTypeKeyForSpecialization(tupleOf([i32, boolean])), 'tup(i32,bool)');
     equal(getTypeKeyForSpecialization(inlineTupleOf([i32, boolean])), 'itup(i32,bool)');
     equal(getTypeKeyForSpecialization(functionOf([i32], boolean)), 'fn(i32)=>bool');
+  });
+
+  test('a sendable function type has a key of its own', (ctx) => {
+    let i32 = new I32Type() as Type;
+    let boolean = new BooleanType() as Type;
+    let ordinary = functionOf([i32], boolean) as FunctionType;
+    let sendable = ordinary.withSendable(true);
+    equal(getTypeKeyForSpecialization(sendable), 'sfn(i32)=>bool');
+    isTrue(getTypeUniqueKey(sendable) != getTypeUniqueKey(ordinary));
+    isTrue(getTypeKey(sendable) != getTypeKey(ordinary));
   });
 
   test('a string literal type has the key of the String class', (ctx) => {

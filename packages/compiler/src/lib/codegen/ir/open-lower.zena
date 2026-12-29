@@ -6698,9 +6698,14 @@ final class OpenFunctionLowerer {
           resT,
         );
         // A name passed for a `SendableFunction<F>` parameter: the
-        // function's id is what crosses.
+        // function's id is what crosses. A name where a `sendable`
+        // function type is expected is the function value, marked.
         let site = this.model.getSendableFunction(id as Node);
-        return if (site != null && isFnId) this.#sendableFunction(id, site, oneArg(value)) else value;
+        return if (site != null && (isFnId || site.isFunctionValue)) {
+          this.#sendableFunction(id, site, oneArg(value))
+        } else {
+          value
+        };
       }
       this.#bail('unsupported function value: ' + id.name);
     }
@@ -9360,7 +9365,7 @@ final class OpenFunctionLowerer {
       this.#bail('generic closure expression');
     }
     let site = this.model.getSendableFunction(fe as Node);
-    if (site != null) {
+    if (site != null && !site.isFunctionValue) {
       return this.#lowerSendableClosure(fe, site);
     }
     let rawT = this.#nodeType(fe as Node);
@@ -9395,7 +9400,9 @@ final class OpenFunctionLowerer {
       }
     }
     let clRef = this.b.addRef(new OpenRefClosureNew(fe, capInfo.capturesThis, capSyms));
-    return this.#recordValType(this.b.callFunc(clRef, envArgs, this.#openTypeOf(fnType)), fnType);
+    let closure = this.#recordValType(this.b.callFunc(clRef, envArgs, this.#openTypeOf(fnType)), fnType);
+    // A closure that gets a `sendable` function type is marked.
+    return if (site != null) this.#sendableFunction(fe, site, oneArg(closure)) else closure;
   }
 
   /**
@@ -9443,13 +9450,16 @@ final class OpenFunctionLowerer {
   /**
    * The `SendableFunction<F>` of `node` (`OpenRefSendableFunction`),
    * from `args`: the captured values of a closure, or the id of a
-   * named function.
+   * named function. For a site that gets a `sendable` function type,
+   * `args` is the function value, and the result is that value with the
+   * `sendable` type.
    */
   #sendableFunction(node: Expression, site: SendableFunctionSite,
       args: GrowableArray<i32>): i32 {
     let converted = canonicalType(site.converted);
     let ref = this.b.addRef(
-      new OpenRefSendableFunction(node, site.functionType, site.environment),
+      new OpenRefSendableFunction(node, site.functionType, site.environment,
+          site.isFunctionValue),
     );
     return this.#recordValType(this.b.callFunc(ref, args, this.#openTypeOf(converted)), converted);
   }

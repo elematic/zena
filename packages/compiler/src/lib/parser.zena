@@ -1324,7 +1324,7 @@ export final class Parser {
     let body = this.#parseBlockStatement(braceToken);
 
     let func = new FunctionExpression(
-      typeParameters, params, returnType, body, isGenerator, isAsync, contracts,
+      typeParameters, params, returnType, body, isGenerator, isAsync, false, contracts,
       this.#makeLocation(startToken));
     return new FunctionDeclaration(name, func, exported, isReadonly, decorators ?? new Array<Decorator>(0), this.#makeLocation(startToken), isSpec);
   }
@@ -3267,6 +3267,15 @@ export final class Parser {
       return this.#parseTryExpression(startToken);
     }
     
+    // Sendable function expression: sendable (params) => ...
+    // (or sendable async (params) => ...)
+    if (this.#isSendableArrow()) {
+      this.#advance(); // consume 'sendable'
+      let sendableIsAsync = this.#match(TokenType.Async);
+      this.#consume(TokenType.LParen, "Expected '(' after 'sendable'");
+      return this.#parseArrowFunction(startToken, null, false, sendableIsAsync, true);
+    }
+
     // Generator function expression: gen (params): Iterator<T> => { ... }
     // (or generic: gen <T>(params): Iterator<T> => { ... })
     if (this.#match(TokenType.Gen)) {
@@ -3500,6 +3509,32 @@ export final class Parser {
     return new TemplateLiteralTypeAnnotation(quasis, types, this.#makeLocation(startToken));
   }
   
+  /**
+   * Whether the tokens from here are an arrow function with `sendable`
+   * before it. `sendable` is a word only there and before a function
+   * type, so `sendable(x)` is still a call of a function with that
+   * name, and `sendable` a variable.
+   */
+  #isSendableArrow(): boolean {
+    if (!this.#check(TokenType.Identifier) || this.#peek().value != 'sendable') {
+      return false;
+    }
+    let next = this.#peek2().kind;
+    if (next == TokenType.Async) {
+      return true;
+    }
+    if (next != TokenType.LParen) {
+      return false;
+    }
+    // `#isArrowFunction` reads from the first token inside the
+    // parentheses.
+    let saved = this.#current;
+    this.#current = saved + 2;
+    let isArrow = this.#isArrowFunction();
+    this.#current = saved;
+    return isArrow;
+  }
+
   #isArrowFunction(): boolean {
     // Look ahead to determine if this is an arrow function
     // The opening '(' has already been consumed by match(), so current
@@ -3718,7 +3753,7 @@ export final class Parser {
     return params;
   }
   
-  #parseArrowFunction(startToken: Token, typeParameters: GrowableArray<TypeParameter> | null, isGenerator: boolean, isAsync: boolean): FunctionExpression {
+  #parseArrowFunction(startToken: Token, typeParameters: GrowableArray<TypeParameter> | null, isGenerator: boolean, isAsync: boolean, isSendable: boolean = false): FunctionExpression {
     // We're after the '('
     let params = this.#parseParameters();
 
@@ -3739,7 +3774,7 @@ export final class Parser {
     if (this.#check(TokenType.LBrace)) {
       let blockStart = this.#advance();
       let body = this.#parseBlockStatement(blockStart);
-      return new FunctionExpression(typeParameters, params, returnType, body, isGenerator, isAsync, contracts, this.#makeLocation(startToken));
+      return new FunctionExpression(typeParameters, params, returnType, body, isGenerator, isAsync, isSendable, contracts, this.#makeLocation(startToken));
     } else {
       if (isGenerator) {
         throw this.#error("Generator functions require a block body");
@@ -3747,7 +3782,7 @@ export final class Parser {
       // Async expression bodies are fine: await is an expression, and
       // an awaitless async body still runs eagerly to completion.
       let body = this.#parseExpression();
-      return new FunctionExpression(typeParameters, params, returnType, body, false, isAsync, contracts, this.#makeLocation(startToken));
+      return new FunctionExpression(typeParameters, params, returnType, body, false, isAsync, isSendable, contracts, this.#makeLocation(startToken));
     }
   }
   
@@ -4100,6 +4135,14 @@ export final class Parser {
       return new InlineTypeAnnotation(operand, ifPossible, this.#makeLocation(startToken));
     }
     
+    // `sendable (x: A) => R`: a function type with `sendable` before
+    // it. No other type has `(` after a name.
+    if (this.#check(TokenType.Identifier) && this.#peek().value == 'sendable' &&
+        this.#peek2().kind == TokenType.LParen) {
+      this.#advance();
+      return this.#parseFunctionOrTupleType(startToken, true);
+    }
+
     // Parenthesized: function type or tuple type
     if (this.#check(TokenType.LParen)) {
       return this.#parseFunctionOrTupleType(startToken);
@@ -4152,9 +4195,14 @@ export final class Parser {
     throw this.#error("Expected type annotation");
   }
   
-  #parseFunctionOrTupleType(startToken: Token): TypeAnnotation {
+  /**
+   * A type that starts with `(`, which is the current token.
+   * `isSendable` says that `sendable` was before it, at `startToken`:
+   * the type then has to be a function type.
+   */
+  #parseFunctionOrTupleType(startToken: Token, isSendable: boolean = false): TypeAnnotation {
     this.#advance(); // consume '('
-    
+
     // Empty parens: () => ReturnType (function type with no params)
     if (this.#check(TokenType.RParen)) {
       this.#advance(); // consume ')'
@@ -4165,6 +4213,7 @@ export final class Parser {
         new Array<String>(0),
         new Array<TypeAnnotation>(0),
         returnType,
+        isSendable,
         this.#makeLocation(startToken));
     }
     
@@ -4197,9 +4246,13 @@ export final class Parser {
       this.#consume(TokenType.Arrow, "Expected '=>' after function type parameters");
       let returnType = this.#parseTypeAnnotation();
       
-      return new FunctionTypeAnnotation(paramNames, params, returnType, this.#makeLocation(startToken));
+      return new FunctionTypeAnnotation(paramNames, params, returnType, isSendable, this.#makeLocation(startToken));
     }
-    
+
+    if (isSendable) {
+      throw this.#error("'sendable' is written before a function type, such as 'sendable (item: String) => i32'");
+    }
+
     // Tuple type: (Type1, Type2), with `...T` spreads among the elements
     // Or parenthesized type: (Type)
     let elementTypes = new Array<TypeAnnotation>(4);

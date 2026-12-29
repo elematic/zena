@@ -1,0 +1,71 @@
+// @mode: run
+// @result: 62
+
+// A value of a `sendable` function type is a function value: it is
+// called, stored, passed on and used as an ordinary function.
+
+function double(value: i32): i32 {
+  return value * 2;
+}
+
+function same<T>(value: T): T {
+  return value;
+}
+
+function call(work: sendable () => i32): i32 {
+  return work();
+}
+
+function apply(work: sendable (value: i32) => i32, value: i32): i32 {
+  return work(value);
+}
+
+function ordinary(work: (value: i32) => i32, value: i32): i32 {
+  return work(value);
+}
+
+class Job {
+  work: sendable () => i32;
+  new(this.work);
+}
+
+function adder(base: i32): sendable (value: i32) => i32 {
+  return (value) => base + value;
+}
+
+export function main(): i32 {
+  let values = [3, 4];
+  let base = values[0];
+  let step = values[1];
+
+  // A closure where the type is expected, with one captured value and
+  // with two.
+  var total = call(() => base); // 3
+  total += call(() => base + step); // 7
+
+  // A closure with `sendable` before it.
+  let written = sendable (value: i32) => value + step;
+  total += apply(written, 1); // 5
+  total += ordinary(written, 2); // 6
+
+  // The name of a function, and of a generic function.
+  total += apply(double, base); // 6
+  let identity: sendable (value: i32) => i32 = same;
+  total += identity(step); // 4
+
+  // A value kept in a field, returned from a function and in an array.
+  let job = new Job(() => step * 2);
+  total += job.work(); // 8
+  total += adder(base)(step); // 7
+  let tasks: Array<sendable () => i32> = [() => base, () => step];
+  for (let task in tasks) {
+    total += call(task); // 3, 4
+  }
+
+  // A nullable one.
+  let maybe: (sendable () => i32) | null = if (base > 0) () => 9 else null;
+  if (maybe != null) {
+    total += maybe(); // 9
+  }
+  return total;
+}

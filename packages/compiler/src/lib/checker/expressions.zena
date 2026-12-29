@@ -71,6 +71,7 @@ import {
 } from './refinement-flow.zena';
 import { refinementExpectedOfLiteral, typeLiteralAsRefinement } from './refinement-literals.zena';
 import { rejectSendableTest } from './sendable.zena';
+import { rejectSendableFunctionTest, sendableFunctionValue } from './sendable-function.zena';
 import {
   ClosedRelation, checkGuardedCast, checkTypeParameterCast, closedRelation,
   expectedArrayElementType, findForeignOpaqueAlias, isAssignableTo, isBoxablePrimitive,
@@ -208,6 +209,12 @@ export function checkExpression(ctx: CheckerContext, expr: Expression, expectedT
   // `functionId(f)` takes the name of a top-level function.
   if (expr is CallExpression) {
     checkFunctionIdCall(ctx, expr, t);
+  }
+  // A closure, or the name of a top-level function, where a `sendable`
+  // function type is expected, and a closure with `sendable` before it.
+  if (t is FunctionType && callee !== expr &&
+      (expr is FunctionExpression || expr is Identifier)) {
+    t = sendableFunctionValue(ctx, expr, t, innerExpected);
   }
   // Record the inferred type in the semantic model.
   ctx.setNodeType(expr, t);
@@ -1292,6 +1299,7 @@ function checkExpressionInner(
       }
       checkTypeParameterCast(ctx, sourceType, targetType, loc);
       rejectSendableTest(ctx, sourceType, targetType, loc);
+      rejectSendableFunctionTest(ctx, sourceType, targetType, loc);
     }
     checkAndRegisterInterfaceAdaptation(ctx, expr, sourceType, targetType);
     targetType
@@ -1360,6 +1368,7 @@ function checkExpressionInner(
           DiagnosticCode.UnnecessaryCast, loc);
     }
     rejectSendableTest(ctx, operandType, targetType, loc);
+    rejectSendableFunctionTest(ctx, operandType, targetType, loc);
     checkTupleUnionTest(ctx, operandType, targetType, loc);
     noteTupleTest(ctx, operandType, targetType);
     ctx.setNodeType(typeAnnotation, targetType);

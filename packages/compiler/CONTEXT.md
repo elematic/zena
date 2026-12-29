@@ -90,8 +90,10 @@ the body leads to, unless the declaration is `local`
 ([sendable-functions.md](../../docs/design/sendable-functions.md)).
 `checkWorkerReach` in `compiler.zena` settles that after the purity
 check, for the same reason: the answer depends on bodies in every
-library. It runs when the program loads a library of `zena:worker`,
-first takes out what the settling before reported
+library. It runs when the program loads a library of `zena:worker` or
+a checked library gives a function a `sendable` type
+(`SemanticModel.hasSendableFunctions`), first takes out what the
+settling before reported
 (`DiagnosticCode.WorkerModuleState`), and starts from the libraries
 being checked that have no errors. The walk is `workerStateUses` in
 `src/lib/codegen/ir/open-worker-reach.zena`, on the purity check's
@@ -108,6 +110,8 @@ generation find them.
 `tests/language/semantics/workers/` has the programs. They need
 `// @compileTarget: zena-component`, because `SendableFunction` is in
 the worker library of the component targets only.
+`tests/language/semantics/sendable-functions/module_state.zena` is the
+program for `sendable` function types, which need no library.
 
 ## A Rule Only a Build Asks
 

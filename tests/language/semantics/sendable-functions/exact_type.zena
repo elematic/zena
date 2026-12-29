@@ -1,0 +1,33 @@
+// @mode: check
+
+// A value of one `sendable` type is not a value of another: the other
+// instance finds a function by its exact type. As an ordinary function
+// it converts as any function does.
+
+class Animal {}
+
+class Dog extends Animal {}
+
+function makeDog(): Dog {
+  return new Dog();
+}
+
+function count(path: String): i32 {
+  return 1;
+}
+
+function takesAnimal(work: sendable () => Animal): void {}
+
+function takesOrdinary(work: () => Animal): void {}
+
+function takesTwo(work: sendable (path: String, depth: i32) => i32): void {}
+
+export function main(): void {
+  let dog = sendable () => new Dog();
+  takesOrdinary(dog);
+  takesAnimal(dog); // @error: Type mismatch: argument 'sendable () => Dog' is not assignable to parameter 'sendable () => Animal'.
+  takesAnimal((): Animal => new Dog());
+  takesAnimal(() => new Dog()); // @error: This function has the type '() => Dog', and a function of the type 'sendable () => Animal' is expected here. Apart from 'sendable', the two have to be the same type.
+  takesAnimal(makeDog); // @error: 'makeDog' has the type '() => Dog', and a function of the type 'sendable () => Animal' is expected here. Apart from 'sendable', the two have to be the same type.
+  takesTwo(count); // @error: 'count' has the type '(path: String) => i32', and a function of the type 'sendable (String, i32) => i32' is expected here. Apart from 'sendable', the two have to be the same type.
+}
