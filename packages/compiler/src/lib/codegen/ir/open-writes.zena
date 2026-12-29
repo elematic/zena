@@ -16,14 +16,16 @@
 import { HashMap, HashSet } from 'zena:collections';
 import { growable, i32ToString } from 'zena:core';
 import {
-  AccessorDeclaration, AccessorSignature, BooleanLiteral, ContractMode, Expression,
-  FieldDefinition, MethodDefinition, MethodSignature, ModuleAccessorDeclaration,
+  AccessorDeclaration, AccessorSignature, BooleanLiteral, ClassDeclaration,
+  ContractMode, Expression, FieldDefinition, Identifier, IdentifierPattern,
+  MethodDefinition, MethodSignature, ModuleAccessorDeclaration,
   Node, NumberLiteral, UnaryExpression, VariableDeclaration,
 } from '../../ast.zena';
 import { SymbolId } from '../../scope/symbol.zena';
+import { SemanticModel } from '../../semantic-model.zena';
 import {
   ArrayType, BoolLiteralType, BooleanType, ClassType, EnumType, FieldInfo,
-  FunctionType, I32Type, I64Type, InlineTupleType, InterfaceType, NeverType,
+  FunctionType, HoleType, I32Type, I64Type, InlineTupleType, InterfaceType, NeverType,
   NullType, NumLiteralType, RecordType, StringLiteralType, SymbolType,
   TemplateLiteralType, TupleType, Type, TypeAliasType, U32Type, U64Type,
   UnionType, VoidType, forInLowersToIndexLoop, holdsOwner, isNumericType, isOwnershipWrapper,
@@ -1242,12 +1244,12 @@ export final class OpenWriteBounds {
         ref.name,
         false,
         null,
-        this.#isLocalModuleVar(ref.unitPath, ref.symbolId),
+        isLocalModuleVariable(this.openProgram, ref.unitPath, ref.symbolId),
       );
       let cause = new OpenCause(func, inst, null);
       if (isWrite) {
         for (let set in written) { set.addGlobal(gKey, cause); }
-      } else if (this.#globalCanChange(ref.unitPath, ref.symbolId)) {
+      } else if (moduleVariableCanChange(this.openProgram, ref.unitPath, ref.symbolId)) {
         for (let set in read) { set.addGlobal(gKey, cause); }
       }
       return;
@@ -1272,12 +1274,12 @@ export final class OpenWriteBounds {
         `${ct.name}.${ref.fieldName}`,
         true,
         ct.canonical(),
-        this.#isLocalStaticField(ct, ref.fieldName),
+        isLocalStaticField(this.openProgram, ct, ref.fieldName),
       );
       let cause = new OpenCause(func, inst, null);
       if (isWrite) {
         for (let set in written) { set.addGlobal(gKey, cause); }
-      } else if (this.#staticFieldCanChange(ct, ref.fieldName)) {
+      } else if (staticFieldCanChange(this.openProgram, ct, ref.fieldName)) {
         for (let set in read) { set.addGlobal(gKey, cause); }
       }
       return;
@@ -1655,72 +1657,6 @@ export final class OpenWriteBounds {
     // fresh array allocation, length queries) are pure value computations.
   }
 
-  /**
-   * Whether the module variable is declared `local`: one that each instance
-   * of the program has for itself, which code that runs in a worker may use
-   * (`docs/design/sendable-functions.md`).
-   */
-  #isLocalModuleVar(unitPath: String, symbolId: SymbolId): boolean {
-    let unit = this.openProgram.program.unitFor(unitPath);
-    if (unit == null) {
-      return false;
-    }
-    if (let (true, decl) = unit.model.globalDeclarations.get(symbolId)) {
-      if (decl is VariableDeclaration) {
-        return decl.isLocal;
-      }
-    }
-    return false;
-  }
-
-  /** The same for a `static local` field of a class. */
-  #isLocalStaticField(ct: ClassType, fieldName: String): boolean {
-    let decl = this.openProgram.hierarchy.lookupMember(ct, fieldName, true);
-    if (decl == null) {
-      return false;
-    }
-    let node = decl.node;
-    if (node is FieldDefinition) {
-      return node.isLocal;
-    }
-    return false;
-  }
-
-  #globalCanChange(unitPath: String, symbolId: SymbolId): boolean {
-    let unit = this.openProgram.program.unitFor(unitPath);
-    if (unit == null) { return true; }
-    if (let (true, decl) = unit.model.globalDeclarations.get(symbolId)) {
-      if (decl is VariableDeclaration) {
-        if (decl.kind != 'let') {
-          return true;
-        }
-        let t = unit.model.getNodeType(decl.init as Node);
-        if (isOpenConstGlobalInit(decl.init, t)) {
-          return false;
-        }
-        return !(t != null && isImmutableType(t));
-      }
-    }
-    return true;
-  }
-
-  #staticFieldCanChange(ct: ClassType, fieldName: String): boolean {
-    let decl = this.openProgram.hierarchy.lookupMember(ct, fieldName, true);
-    if (decl == null || !(decl.node is FieldDefinition)) {
-      return true;
-    }
-    let fd = decl.node as FieldDefinition;
-    if (fd.mutability == 'var' || fd.value == null) {
-      return true;
-    }
-    let val = fd.value as Expression;
-    let t = decl.unit.model.getNodeType(val as Node);
-    if (isOpenConstGlobalInit(val, t)) {
-      return false;
-    }
-    return !(t != null && isImmutableType(t));
-  }
-
   #take(into: OpenStateSet, from: OpenStateSet | null, call: OpenCallEdge, caller: OpenFunction): boolean {
     if (into.isAll) {
       return false;
@@ -2016,6 +1952,167 @@ function isPureTemplateArgType(t: Type): boolean {
 }
 
 /**
+ * Whether the module variable is declared `local`: one that each instance
+ * of the program has for itself, which code that runs in a worker may use
+ * (`docs/design/sendable-functions.md`).
+ */
+export function isLocalModuleVariable(
+  openProgram: OpenProgram,
+  unitPath: String,
+  symbolId: SymbolId,
+): boolean {
+  let unit = openProgram.program.unitFor(unitPath);
+  if (unit == null) {
+    return false;
+  }
+  if (let (true, decl) = unit.model.globalDeclarations.get(symbolId)) {
+    if (decl is VariableDeclaration) {
+      return decl.isLocal;
+    }
+  }
+  return false;
+}
+
+/** The same for a `static local` field of a class. */
+export function isLocalStaticField(
+  openProgram: OpenProgram,
+  ct: ClassType,
+  fieldName: String,
+): boolean {
+  let decl = openProgram.hierarchy.lookupMember(ct, fieldName, true);
+  if (decl == null) {
+    return false;
+  }
+  let node = decl.node;
+  if (node is FieldDefinition) {
+    return node.isLocal;
+  }
+  return false;
+}
+
+/**
+ * Whether what a read of the module variable gives can differ from one
+ * read to the next: a `var`, or a `let` that holds a value with
+ * something assignable in it.
+ */
+export function moduleVariableCanChange(
+  openProgram: OpenProgram,
+  unitPath: String,
+  symbolId: SymbolId,
+): boolean {
+  let unit = openProgram.program.unitFor(unitPath);
+  if (unit == null) { return true; }
+  if (let (true, decl) = unit.model.globalDeclarations.get(symbolId)) {
+    if (decl is VariableDeclaration) {
+      return variableCanChange(decl, unit.model);
+    }
+  }
+  return true;
+}
+
+/** `moduleVariableCanChange` for the declaration `decl` of the library with `model`. */
+export function variableCanChange(decl: VariableDeclaration, model: SemanticModel): boolean {
+  if (decl.kind != 'let') {
+    return true;
+  }
+  let t = model.getNodeType(decl.init as Node);
+  if (isOpenConstGlobalInit(decl.init, t)) {
+    return false;
+  }
+  return !(t != null && isImmutableType(t));
+}
+
+/** The same for a `static` field of a class. */
+export function staticFieldCanChange(
+  openProgram: OpenProgram,
+  ct: ClassType,
+  fieldName: String,
+): boolean {
+  let decl = openProgram.hierarchy.lookupMember(ct, fieldName, true);
+  if (decl == null || !(decl.node is FieldDefinition)) {
+    return true;
+  }
+  return fieldCanChange(decl.node as FieldDefinition, decl.unit.model);
+}
+
+/** `staticFieldCanChange` for the declaration `fd` of the library with `model`. */
+export function fieldCanChange(fd: FieldDefinition, model: SemanticModel): boolean {
+  if (fd.mutability == 'var' || fd.value == null) {
+    return true;
+  }
+  let val = fd.value as Expression;
+  let t = model.getNodeType(val as Node);
+  if (isOpenConstGlobalInit(val, t)) {
+    return false;
+  }
+  return !(t != null && isImmutableType(t));
+}
+
+/** A declaration of module state that is not `local`. */
+export final class OrdinaryModuleState {
+  /** The variable's name, or `Class.field` for a static field. */
+  name: String;
+  /** The words that would make it local: `local var`, `local let` or `static local`. */
+  localWords: String;
+  /** The `VariableDeclaration` or `FieldDefinition`. */
+  declaration: Node;
+
+  new(this.name, this.localWords, this.declaration);
+}
+
+/**
+ * The module state that the library at `unitPath` declares without
+ * `local`: its module variables and static fields whose value can
+ * differ at two moments. Code that runs in a worker cannot use these
+ * (`docs/design/sendable-functions.md`, "Module state").
+ */
+export function ordinaryModuleState(
+  openProgram: OpenProgram,
+  unitPath: String,
+): GrowableArray<OrdinaryModuleState> {
+  let found = new Array<OrdinaryModuleState>();
+  let unit = openProgram.program.unitFor(unitPath);
+  if (unit == null) { return found; }
+  let {model} = unit;
+  // The type of an initializer is what decides, and a library that
+  // another one imports leaves its initializers unchecked until asked.
+  let deferred = model.deferredBodies;
+  for (let statement in unit.ast.body) {
+    if (statement is VariableDeclaration) {
+      if (statement.isLocal) { continue; }
+      let {pattern} = statement;
+      if (deferred != null && pattern is IdentifierPattern) {
+        let declared = model.resolveDeclaration(pattern as Node);
+        if (declared != null) {
+          deferred.checkGlobalBody(declared.id);
+        }
+      }
+      if (variableCanChange(statement, model)) {
+        let name = if (pattern is IdentifierPattern) pattern.name else '(a pattern)';
+        found.push(new OrdinaryModuleState(name, `local ${statement.kind}`, statement as Node));
+      }
+    } else if (statement is ClassDeclaration) {
+      for (let member in statement.body) {
+        if (member is FieldDefinition) {
+          if (!member.isStatic || member.isLocal) { continue; }
+          if (deferred != null) {
+            deferred.checkBodyOfNode(member.id as i32);
+          }
+          if (fieldCanChange(member, model)) {
+            let {name} = member;
+            let fieldName = if (name is Identifier) name.name else '(a symbol)';
+            found.push(new OrdinaryModuleState(
+              `${statement.name.name}.${fieldName}`, 'static local', member as Node,
+            ));
+          }
+        }
+      }
+    }
+  }
+  return found;
+}
+
+/**
  * Whether no value of type `t` can change, nor anything such a value reaches:
  * primitives, strings, enums, immutable arrays, records/tuples of immutable
  * types, or final/sealed classes with only immutable `let` fields.
@@ -2029,6 +2126,8 @@ function isImmutableTypeWalk(t: Type, judging: HashSet<Type>): boolean {
   if (isNumericType(bare)) { return true; }
   return match (bare) {
     case BooleanType | NullType | VoidType | NeverType | EnumType | SymbolType: true
+    // The `_` of `(false, _)`, an element that holds nothing.
+    case HoleType: true
     case BoolLiteralType {} | StringLiteralType {} | TemplateLiteralType {} | NumLiteralType {}: true
     case FunctionType {}: true
     case ArrayType {elementType, elementsMutable}:

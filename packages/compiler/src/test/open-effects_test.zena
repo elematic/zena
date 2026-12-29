@@ -20,6 +20,7 @@ import {
 } from '../lib/codegen/ir/open-program.zena';
 import {
   OpenCause, OpenWriteBound, OpenWriteBounds, OpenWriteOptions,
+  ordinaryModuleState,
 } from '../lib/codegen/ir/open-writes.zena';
 import {
   describeOpenCause, openEffectsOf,
@@ -419,5 +420,46 @@ export let tests = suite('open ZIR program and effect analysis', () => {
     check('fReadGlobal', false, true, false);
     check('fWriteGlobal', false, false, false);
     check('fGeneric', true, true, true);
+  });
+
+  test('lists the module state a library declares without `local`', async () => {
+    let files: HashMap<String, String> = {
+      '/main.zena' => `
+  import { HashMap } from 'zena:collections';
+
+  var count = 0;
+  local var perInstance = 0;
+  let limit = 4096;
+  let name = 'main';
+  let absent: (false, _) = (false, _);
+  let names = ['a', 'b'];
+  let seen = new HashMap<String, i32>();
+  local let interned = new HashMap<String, i32>();
+
+  class Registry {
+    static var entries = 0;
+    static local var cursor = 0;
+    static capacity = 16;
+    static table = new HashMap<String, i32>();
+    static local cache = new HashMap<String, i32>();
+    var size = 0;
+  }
+
+  export function entry(): i32 {
+    return count + perInstance + limit + Registry.entries + Registry.cursor;
+  }
+  `,
+    };
+    let prog = await checkSources(files, '/main.zena');
+    let openProg = collectOpenProgramUnits(prog, growable<String>(['/main.zena']), true);
+    let listed = new Array<String>();
+    for (let state in ordinaryModuleState(openProg, '/main.zena')) {
+      listed.push(`${state.name}: ${state.localWords}`);
+    }
+    equal(listed.length, 4);
+    equal(listed[0], 'count: local var');
+    equal(listed[1], 'seen: local let');
+    equal(listed[2], 'Registry.entries: static local');
+    equal(listed[3], 'Registry.table: static local');
   });
 });

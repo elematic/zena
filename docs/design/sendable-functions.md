@@ -2,10 +2,11 @@
 
 ## Status
 
-Proposal. Its first step is built: a module variable and a `static`
-field can be declared `local`, and the compiler records the word on the
-declaration ([Module state](#module-state)). Nothing checks the word
-yet.
+Proposal. Its first two steps are built. A module variable and a
+`static` field can be declared `local`, and the compiler records the
+word on the declaration ([Module state](#module-state)). The standard
+library declares all of its module state `local`. Nothing checks the
+word yet.
 
 A program still sends a function with the design this document would
 replace: a function crosses to a worker when it is written as the
@@ -348,15 +349,21 @@ package.
 
 ### The standard library and the compiler
 
-The standard library declares 45 module `var`s in 19 files, and eight
-module `let`s that hold a map or an array. Most are in libraries that
-a worker's code uses: the task queue and the current scope of
-`zena:async`, the stream state of the WASI layer, the output streams
-of `console`, the preopened directories of `zena:fs`, the case mapping
-tables, the step counter of `zena:regex`. Going by their declarations,
-each of the 53 is state that an instance keeps for itself, and each
-gets the word `local`. Their uses have not been read one by one, and
-that is part of the work.
+The standard library declares all of its module state `local`: 45
+module `var`s, 38 module `let`s and one static field. Most are in
+libraries that a worker's code uses: the task queue and the current
+scope of `zena:async`, the stream state of the WASI layer, the output
+streams of `console`, the preopened directories of `zena:fs`, the case
+mapping tables, the step counter of `zena:regex`. Each is state that an
+instance keeps for itself. The `let`s are mostly tables: an array of
+constants that the type system lets a program assign into, such as the
+round constants of SHA-256, or an object that every instance builds in
+the same way, such as `console`.
+
+[module-state.zena](../../packages/compiler/src/dev/module-state.zena)
+prints the module state that a library declares without the word. It
+is how the list was made, and it prints nothing for the standard
+library now.
 
 The compiler's library sources declare 61 module `var`s in 15 files.
 Its `let`s have not been counted. The compiler is planned to run its
@@ -700,7 +707,8 @@ it is part of decision 4 of concurrency.md.
    record it on the declaration. Nothing is checked yet. Then the
    checked-in bootstrap compiler is replaced by one that knows the
    word ([bootstrapping.md](./bootstrapping.md)). This step is built.
-2. Write `local` on the module state of the standard library.
+2. Write `local` on the module state of the standard library. This
+   step is built.
 3. The check of the reach, at the places that are crossing points
    today: an argument for a `SendableFunction<F>` parameter and an
    argument for a `FunctionId<F>` parameter. The error has the chain
