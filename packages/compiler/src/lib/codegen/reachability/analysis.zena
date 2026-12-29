@@ -5137,6 +5137,132 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
     }
   }
 
+  noteCancellationPossible(): void {
+    this.cancellationPossible = true;
+  }
+
+  noteIteratorForIn(): void {
+    this.iteratorForInReached = true;
+  }
+
+  noteGenerator(isAsync: boolean): void {
+    this.generatorReached = true;
+    if (isAsync) {
+      this.asyncGeneratorReached = true;
+    }
+  }
+
+  noteCellType(t: Type): void {
+    if (!isConcrete(t) || containsErasedType(t)) {
+      return;
+    }
+    let valType = typeToValType(this.wasm, t);
+    this.tryCellStructs.push(getCellStruct(this.wasm, valType));
+  }
+
+  /** High-water subclass count already fanned out by `demandClassMember`. */
+  #demandedClassMembers = new HashMap<String, i32>();
+
+  /**
+   * Records a reached class member (method, getter, setter, or field) on
+   * `targetClassType` and fans out over all currently instantiated subclasses.
+   * Mirrors `#traverseDependenciesFor`'s `referencedClassMethods` loop so
+   * `OpenBodySummary`-driven discovery is self-sufficient without
+   * `SymbolDependencies`.
+   */
+  demandClassMember(targetClassType: ClassType, mName: String): void {
+    if (mName == '') { return; }
+    var target = targetClassType;
+    while (target.isMixinIntermediate && target.decoratorSubjectName != null) {
+      let sup = target.superType;
+      if (sup == null) { return; }
+      target = sup;
+    }
+    let generic = target.genericSource ?? target;
+    let classSymId = generic.symbolId;
+    let {cha} = this;
+    let list = if (target.isExtension) {
+      growable<ClassType>([target])
+    } else {
+      cha.findInstantiatedSubclasses(target)
+    };
+    let listed = list.length;
+    let isSynth = mName == '==' || mName == 'hashCode' ||
+        (synthesizedRelease(generic) && mName == releaseMemberOf(generic));
+    let dedupKey = `${getClassKey(target) as String}::${mName}::${if (this.currentReachable) 'r' else 'v'}`;
+    let prevCount = this.#demandedClassMembers.get(dedupKey) ?? -1;
+    if (!isSynth && prevCount == listed) {
+      return;
+    }
+    if (prevCount < 0 && !target.isMixinIntermediate) {
+      let targetModel = this.getClassModel(target);
+      if (this.currentReachable && isConcrete(target)) {
+        this.#pendingStaticTargets.push(new PendingStaticTarget(target, mName));
+      }
+      for (let md in cha.findImplementingMethods(target, mName)) {
+        let mdNode = md as Node;
+        let mdModel = this.getNodeModel(mdNode, targetModel);
+        this.nodeIdToNode[mdNode.id as i32] = mdNode;
+        this.nodeIdToModel[mdNode.id as i32] = mdModel;
+        this.recordReachedClassMember(classSymId, mdNode.id as i32,
+            mdModel, this.currentReachable);
+      }
+      for (let recAcc in cha.findImplementingAccessors(target, mName)) {
+        let accNode = recAcc as Node;
+        let accModel = this.getNodeModel(accNode, targetModel);
+        this.nodeIdToNode[accNode.id as i32] = accNode;
+        this.nodeIdToModel[accNode.id as i32] = accModel;
+        this.recordReachedClassMember(classSymId, accNode.id as i32,
+            accModel, this.currentReachable);
+      }
+      if (this.currentReachable && synthesizedRelease(generic) &&
+          mName == releaseMemberOf(generic)) {
+        this.#reachedSyntheticReleases.add(classSymId);
+      }
+    }
+    let first = if (!isSynth && prevCount > 0 && prevCount <= listed) prevCount else 0;
+    this.#demandedClassMembers[dedupKey] = listed;
+    let accessedField = if (first < listed &&
+        (mName.startsWith('get#') || mName.startsWith('set#'))) {
+      mName.sliceBytes(4, mName.length)
+    } else {
+      null
+    };
+    for (let at in first..listed) {
+      let subCt = list[at];
+      if (subCt.isMixinIntermediate) {
+        continue;
+      }
+      let subModel = this.getClassModel(subCt);
+      let mds = cha.findImplementingMethods(subCt, mName);
+      for (let md in mds) {
+        let mdNode = md as Node;
+        let mdModel = this.getNodeModel(mdNode, subModel);
+        this.nodeIdToNode[mdNode.id as i32] = mdNode;
+        this.nodeIdToModel[mdNode.id as i32] = mdModel;
+        this.queueMember(mdNode.id as i32, mdModel, subCt, this.currentReachable);
+      }
+      let accs = cha.findImplementingAccessors(subCt, mName);
+      for (let acc in accs) {
+        let accNode = acc as Node;
+        let accModel = this.getNodeModel(accNode, subModel);
+        this.nodeIdToNode[accNode.id as i32] = accNode;
+        this.nodeIdToModel[accNode.id as i32] = accModel;
+        this.queueMember(accNode.id as i32, accModel, subCt, this.currentReachable);
+      }
+      if (mName == '==' || mName == 'hashCode' ||
+          (synthesizedRelease(subCt) && mName == releaseMemberOf(subCt))) {
+        if (this.currentReachable && mds.length == 0 && accs.length == 0) {
+          this.notePendingMemberReach(getClassMethodKey(getClassKey(subCt), mName));
+        }
+      } else if (accessedField != null) {
+        for (let fd in cha.findImplementingFields(subCt, accessedField)) {
+          this.queueMember((fd as Node).id as i32, this.getNodeModel(fd as Node, subModel), subCt, this.currentReachable);
+        }
+      }
+    }
+  }
+
   traverseDependencies(deps: SymbolDependencies, model: SemanticModel, classType: ClassType | null, typeArguments: Array<Type> | null = null, node: Node | null = null): void {
     this.#traverseDependenciesFor(deps, model, classType, typeArguments, node, null);
   }
@@ -5861,6 +5987,11 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
     let id = node.id as i32;
     if (this.nodeIdToModel.has(id)) {
       return this.nodeIdToModel[id];
+    }
+    let owner = this.program.modelIndex.ownerOfNode(node.id);
+    if (owner != null) {
+      this.nodeIdToModel[id] = owner;
+      return owner;
     }
     return defaultModel;
   }

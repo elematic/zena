@@ -3482,6 +3482,9 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
         return false;
       }
       this.registerAsyncNode(root, model, resolveType);
+      if (root.isGenerator) {
+        this.pass.noteGenerator(root.isAsync);
+      }
       this.#driveFromSummary(summary, model, resolveType, classType, bodyScope);
       return true;
     }
@@ -3560,6 +3563,9 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
         return false;
       }
       this.registerAsyncNode(root, model, resolveType);
+      if (root.isGenerator) {
+        this.pass.noteGenerator(root.isAsync);
+      }
       this.#driveFromSummary(summary, model, resolveType, classType, bodyScope);
       return true;
     }
@@ -3990,15 +3996,48 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
             let targetModel = this.pass.getClassModel(resolvedBase);
             for (let fd in this.pass.cha.findImplementingFields(resolvedBase, md.key)) {
               if (fd.isStatic) {
-                this.pass.queueReferrer(new Referrer(false, noSymbolId, (fd as Node).id as i32,
-                    this.pass.getNodeModel(fd as Node, targetModel), resolvedBase,
+                let fdNode = fd as Node;
+                this.pass.nodeIdToNode[fdNode.id as i32] = fdNode;
+                this.pass.queueReferrer(new Referrer(false, noSymbolId, fdNode.id as i32,
+                    this.pass.getNodeModel(fdNode, targetModel), resolvedBase,
                     this.pass.currentReachable));
+              }
+            }
+            for (let acc in this.pass.cha.findImplementingAccessors(resolvedBase, 'get#' + md.key)) {
+              if (acc.isStatic) {
+                let accNode = acc as Node;
+                this.pass.nodeIdToNode[accNode.id as i32] = accNode;
+                this.pass.queueReferrer(new Referrer(false, noSymbolId, accNode.id as i32,
+                    this.pass.getNodeModel(accNode, targetModel), resolvedBase,
+                    this.pass.currentReachable));
+              }
+            }
+            if (md.isWrite) {
+              for (let acc in this.pass.cha.findImplementingAccessors(resolvedBase, 'set#' + md.key)) {
+                if (acc.isStatic) {
+                  let accNode = acc as Node;
+                  this.pass.nodeIdToNode[accNode.id as i32] = accNode;
+                  this.pass.queueReferrer(new Referrer(false, noSymbolId, accNode.id as i32,
+                      this.pass.getNodeModel(accNode, targetModel), resolvedBase,
+                      this.pass.currentReachable));
+                }
               }
             }
           } else if (md.asValue && md.fnType != null) {
             this.#registerStaticMethodAsValue(resolvedBase, md.key, md.fnType as FunctionType, md.typeArgs, model, resolveType);
           } else if (md.typeArgs != null && (md.typeArgs as Array<Type>).length > 0) {
             this.#registerGenericClassMethod(resolvedBase, md.key, md.slotName, true, md.typeArgs as Array<Type>, model, resolveType);
+          } else {
+            let targetModel = this.pass.getClassModel(resolvedBase);
+            for (let m in this.pass.cha.findImplementingMethods(resolvedBase, md.key)) {
+              if (m.isStatic) {
+                let mNode = m as Node;
+                this.pass.nodeIdToNode[mNode.id as i32] = mNode;
+                this.pass.queueReferrer(new Referrer(false, noSymbolId, mNode.id as i32,
+                    this.pass.getNodeModel(mNode, targetModel), resolvedBase,
+                    this.pass.currentReachable));
+              }
+            }
           }
         }
         continue;
@@ -4018,45 +4057,22 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
           this.queuePrivateMethod(classType, md.key, resolvedTargs);
         }
       }
-      if (!md.isMethod && resolvedBase is ClassType &&
-          isConcrete(resolvedBase) && !containsErasedType(resolvedBase as Type)) {
-        let targetModel = this.pass.getClassModel(resolvedBase);
-        for (let acc in this.pass.cha.findImplementingAccessors(resolvedBase, 'get#' + md.key)) {
-          if (!acc.isStatic) {
-            this.pass.queueReferrer(new Referrer(false, noSymbolId, (acc as Node).id as i32,
-                this.pass.getNodeModel(acc as Node, targetModel), resolvedBase,
-                this.pass.currentReachable));
-          }
-        }
+      if (!md.isMethod && resolvedBase is ClassType) {
+        this.pass.demandClassMember(resolvedBase, 'get#' + md.key);
         if (md.isWrite) {
-          for (let acc in this.pass.cha.findImplementingAccessors(resolvedBase, 'set#' + md.key)) {
-            if (!acc.isStatic) {
-              this.pass.queueReferrer(new Referrer(false, noSymbolId, (acc as Node).id as i32,
-                  this.pass.getNodeModel(acc as Node, targetModel), resolvedBase,
-                  this.pass.currentReachable));
-            }
-          }
+          this.pass.demandClassMember(resolvedBase, 'set#' + md.key);
         }
       }
       if (md.isMethod && resolvedBase is ClassType) {
+        if (md.key == 'cancel' &&
+            isWellKnown(WellKnown.TaskGroupClass, resolvedBase.name, resolvedBase.sourcePath)) {
+          this.pass.noteCancellationPossible();
+        }
         let rawArgs = md.typeArgs;
         if (rawArgs != null && rawArgs.length > 0) {
           this.#registerGenericClassMethod(resolvedBase, md.key, md.slotName, false, rawArgs, model, resolveType);
-        } else if (isConcrete(resolvedBase) && !containsErasedType(resolvedBase as Type)) {
-          // Cross-module inlined method calls (e.g. a `where` refinement
-          // predicate defined in another module and inlined into this body)
-          // are not present in this module's `nodeDependencies`.
-          let accessNode = md.accessNode;
-          if (accessNode != null && model.index?.ownerOfNode(accessNode.id) !== model) {
-            let targetModel = this.pass.getClassModel(resolvedBase);
-            for (let m in this.pass.cha.findImplementingMethods(resolvedBase, md.key)) {
-              if (!m.isStatic) {
-                this.pass.queueReferrer(new Referrer(false, noSymbolId, (m as Node).id as i32,
-                    this.pass.getNodeModel(m as Node, targetModel), resolvedBase,
-                    this.pass.currentReachable));
-              }
-            }
-          }
+        } else {
+          this.pass.demandClassMember(resolvedBase, md.key);
         }
         // Synthetic calls emitted by Open ZIR lowering without a source
         // MemberExpression (e.g. MapLiteral `[]=`, literal-pattern `String.==` /
@@ -4091,6 +4107,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
           (resolved is ClassType && forInLowersToIndexLoop(resolved))) {
         continue;
       }
+      this.pass.noteIteratorForIn();
       this.#demandPreludeMember(WellKnown.IterableInterface, ':iterator');
       this.#demandPreludeMember(WellKnown.IteratorInterface, 'next');
       if (iter.isAwait) {
@@ -4198,7 +4215,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       }
     }
 
-    // 15. Scoped field stores.
+    // 15. Scoped field stores and `try`-mutated / captured cell structs.
     for (let sft in summary.scopedFieldTypes) {
       let t = resolveType(sft);
       if (holdsOwner(t)) {
@@ -4206,6 +4223,9 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       } else if (typeContainsScoped(t)) {
         this.queueStdlibFunction('core', '$scopedValueDropped');
       }
+    }
+    for (let ct in summary.cellTypes) {
+      this.pass.noteCellType(resolveType(ct));
     }
 
     // 16. Intrinsics (`eq`, `hash`, `to_string`, `release_owned`, `message.encode`/`decode`).
