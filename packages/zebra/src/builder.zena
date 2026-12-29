@@ -40,9 +40,11 @@ import {
   RuleConfig,
   ScriptConfig,
   ZENA_BUILD_RULE_TYPE,
+  ZENA_PACKAGE_RULE_TYPE,
   ZENA_TEST_RULE_TYPE,
   ZenaBuildEntry,
   ZenaBuildRule,
+  ZenaPackageRule,
   ZenaTestRule,
   refKey,
 } from './wireit-config.zena';
@@ -55,9 +57,11 @@ export {
 export {
   RuleConfig,
   ZENA_BUILD_RULE_TYPE,
+  ZENA_PACKAGE_RULE_TYPE,
   ZENA_TEST_RULE_TYPE,
   ZenaBuildEntry,
   ZenaBuildRule,
+  ZenaPackageRule,
   ZenaTestRule,
 } from './wireit-config.zena';
 
@@ -193,6 +197,44 @@ export interface BuildStepRunner {
   runBuild(request: BuildStepRequest): Future<StepExecution>;
 }
 
+/** Parameters for running one package's native `"type": "zena:package"` step. */
+export class PackageStepRequest {
+  root: String;
+  packageDir: String;
+  entries: Array<String>;
+  targets: Array<String>;
+  /** Optional workspace-relative path to an explicit compiler `.wasm` module. */
+  compiler: String?;
+  env: Array<(String, String)>;
+  envRemove: Array<String>;
+  /** Engine concurrency group tree for this run, or `null` when run standalone. */
+  concurrency: ConcurrencyGroups?;
+  /** Explicit concurrency group for checking/lowering (`null` uses `'compile'`). */
+  buildGroup: String?;
+
+  new(
+    this.root,
+    this.packageDir,
+    this.entries,
+    this.targets,
+    this.compiler = null,
+    this.env = new GrowableArray<(String, String)>(),
+    this.envRemove = new GrowableArray<String>(),
+    this.concurrency = null,
+    this.buildGroup = null,
+  );
+}
+
+/**
+ * In-process executor for native `"type": "zena:package"` steps, supplied by
+ * `zena` so package check + `.zir` pre-lowering steps run in-process without
+ * spawning shell processes.
+ */
+export interface PackageStepRunner {
+  fingerprint(compilerOverride: String?): Future<String>;
+  runPackage(request: PackageStepRequest): Future<StepExecution>;
+}
+
 /** A planned build: the step graph, initial leaf map, and captured step runs. */
 export class Plan {
   graph: Graph;
@@ -300,6 +342,7 @@ function configFingerprint(
   forceSalted: boolean = false,
   hasInProcessTestRunner: boolean = false,
   hasInProcessBuildRunner: boolean = false,
+  hasInProcessPackageRunner: boolean = false,
 ) {
   let sb = new StringBuilder();
   appendSegment(sb, 'zebra-config-v1');
@@ -351,6 +394,20 @@ function configFingerprint(
         appendSegment(
           sb,
           if (hasInProcessBuildRunner) 'build-runner:in-process' else 'build-runner:shell',
+        );
+      }
+      case ZenaPackageRule as pr: {
+        appendSegment(sb, 'type:' + ZENA_PACKAGE_RULE_TYPE);
+        appendSegment(sb, 'pkg-compiler:' + (pr.compiler ?? ''));
+        for (let item in pr.entries) {
+          appendSegment(sb, 'pkg-entry:' + item);
+        }
+        for (let t in pr.targets) {
+          appendSegment(sb, 'pkg-target:' + t);
+        }
+        appendSegment(
+          sb,
+          if (hasInProcessPackageRunner) 'pkg-runner:in-process' else 'pkg-runner:shell',
         );
       }
     }
@@ -509,6 +566,7 @@ export async function runScript(
   executions: HashMap<String, StepExecution>? = null,
   testRunner: TestStepRunner? = null,
   buildRunner: BuildStepRunner? = null,
+  packageRunner: PackageStepRunner? = null,
 ): Future<OutputManifest> {
   let command = config.command;
   let rule = config.rule;
@@ -657,6 +715,72 @@ export async function runScript(
         finished.stdout + finished.stderr,
       );
     }
+  } else if (rule is ZenaPackageRule) {
+    let key = refKey(config.ref);
+    let sigBefore = checkSignal();
+    if (sigBefore != 0) {
+      throw new Error(
+        `script "${key}" interrupted by signal ${i32ToString(sigBefore)}`,
+      );
+    }
+    let envOverrides = resolveEnvOverrides(config.env);
+    let envRemovals = resolveEnvRemovals(config.env);
+    let wsCompiler = if (rule.compiler != null)
+      joinWorkspace(config.ref.packageDir, rule.compiler)
+    else
+      null;
+    var exec: StepExecution | null = null;
+    if (packageRunner != null) {
+      exec = await packageRunner.runPackage(
+        new PackageStepRequest(
+          root,
+          config.ref.packageDir,
+          rule.entries,
+          rule.targets,
+          wsCompiler,
+          envOverrides,
+          envRemovals,
+          ctx.concurrency,
+          config.concurrencyGroup,
+        ),
+      );
+    } else {
+      let startNs = monotonic() as i64;
+      let cwd = withRoot(root, config.ref.packageDir);
+      let shellCmd = fallbackPackageShellCommand(rule.entries, rule.targets, rule.compiler);
+      let wrapped =
+        `export PATH="${binPathPrefix(config.ref.packageDir)}:$PATH"; ${shellCmd}`;
+      let result = await runWith(['sh', '-c', wrapped], {
+        cwd: cwd,
+        env: envOverrides,
+        envRemove: envRemovals,
+        processGroup: true,
+      });
+      let durationMs = div((monotonic() as i64) - startNs, 1000000 as i64);
+      exec = new StepExecution(
+        shellCmd,
+        result.exitCode,
+        result.stdout,
+        result.stderr,
+        durationMs,
+      );
+    }
+    let sigAfter = checkSignal();
+    if (sigAfter != 0) {
+      throw new Error(
+        `script "${key}" interrupted by signal ${i32ToString(sigAfter)}`,
+      );
+    }
+    let finished = exec;
+    if (executions != null) {
+      executions[key] = finished;
+    }
+    if (finished.exitCode != 0) {
+      throw new Error(
+        `script "${key}" failed (exit ${i32ToString(finished.exitCode)}): ${finished.command}\n` +
+        finished.stdout + finished.stderr,
+      );
+    }
   } else if (command != null) {
     let key = refKey(config.ref);
     let sigBefore = checkSignal();
@@ -729,10 +853,7 @@ class ZbServiceHandle implements ServiceHandle {
   #proc: Unmanaged<Process>;
   var #stopped = false;
 
-  new(key: String, command: String, proc: Unmanaged<Process>)
-      : #key = key,
-        #command = command,
-        #proc = proc;
+  new(this.#key, this.#command, this.#proc);
 
   isAlive(): boolean {
     if (this.#stopped) {
@@ -966,7 +1087,7 @@ class CoalescedRunnerLeaf {
   #runner: TestStepRunner;
   var #pending: Future<Array<(String, Fingerprint)>>? = null;
 
-  new(runner: TestStepRunner) : #runner = runner;
+  new(this.#runner);
 
   resolve(): Future<Array<(String, Fingerprint)>> {
     let existing = this.#pending;
@@ -992,7 +1113,7 @@ class CoalescedBuildRunnerLeaf {
   #runner: BuildStepRunner;
   #pending = new HashMap<String, Future<Array<(String, Fingerprint)>>>();
 
-  new(runner: BuildStepRunner) : #runner = runner;
+  new(this.#runner);
 
   resolve(compilerOverride: String?): Future<Array<(String, Fingerprint)>> {
     let cacheKey = compilerOverride ?? '';
@@ -1005,11 +1126,69 @@ class CoalescedBuildRunnerLeaf {
   }
 }
 
+async function resolvePackageRunnerLeaf(
+  runner: PackageStepRunner,
+  compilerOverride: String?,
+): Future<Array<(String, Fingerprint)>> {
+  return [
+    ('__zena_package_runner__', new Fingerprint(await runner.fingerprint(compilerOverride))),
+  ];
+}
+
+class CoalescedPackageRunnerLeaf {
+  #runner: PackageStepRunner;
+  #pending = new HashMap<String, Future<Array<(String, Fingerprint)>>>();
+
+  new(this.#runner);
+
+  resolve(compilerOverride: String?): Future<Array<(String, Fingerprint)>> {
+    let cacheKey = compilerOverride ?? '';
+    if (let (true, existing) = this.#pending.get(cacheKey)) {
+      return existing;
+    }
+    let started = resolvePackageRunnerLeaf(this.#runner, compilerOverride);
+    this.#pending[cacheKey] = started;
+    return started;
+  }
+}
+
+function fallbackPackageShellCommand(
+  entries: Array<String>,
+  targets: Array<String>,
+  compiler: String?,
+): String {
+  let effectiveTargets = if (targets.length > 0) targets else [''];
+  let sb = new StringBuilder();
+  for (var i = 0; i < effectiveTargets.length; i += 1) {
+    if (i > 0) {
+      sb.append(' && ');
+    }
+    let t = effectiveTargets[i];
+    let args = new GrowableArray<String>();
+    args.push('--emit-zir');
+    if (t != '') {
+      args.push('--target');
+      args.push(t);
+    }
+    for (let e in entries) {
+      args.push(e);
+    }
+    let cmd = appendShellArgs('zena check', args);
+    if (compiler != null) {
+      sb.append(appendShellArgs(`ZENA_COMPILER_WASM=${compiler} zena check`, args));
+    } else {
+      sb.append(cmd);
+    }
+  }
+  return sb.toString();
+}
+
 function buildStepInputs(
   config: ScriptConfig,
   hasher: FileHasher,
   runnerLeaf: CoalescedRunnerLeaf? = null,
   buildRunnerLeaf: CoalescedBuildRunnerLeaf? = null,
+  packageRunnerLeaf: CoalescedPackageRunnerLeaf? = null,
 ): Array<InputRef> {
   validateGlobs(config.ref.packageDir, config.files);
   validateGlobs(config.ref.packageDir, config.output);
@@ -1042,6 +1221,15 @@ function buildStepInputs(
       null;
     inputs.push(
       new LeafSet('build-runner', () => sharedBuildLeaf.resolve(wsCompiler)),
+    );
+  } else if (rule is ZenaPackageRule && config.fingerprintable && packageRunnerLeaf != null) {
+    let sharedPkgLeaf = packageRunnerLeaf;
+    let wsCompiler = if (rule.compiler != null)
+      joinWorkspace(config.ref.packageDir, rule.compiler)
+    else
+      null;
+    inputs.push(
+      new LeafSet('package-runner', () => sharedPkgLeaf.resolve(wsCompiler)),
     );
   }
   // Deduplicate dependency edges, letting `cascade: true` win if listed both ways.
@@ -1082,13 +1270,19 @@ export function planScripts(
   testRunner: TestStepRunner? = null,
   concurrencyGroups: ConcurrencyGroups? = null,
   buildRunner: BuildStepRunner? = null,
+  packageRunner: PackageStepRunner? = null,
 ): Plan {
   let fileHasher = hasher ?? new FileHasher(root);
   let hasTestRunner = testRunner != null;
   let hasBuildRunner = buildRunner != null;
+  let hasPackageRunner = packageRunner != null;
   let runnerLeaf = if (testRunner != null) new CoalescedRunnerLeaf(testRunner) else null;
   let buildRunnerLeaf = if (buildRunner != null)
     new CoalescedBuildRunnerLeaf(buildRunner)
+  else
+    null;
+  let packageRunnerLeaf = if (packageRunner != null)
+    new CoalescedPackageRunnerLeaf(packageRunner)
   else
     null;
   let leaves = new HashMap<String, Fingerprint>();
@@ -1106,13 +1300,15 @@ export function planScripts(
         `script "${key}": unknown concurrencyGroup "${explicitGroup}"`,
       );
     }
-    let inputs = buildStepInputs(config, fileHasher, runnerLeaf, buildRunnerLeaf);
+    let inputs = buildStepInputs(
+      config, fileHasher, runnerLeaf, buildRunnerLeaf, packageRunnerLeaf,
+    );
     if (config.service != null) {
       let readyRegex = compileReadyRegex(config);
       if (foregroundServiceKey != null && key == foregroundServiceKey) {
         steps.push(new TaskStep(
           new StepKey(key),
-          configFingerprint(config, salt, true, hasTestRunner, hasBuildRunner),
+          configFingerprint(config, salt, true, hasTestRunner, hasBuildRunner, hasPackageRunner),
           inputs,
           (ctx) => runForegroundService(root, config, readyRegex, salt, fileHasher),
           explicitGroup ?? DEFAULT_CONCURRENCY_GROUP,
@@ -1120,7 +1316,7 @@ export function planScripts(
       } else {
         steps.push(new ServiceStep(
           new StepKey(key),
-          configFingerprint(config, salt, false, hasTestRunner, hasBuildRunner),
+          configFingerprint(config, salt, false, hasTestRunner, hasBuildRunner, hasPackageRunner),
           inputs,
           (svcCtx) => startService(root, config, readyRegex, fileHasher, executions),
         ));
@@ -1129,22 +1325,23 @@ export function planScripts(
       let rule = config.rule;
       let isInProcessCoordinator =
         (rule is ZenaTestRule && hasTestRunner) ||
-        (rule is ZenaBuildRule && hasBuildRunner);
+        (rule is ZenaBuildRule && hasBuildRunner) ||
+        (rule is ZenaPackageRule && hasPackageRunner);
       let isAggregate =
         config.command == null && rule == null && config.output.length == 0;
       // Aggregate/fileset steps do no I/O work, and in-process `zena:test` /
-      // `zena:build` steps coordinate sub-tasks that acquire `'compile'` /
-      // `'test'` permits directly from `ctx.concurrency` — neither should
-      // occupy a parent slot.
+      // `zena:build` / `zena:package` steps coordinate sub-tasks that acquire
+      // `'compile'` / `'test'` permits directly from `ctx.concurrency` — neither
+      // should occupy a parent slot.
       let stepGroup = if (isAggregate || isInProcessCoordinator)
         null
-      else if (rule is ZenaBuildRule)
+      else if (rule is ZenaBuildRule || rule is ZenaPackageRule)
         explicitGroup ?? COMPILE_CONCURRENCY_GROUP
       else
         explicitGroup ?? DEFAULT_CONCURRENCY_GROUP;
       steps.push(new TaskStep(
         new StepKey(key),
-        configFingerprint(config, salt, false, hasTestRunner, hasBuildRunner),
+        configFingerprint(config, salt, false, hasTestRunner, hasBuildRunner, hasPackageRunner),
         inputs,
         (ctx) => runScript(
           root,
@@ -1155,6 +1352,7 @@ export function planScripts(
           executions,
           testRunner,
           buildRunner,
+          packageRunner,
         ),
         stepGroup,
       ));

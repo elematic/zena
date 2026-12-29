@@ -26,9 +26,11 @@ import {
   ScriptConfig,
   ScriptRef,
   ZENA_BUILD_RULE_TYPE,
+  ZENA_PACKAGE_RULE_TYPE,
   ZENA_TEST_RULE_TYPE,
   ZenaBuildEntry,
   ZenaBuildRule,
+  ZenaPackageRule,
   ZenaTestRule,
   isCommentKey,
   parseCacheOption,
@@ -48,9 +50,11 @@ export {
   RuleConfig,
   TS_BUILD_RULE_TYPE,
   ZENA_BUILD_RULE_TYPE,
+  ZENA_PACKAGE_RULE_TYPE,
   ZENA_TEST_RULE_TYPE,
   ZenaBuildEntry,
   ZenaBuildRule,
+  ZenaPackageRule,
   ZenaTestRule,
 } from './wireit-config.zena';
 export {RustBuildRuleResolver} from './rust-rule.zena';
@@ -705,11 +709,134 @@ export class ZenaBuildRuleResolver implements RuleResolver {
   }
 }
 
+/**
+ * Resolver for `"type": "zena:package"` declarative Zena package check and
+ * Open ZIR pre-lowering steps.
+ *
+ * Checks the package's public exports (or explicit `"entries"` files/directories)
+ * and lowers them into the local `.zir` build cache without emitting Wasm.
+ */
+export class ZenaPackageRuleResolver implements RuleResolver {
+  ruleType: String {
+    get { return ZENA_PACKAGE_RULE_TYPE; }
+  }
+
+  async resolve(entry: JsonObject, ctx: RuleResolveContext): Future<ScriptConfig> {
+    let where = `script "${ctx.where}"`;
+    if (entry['output'] != null) {
+      throw new ConfigError(
+        `${where}: "type": "${ZENA_PACKAGE_RULE_TYPE}" cannot declare "output"`,
+      );
+    }
+    let common = parseCommonRuleFields(
+      entry,
+      ctx,
+      ['entries', 'target', 'targets', 'compiler'],
+      ZENA_PACKAGE_RULE_TYPE,
+    );
+
+    let entries = new GrowableArray<String>();
+    let rawEntries = entry['entries'];
+    if (rawEntries != null) {
+      if (rawEntries is String) {
+        if (rawEntries == '') {
+          throw new ConfigError(`${where}: entries path must not be empty`);
+        }
+        entries.push(rawEntries);
+      } else if (rawEntries is JsonArray) {
+        let parsed = stringList(rawEntries, `${where}: entries`);
+        if (parsed.length == 0) {
+          throw new ConfigError(`${where}: entries must name at least one path`);
+        }
+        for (let p in parsed) {
+          if (p == '') {
+            throw new ConfigError(`${where}: entries path must not be empty`);
+          }
+          entries.push(p);
+        }
+      } else {
+        throw new ConfigError(
+          `${where}: entries must be a path string or an array of path strings`,
+        );
+      }
+    }
+
+    let rawTarget = entry['target'];
+    let rawTargets = entry['targets'];
+    if (rawTarget != null && rawTargets != null) {
+      throw new ConfigError(
+        `${where}: cannot set both "target" and "targets"`,
+      );
+    }
+    let targets = new GrowableArray<String>();
+    if (rawTarget != null) {
+      if (!(rawTarget is String) || rawTarget == '') {
+        throw new ConfigError(`${where}: target must be a non-empty string`);
+      }
+      targets.push(rawTarget);
+    } else if (rawTargets != null) {
+      if (!(rawTargets is JsonArray)) {
+        throw new ConfigError(`${where}: targets must be an array of strings`);
+      }
+      let parsed = stringList(rawTargets, `${where}: targets`);
+      if (parsed.length == 0) {
+        throw new ConfigError(`${where}: targets must name at least one target`);
+      }
+      for (let t in parsed) {
+        if (t == '') {
+          throw new ConfigError(`${where}: target must not be empty`);
+        }
+        targets.push(t);
+      }
+    }
+
+    var compiler: String? = null;
+    let rawCompiler = entry['compiler'];
+    if (rawCompiler != null) {
+      if (!(rawCompiler is String) || rawCompiler == '') {
+        throw new ConfigError(`${where}: compiler must be a non-empty string`);
+      }
+      compiler = rawCompiler;
+    }
+
+    for (let item in entries) {
+      addFileUnique(common.files, common.seenFiles, item);
+    }
+    if (compiler != null) {
+      addFileUnique(common.files, common.seenFiles, compiler);
+    }
+    if (ctx.hasZenaManifest && ctx.ref.script != 'source') {
+      addSourceDepIfAbsent(ctx.ref.packageDir, common.dependencies);
+    }
+
+    return new ScriptConfig(
+      ctx.ref,
+      true,
+      null,
+      common.files,
+      new GrowableArray<String>(),
+      true,
+      false,
+      common.dependencies,
+      common.clean,
+      null,
+      common.env,
+      common.locks,
+      common.cacheEnabled,
+      false,
+      new ZenaPackageRule(entries, targets, compiler),
+      common.concurrencyGroup,
+      common.remoteCacheEnabled,
+    );
+  }
+}
+
 /** Creates a `RuleRegistry` populated with Zebra's built-in rules. */
 export function defaultRuleRegistry(): RuleRegistry {
   let registry = new RuleRegistry();
   registry.register(new ZenaTestRuleResolver());
   registry.register(new ZenaBuildRuleResolver());
+  registry.register(new ZenaPackageRuleResolver());
   registry.register(new TsBuildRuleResolver());
   registry.register(new RustBuildRuleResolver());
   return registry;

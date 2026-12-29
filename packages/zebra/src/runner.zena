@@ -34,6 +34,8 @@ import {
   BuildStepRequest,
   BuildStepRunner,
   COMPILE_CONCURRENCY_GROUP,
+  PackageStepRequest,
+  PackageStepRunner,
   StepExecution,
   TEST_CONCURRENCY_GROUP,
   TestStepRequest,
@@ -70,6 +72,7 @@ import {
   ScriptRef,
   ZenaBuildEntry,
   ZenaBuildRule,
+  ZenaPackageRule,
   ZenaTestRule,
   refKey,
 } from './wireit-config.zena';
@@ -78,11 +81,14 @@ import {MigrationResult, readWorkspaceConcurrencyGroups} from './zebra-config.ze
 export {
   BuildStepRequest,
   BuildStepRunner,
+  PackageStepRequest,
+  PackageStepRunner,
   RuleConfig,
   TestStepRequest,
   TestStepRunner,
   ZenaBuildEntry,
   ZenaBuildRule,
+  ZenaPackageRule,
   ZenaTestRule,
 } from './builder.zena';
 
@@ -565,6 +571,8 @@ export type BuildOptions = {
   testRunner?: TestStepRunner?,
   /** Optional in-process executor for native `"type": "zena:build"` steps. */
   buildRunner?: BuildStepRunner?,
+  /** Optional in-process executor for native `"type": "zena:package"` steps. */
+  packageRunner?: PackageStepRunner?,
 };
 
 /** Options for `watchTarget`. Every field is optional. */
@@ -597,6 +605,8 @@ export type WatchOptions = {
   testRunner?: TestStepRunner?,
   /** Optional in-process executor for native `"type": "zena:build"` steps. */
   buildRunner?: BuildStepRunner?,
+  /** Optional in-process executor for native `"type": "zena:package"` steps. */
+  packageRunner?: PackageStepRunner?,
 };
 
 type RunTargetOptions = {
@@ -615,6 +625,7 @@ type RunTargetOptions = {
   extraArgs: Array<String>?,
   testRunner: TestStepRunner?,
   buildRunner: BuildStepRunner?,
+  packageRunner: PackageStepRunner?,
 };
 
 async function runTargetOnce(
@@ -638,6 +649,7 @@ async function runTargetOnce(
     extraArgs,
     testRunner,
     buildRunner,
+    packageRunner,
   } = options;
   listenSignals();
   let startNs = monotonic() as i64;
@@ -724,6 +736,7 @@ async function runTargetOnce(
     testRunner,
     concurrencyGroups,
     buildRunner,
+    packageRunner,
   );
   let stateDirs = new GrowableArray<String>();
   let seenDirs = new HashSet<String>();
@@ -982,6 +995,10 @@ export async function buildTarget(
   if (let {buildRunner as br} = options) {
     buildRunner = br;
   }
+  var packageRunner: PackageStepRunner? = null;
+  if (let {packageRunner as pr} = options) {
+    packageRunner = pr;
+  }
   return await runTargetOnce(root, entry, {
     parallelism,
     force,
@@ -998,6 +1015,7 @@ export async function buildTarget(
     extraArgs,
     testRunner,
     buildRunner,
+    packageRunner,
   });
 }
 
@@ -1170,6 +1188,10 @@ export async function watchTarget(
   if (let {buildRunner as br} = options) {
     buildRunner = br;
   }
+  var packageRunner: PackageStepRunner? = null;
+  if (let {packageRunner as pr} = options) {
+    packageRunner = pr;
+  }
   listenSignals();
   let servicePool = new ServicePool();
   let interval = if (pollIntervalMs > (0 as i64)) pollIntervalMs else 50 as i64;
@@ -1194,6 +1216,7 @@ export async function watchTarget(
         extraArgs,
         testRunner,
         buildRunner,
+        packageRunner,
       });
       if (checkSignal() != 0) {
         return outcome;
