@@ -10,8 +10,10 @@
  *
  * Strictly free of `wasm.zena` and `wasm-module.zena` imports.
  */
-import { HashMap } from 'zena:collections';
+import { HashMap, HashSet } from 'zena:collections';
+import { console } from 'zena:console';
 import { StringBuilder, i32ToString } from 'zena:core';
+import { getEnv } from 'zena:cli';
 import {
   exists, isDirectory, mkdir, readFileBytes, rename, unlink, writeFileBytes,
 } from 'zena:fs';
@@ -19,12 +21,12 @@ import { ProgramCheckResult } from '../../compiler.zena';
 import { Program } from '../../program.zena';
 import { Type } from '../../types.zena';
 import { nowMs } from '../../time.zena';
-import { getTypeUniqueKey } from '../codegen-utils.zena';
 import { openCacheOf } from './open-cache.zena';
 import {
   OPEN_ZIR_FORMAT_VERSION, OpenZirNodeTable, OpenZirSymbolTable,
-  OpenZirTypeResolver, computeOpenZirCacheKey, decodeOpenZirModuleBundle,
-  encodeOpenZirModuleBundle, extractOpenZirModuleSummary,
+  OpenZirTypeResolver, canonicalTypeSignature, computeOpenZirCacheKey,
+  decodeOpenZirModuleBundle, encodeOpenZirModuleBundle,
+  extractOpenZirModuleSummary, lastOpenZirDecodeError,
 } from './open-codec.zena';
 
 var tmpCounter = 0;
@@ -60,34 +62,67 @@ function sortStrings(list: GrowableArray<String>) {
 }
 
 /**
- * Computes a deterministic hash over all export signatures in `checkResults`
- * other than `unitPath` itself, capturing the dependency interface boundary.
+ * Computes a deterministic per-unit export signature hash once per module,
+ * free of process-local `SymbolId` suffixes.
  */
-function computeDepInterfaceHash(
-  unitPath: String,
+function computeUnitExportHashes(
   exportSignatures: HashMap<String, HashMap<String, Type>>,
 ) {
-  let paths = new Array<String>();
-  for (let {key as p} in exportSignatures) {
-    if (p != unitPath) {
-      paths.push(p);
-    }
-  }
-  sortStrings(paths);
-  let sb = new StringBuilder();
-  for (let p in paths) {
-    sb.append(p);
-    sb.append('\0');
-    let sig = exportSignatures[p];
+  let hashes = new HashMap<String, String>();
+  for (let {key as p, value as sig} in exportSignatures) {
     let names = new Array<String>();
     for (let {key as n} in sig) { names.push(n); }
     sortStrings(names);
+    let sb = new StringBuilder();
     for (let n in names) {
       sb.append(n);
       sb.append('=');
-      sb.append(getTypeUniqueKey(sig[n]));
+      sb.append(canonicalTypeSignature(sig[n]));
       sb.append('\n');
     }
+    hashes[p] = fnv1aHex(sb.toString());
+  }
+  return hashes;
+}
+
+/**
+ * Computes a deterministic hash over the transitive dependency export
+ * interfaces of `unitPath` (excluding `unitPath` itself), in O(E) per unit
+ * rather than re-hashing every module's full export map.
+ */
+function computeDepInterfaceHash(
+  unitPath: String,
+  imports: HashMap<String, GrowableArray<String>>,
+  unitExportHashes: HashMap<String, String>,
+) {
+  let visited = new HashSet<String>();
+  let deps = new Array<String>();
+  let stack = new Array<String>();
+  if (let (true, direct) = imports.get(unitPath)) {
+    for (let d in direct) {
+      if (d != unitPath && visited.add(d)) {
+        stack.push(d);
+      }
+    }
+  }
+  while (stack.length > 0) {
+    let cur = stack.pop();
+    deps.push(cur);
+    if (let (true, next) = imports.get(cur)) {
+      for (let d in next) {
+        if (d != unitPath && visited.add(d)) {
+          stack.push(d);
+        }
+      }
+    }
+  }
+  sortStrings(deps);
+  let sb = new StringBuilder();
+  for (let p in deps) {
+    sb.append(p);
+    sb.append('=');
+    sb.append(unitExportHashes.get(p) ?? '');
+    sb.append('\n');
   }
   return fnv1aHex(sb.toString());
 }
@@ -101,6 +136,7 @@ export final class OpenZirDiskState {
   cacheKeys = new HashMap<String, String>();
   initialBodyCounts = new HashMap<String, i32>();
   initialSummaryCounts = new HashMap<String, i32>();
+  var resolver: OpenZirTypeResolver | null = null;
   var hits: i32 = 0;
   var misses: i32 = 0;
 
@@ -125,6 +161,8 @@ export async function loadOpenZirDiskCache(
     return state;
   }
 
+  let unitExportHashes = computeUnitExportHashes(checkResults.exportSignatures);
+
   // Compute deterministic keys for every unit that has source text.
   let candidatePaths = new Array<String>();
   var dirReady = false;
@@ -139,7 +177,7 @@ export async function loadOpenZirDiskCache(
     let src = checkResults.sources.get(unitPath) ?? '';
     if (!checkResults.sources.has(unitPath)) { continue; }
     let sHash = fnv1aHex(src);
-    let dHash = computeDepInterfaceHash(unitPath, checkResults.exportSignatures);
+    let dHash = computeDepInterfaceHash(unitPath, checkResults.imports, unitExportHashes);
     let cKey = computeOpenZirCacheKey(sHash, dHash, compilerVersion, OPEN_ZIR_FORMAT_VERSION);
     state.sourceHashes[unitPath] = sHash;
     state.depHashes[unitPath] = dHash;
@@ -164,6 +202,7 @@ export async function loadOpenZirDiskCache(
     for (let u in program.units) {
       resolver.addModule(u.ast, u.model);
     }
+    state.resolver = resolver;
     for (let unitPath in candidatePaths) {
       let u = program.unitFor(unitPath);
       if (u == null) { continue; }
@@ -173,6 +212,7 @@ export async function loadOpenZirDiskCache(
       try {
         let raw = await readFileBytes(filePath);
         let nodeTable = OpenZirNodeTable.fromModule(u.ast, u.model);
+        nodeTable.fallback = resolver.sharedNodes;
         let symTable = OpenZirSymbolTable.fromModule(u.ast, u.model);
         let decoded = decodeOpenZirModuleBundle(raw as ByteArray, resolver, nodeTable, symTable, cKey);
         if (decoded != null && decoded.unitPath == unitPath) {
@@ -192,8 +232,14 @@ export async function loadOpenZirDiskCache(
         state.hits += 1;
       } else {
         state.misses += 1;
+        if (getEnv('ZENA_ZIR_DEBUG') != null) {
+          console.log(`[zir-cache] decode miss: ${unitPath} (${lastOpenZirDecodeError})`);
+        }
       }
     }
+  }
+  if (getEnv('ZENA_ZIR_DEBUG') != null) {
+    console.log(`[zir-cache] load: candidates=${candidatePaths.length} hits=${state.hits} misses=${state.misses}`);
   }
 
   // Snapshot cache sizes after loading so `saveOpenZirDiskCache` writes only
@@ -214,6 +260,22 @@ async function ensureCacheDir(dir: String): Future<boolean> {
     if (await isDirectory(dir)) {
       return true;
     }
+  } catch (e) {}
+  // Create missing parent directories recursively.
+  var lastSlash = -1;
+  for (var i = dir.length - 1; i >= 0; i -= 1) {
+    if (dir.getByteAt(i) == 47) { // '/'
+      lastSlash = i;
+      break;
+    }
+  }
+  if (lastSlash > 0) {
+    let parent = dir.sliceBytes(0, lastSlash);
+    if (!(await ensureCacheDir(parent))) {
+      return false;
+    }
+  }
+  try {
     await mkdir(dir);
     return true;
   } catch (e) {
@@ -237,7 +299,7 @@ export async function saveOpenZirDiskCache(
     return;
   }
   var dirCreated = false;
-  var resolver: OpenZirTypeResolver | null = null;
+  var resolver = state.resolver;
   for (let u in program.units) {
     let unitPath = u.ast.path;
     if (!state.cacheKeys.has(unitPath)) { continue; }
@@ -247,6 +309,9 @@ export async function saveOpenZirDiskCache(
     let prevSummaries = state.initialSummaryCounts.get(unitPath) ?? 0;
     if (cache.bodies.size <= prevBodies && cache.summaries.size <= prevSummaries) {
       continue;
+    }
+    if (getEnv('ZENA_ZIR_DEBUG') != null) {
+      console.log(`[zir-cache] save: ${unitPath} bodies=${prevBodies}->${cache.bodies.size} summaries=${prevSummaries}->${cache.summaries.size}`);
     }
 
     if (!dirCreated) {
@@ -261,14 +326,16 @@ export async function saveOpenZirDiskCache(
         r.addModule(pu.ast, pu.model);
       }
       resolver = r;
+      state.resolver = r;
     }
 
     let cKey = state.cacheKeys[unitPath];
     let sHash = state.sourceHashes[unitPath];
     let dHash = state.depHashes[unitPath];
     let modSum = extractOpenZirModuleSummary(u.ast, u.model);
+    let nodeTable = OpenZirNodeTable.fromModule(u.ast, u.model);
     let encoded = encodeOpenZirModuleBundle(
-      cache, modSum, sHash, dHash, state.compilerVersion, true, resolver,
+      cache, modSum, sHash, dHash, state.compilerVersion, true, resolver, nodeTable,
     );
     if (encoded == null) { continue; }
 
