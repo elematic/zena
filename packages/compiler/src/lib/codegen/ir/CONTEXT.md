@@ -333,11 +333,16 @@ Pre-codegen inter-procedural analyses share one lazily populated
 - **`sendable` integration hooks (`docs/design/sendable-functions.md`):**
   1. **Worker reach:** drive from `OpenProgram.collectReachableFrom(roots)`
      (which traverses `OpenBodySummary`) rather than an AST walk.
-  2. **Module state:** wire `local` on `VariableDeclaration`/`FieldDefinition`
-     into `#isLocalModuleVar` / `#isLocalStaticField` in `open-writes.zena`,
-     then read `OpenGlobalKey.isLocal`, `bound.leaving.globals` /
-     `bound.reads.globals`, `OpenWriteBounds.isInstanceDependentGlobalInit`,
-     and `describeOpenCause` directly.
+  2. **Module state:** `open-writes.zena` has the rules.
+     `isLocalModuleVariable` / `isLocalStaticField` read `local` off a
+     `VariableDeclaration`/`FieldDefinition`, `moduleVariableCanChange` /
+     `staticFieldCanChange` say whether a variable is module state, and
+     `ordinaryModuleState` lists the module state a library declares
+     without `local` (`src/dev/module-state.zena` prints it). For a
+     function's bound, read `OpenGlobalKey.isLocal`,
+     `bound.leaving.globals` / `bound.reads.globals`,
+     `OpenWriteBounds.isInstanceDependentGlobalInit`, and
+     `describeOpenCause`.
   3. **Writes through captured objects:** query
      `bound.leaving.firstCaptureCause` / `OpenPlaces.captures` (populated from
      `OpenRefClosureCtxGet` and propagated through helper calls in

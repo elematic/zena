@@ -1,0 +1,56 @@
+/**
+ * Prints the module state that the named libraries declare without
+ * `local`: the module variables and static fields that code running in
+ * a worker cannot use (docs/design/sendable-functions.md, "Module
+ * state"). Each library is checked by itself on `target`. One that
+ * does not check there, such as a library of another target, prints
+ * its errors and nothing else.
+ *
+ *   zena run --dir . packages/compiler/src/dev/module-state.zena <target> <library>...
+ *
+ * A library is named as a compile names its entry: a path, or
+ * `zena:core/error.zena` for a file of the standard library.
+ */
+
+import {getArguments} from 'zena:cli';
+import {OpenAnalysisSession} from '../lib/codegen/ir/open-effects.zena';
+import {ordinaryModuleState} from '../lib/codegen/ir/open-writes.zena';
+import {openCompileSession} from '../lib/compile-file.zena';
+import {spanOf} from '../lib/diagnostics.zena';
+
+export async function main(): Future<void> {
+  let args = getArguments();
+  if (args.length < 3) {
+    console.error('usage: module-state.zena <target> <library>...');
+    return;
+  }
+  let target = args[1];
+  let session = await openCompileSession({
+    entry: '',
+    outPath: '',
+    target,
+    stdlibRoot: 'packages/stdlib/zena',
+  });
+  if (session == null) {
+    console.error('the compile session did not open');
+    return;
+  }
+  for (var index = 2; index < args.length; index += 1) {
+    let library = args[index];
+    let libraries = new GrowableArray<String>();
+    libraries.push(library);
+    let check = await session.checkLibrariesProgram(libraries);
+    if (check == null) {
+      console.log(`${library}: did not check on ${target}`);
+      continue;
+    }
+    let analysis = new OpenAnalysisSession(check.program(), check.libraries, true);
+    for (let path in check.libraries) {
+      for (let state in ordinaryModuleState(analysis.openProgram, path)) {
+        let loc = state.declaration.loc;
+        let line = if (loc != null) spanOf(loc, path).line else 0;
+        console.log(`${path}:${line}: ${state.name} (${state.localWords})`);
+      }
+    }
+  }
+}
