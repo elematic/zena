@@ -502,14 +502,18 @@ export final class Compiler {
    * Nothing is lowered or emitted. A library the public libraries do not
    * import is not checked: no other package can run it.
    */
-  async checkPackage(options: PackageCheckOptions): Future<GrowableArray<LibraryCheck>> {
+  async checkPackage(
+    options: PackageCheckOptions,
+    zirCacheKeys: HashSet<String> | null = null,
+    zirCompilerVersion: String = ''
+  ): Future<GrowableArray<LibraryCheck>> {
     let checks = new Array<LibraryCheck>();
     for (let target in options.targets) {
       let libraries = await this.publicLibraries(options.package, target);
       let localDirectory = this.#packageNamed(options.package, target).root;
       let compilation = await this.compileLibraries({libraries, target, localDirectory});
       checks.push(new LibraryCheck(target, compilation,
-          checkLibraryCompilation(compilation)));
+          checkLibraryCompilation(compilation, null, zirCacheKeys, zirCompilerVersion)));
     }
     return checks;
   }
@@ -1857,7 +1861,9 @@ export function checkCompilation(
  */
 export function checkLibraryCompilation(
   result: LibraryCompilationResult,
-  carried: ProgramCheckResult | null = null
+  carried: ProgramCheckResult | null = null,
+  zirCacheKeys: HashSet<String> | null = null,
+  zirCompilerVersion: String = ''
 ): ProgramCheckResult {
   let roots = new Array<String>();
   for (let library in result.libraries) {
@@ -1870,7 +1876,7 @@ export function checkLibraryCompilation(
     compilerOptions: result.compilerOptions,
     roots,
     localDirectory: result.options.localDirectory ?? null,
-  }, carried);
+  }, carried, zirCacheKeys, zirCompilerVersion);
 }
 
 /** What `checkFiles` checks, from either kind of compile. */
@@ -2031,7 +2037,7 @@ function checkFiles(
   let defersBodiesForFile = (file: SourceFile, inCycleNow: boolean) => {
     if (checkAllBodies) { return false; }
     if (!localPaths.has(file.path)) { return true; }
-    if (zirCacheKeys != null && !inCycleNow) {
+    if (zirCacheKeys != null && !inCycleNow && !warnUnnecessaryCasts) {
       let sHash = fnv1aHex(file.source);
       let dHash = computeTransitiveDepInterfaceHash(file.path, fileImports, unitExportHashes);
       let cKey = computeOpenZirCacheKey(sHash, dHash, zirCompilerVersion, OPEN_ZIR_FORMAT_VERSION);

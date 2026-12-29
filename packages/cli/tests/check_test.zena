@@ -1,6 +1,8 @@
 import {suite, test} from 'zena:test';
 import {equal, isFalse, isTrue} from 'zena:assert';
-import {Scratch, described, write, zenaIn} from './cli-support.zena';
+import {sha256Hex} from 'zena:crypto';
+import {exists, listDir, readFileBytes} from 'zena:fs';
+import {MAIN, Scratch, described, write, zenaIn} from './cli-support.zena';
 
 async function workspace(scratch: Scratch): Future<void> {
   await write(scratch.at('ws/zena-package.json'), '{"name": "check-demo", "version": "0.1.0"}\n');
@@ -159,6 +161,142 @@ export let tests = suite('zena check', () => {
       let badTarget = await zena.run(['check', '--target', 'bogus', 'src/ok.zena']);
       equal(badTarget.exitCode, 1, described(badTarget));
       isTrue(badTarget.stderr.contains("invalid target 'bogus'"), described(badTarget));
+    } finally {
+      await scratch.remove();
+    }
+  });
+
+  test('--emit-zir warms .zir cache and builds byte-identical Wasm across parse orders', async (ctx) => {
+    let scratch = await Scratch.create('check-emit-zir');
+    try {
+      await workspace(scratch);
+      // An extra sibling module shifts AST NodeIds and local SymbolIds when
+      // `check --emit-zir src` parses all files vs `build src/main.zena`.
+      await write(
+        scratch.at('ws/src/a_extra.zena'),
+        'export function padding(n: i32): i32 {\n  let a = n + 1;\n  let b = a * 2;\n  return b;\n}\n',
+      );
+      await write(
+        scratch.at('ws/src/lib.zena'),
+        `export final class Uninstantiated {
+  #v: i32;
+  new(this.#v);
+  val: i32 {
+    get { return this.#v; }
+  }
+}
+
+export type ScalerInit = {
+  extra?: Uninstantiated,
+};
+
+export final class Scaler {
+  factor: i32;
+  new(this.factor);
+  static readExtra(init: ScalerInit): i32 {
+    if (let {extra as e} = init) {
+      return e.val;
+    }
+    return 0;
+  }
+  apply(x: i32): i32 {
+    let bias = this.factor + 1;
+    let f = (v: i32): i32 => v * this.factor + bias;
+    return f(x);
+  }
+}
+`,
+      );
+      await write(
+        scratch.at('ws/src/main.zena'),
+        `import {Scaler} from './lib.zena';\n${MAIN} {\n  let s = new Scaler(3);\n  return s.apply(4) + Scaler.readExtra({});\n}\n`,
+      );
+
+      let warm = await zenaIn(scratch, 'ws')
+        .run(['check', '--emit-zir', '--target', 'core', 'src']);
+      equal(warm.exitCode, 0, described(warm));
+
+      let zirDir = scratch.at('cache/zir');
+      isTrue(await exists(zirDir), 'expected --emit-zir to populate cache/zir');
+      var zirCount = 0;
+      for (let entry in await listDir(zirDir)) {
+        if (entry.name.endsWith('.zir')) {
+          zirCount += 1;
+        }
+      }
+      isTrue(zirCount >= 3, `expected >= 3 .zir bundles, found ${zirCount}`);
+
+      let warmBuild = await zenaIn(scratch, 'ws')
+        .run(['build', '--target', 'core', '-o', 'warm.wasm', 'src/main.zena']);
+      equal(warmBuild.exitCode, 0, described(warmBuild));
+
+      let coldBuild = await zenaIn(scratch, 'ws')
+        .set('ZENA_ZIR_CACHE', '0')
+        .run(['build', '--target', 'core', '-o', 'cold.wasm', 'src/main.zena']);
+      equal(coldBuild.exitCode, 0, described(coldBuild));
+
+      let warmHash = sha256Hex(await readFileBytes(scratch.at('ws/warm.wasm')));
+      let coldHash = sha256Hex(await readFileBytes(scratch.at('ws/cold.wasm')));
+      equal(warmHash, coldHash, 'warm .zir build must be byte-identical to cold build');
+
+      // A follow-up check against the warm cache still succeeds.
+      let recheck = await zenaIn(scratch, 'ws')
+        .run(['check', '--verbose', '--target', 'core', 'src/lib.zena']);
+      equal(recheck.exitCode, 0, described(recheck));
+      isTrue(recheck.stdout.contains('Checked 1 file'), described(recheck));
+    } finally {
+      await scratch.remove();
+    }
+  });
+
+  test('ZENA_WARN_UNNECESSARY_CASTS still warns when .zir cache is warm', async (ctx) => {
+    let scratch = await Scratch.create('check-warn-casts');
+    try {
+      await workspace(scratch);
+      await write(
+        scratch.at('ws/src/cast.zena'),
+        'export function id(x: i32): i32 {\n  return x as i32;\n}\n',
+      );
+
+      let warm = await zenaIn(scratch, 'ws')
+        .run(['check', '--emit-zir', 'src/cast.zena']);
+      equal(warm.exitCode, 0, described(warm));
+
+      let warned = await zenaIn(scratch, 'ws')
+        .set('ZENA_WARN_UNNECESSARY_CASTS', '1')
+        .run(['check', 'src/cast.zena']);
+      equal(warned.exitCode, 0, described(warned));
+      isTrue(
+        warned.stderr.contains('Unnecessary cast') || warned.stderr.contains('unnecessary cast'),
+        described(warned),
+      );
+    } finally {
+      await scratch.remove();
+    }
+  });
+
+  test('--verify works with a .zir cache warmed by --emit-zir', async (ctx) => {
+    let scratch = await Scratch.create('check-verify-zir');
+    try {
+      await workspace(scratch);
+      await write(
+        scratch.at('ws/src/proved.zena'),
+        `export function inc(n: i32): i32
+  requires (n < 2147483647)
+  ensures (result > n)
+{
+  return n + 1;
+}
+`,
+      );
+
+      let warm = await zenaIn(scratch, 'ws')
+        .run(['check', '--emit-zir', 'src/proved.zena']);
+      equal(warm.exitCode, 0, described(warm));
+
+      let verified = await zenaIn(scratch, 'ws')
+        .run(['check', '--verify', 'src/proved.zena']);
+      equal(verified.exitCode, 0, described(verified));
     } finally {
       await scratch.remove();
     }

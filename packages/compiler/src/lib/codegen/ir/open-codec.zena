@@ -90,7 +90,7 @@ import {
 import { OpenZirCache } from './open-cache.zena';
 
 /** Current binary `.zir` cache artifact format version. */
-export let OPEN_ZIR_FORMAT_VERSION: i32 = 6;
+export let OPEN_ZIR_FORMAT_VERSION: i32 = 7;
 
 /**
  * Computes a deterministic 64-bit FNV-1a hex cache key over
@@ -238,9 +238,30 @@ export final class OpenZirNodeTable {
  */
 export final class OpenZirSymbolTable {
   #byId = new HashMap<i32, Symbol>();
+  #spanById = new HashMap<i32, String>();
+  #idBySpan = new HashMap<String, i32>();
 
   register(sym: Symbol): void {
     this.#byId[sym.id as i32] = sym;
+  }
+
+  registerDecl(node: Node, sym: Symbol): void {
+    let id = sym.id as i32;
+    this.#byId[id] = sym;
+    if (!this.#spanById.has(id)) {
+      let loc = node.loc;
+      if (loc != null) {
+        let base = `${loc.start}_${loc.end}_${sym.name}`;
+        var spanKey = base;
+        var dup = 1;
+        while (this.#idBySpan.has(spanKey)) {
+          spanKey = `${base}_${dup}`;
+          dup += 1;
+        }
+        this.#spanById[id] = spanKey;
+        this.#idBySpan[spanKey] = id;
+      }
+    }
   }
 
   get(id: i32): Symbol | null {
@@ -248,12 +269,21 @@ export final class OpenZirSymbolTable {
     return this.#byId.get(id) ?? null;
   }
 
+  spanOfId(id: i32): String | null {
+    if (id < 0) { return null; }
+    return if (let (true, s) = this.#spanById.get(id)) s else null;
+  }
+
+  idOfSpan(span: String): i32 {
+    return if (let (true, id) = this.#idBySpan.get(span)) id else -1;
+  }
+
   /** Builds a table covering all resolved and declared symbols in `ast` / `model`. */
   static fromModule(ast: Module, model: SemanticModel): OpenZirSymbolTable {
     let table = new OpenZirSymbolTable();
     walkEnter(ast as Node, (n) => {
       let d = model.resolveDeclaration(n);
-      if (d != null) { table.register(d); }
+      if (d != null) { table.registerDecl(n, d); }
       let r = model.resolve(n);
       if (r != null) { table.register(r); }
     });
@@ -849,6 +879,23 @@ let REF_PATTERN_DROP = 91;
 final class BinaryWriter {
   buf = new ByteBuffer();
   var ok = true;
+  var nodeTable: OpenZirNodeTable | null = null;
+  var symTable: OpenZirSymbolTable | null = null;
+
+  localSymId(sid: SymbolId): void {
+    let raw = sid as i32;
+    let st = this.symTable;
+    if (st != null && raw > 0) {
+      let span = st.spanOfId(raw);
+      if (span != null) {
+        this.i32(-2);
+        this.str(span);
+        return;
+      }
+      this.ok = false;
+    }
+    this.i32(raw);
+  }
 
   u8(v: i32): void {
     this.buf.writeByte(v & 0xFF);
@@ -990,7 +1037,7 @@ final class BinaryWriter {
       }
       case OpenClosureEnv {closureNodeId}: {
         this.u8(OT_CLOSURE_ENV);
-        this.i32(closureNodeId as i32);
+        this.nodeId(closureNodeId as i32);
       }
       case OpenInlineSlots {inlineType}: {
         this.u8(OT_INLINE_SLOTS);
@@ -1006,8 +1053,27 @@ final class BinaryWriter {
     }
   }
 
+  nodeId(id: i32): void {
+    if (id < 0) {
+      this.i32(-1);
+      return;
+    }
+    let nt = this.nodeTable;
+    let span = if (nt != null) nt.spanOfId(id) else null;
+    if (span != null) {
+      this.i32(-2);
+      this.str(span);
+    } else {
+      this.i32(id);
+    }
+  }
+
   optNodeId(node: Node | null): void {
-    this.i32(if (node != null) node.id as i32 else -1);
+    if (node == null) {
+      this.i32(-1);
+    } else {
+      this.nodeId(node.id as i32);
+    }
   }
 
   tryGuard(guard: OpenTryGuard, pool: OpenZirTypePool): void {
@@ -1064,8 +1130,47 @@ final class BinaryReader {
   bytes: ByteArray;
   var pos = 0;
   var ok = true;
+  var nodeTable: OpenZirNodeTable | null = null;
+  var symTable: OpenZirSymbolTable | null = null;
 
   new(this.bytes);
+
+  readLocalSymId(): SymbolId {
+    let raw = this.i32();
+    if (raw == -2) {
+      let span = this.str();
+      let st = this.symTable;
+      let resolved = if (st != null) st.idOfSpan(span) else -1;
+      if (resolved < 0) {
+        this.ok = false;
+        return -1 as SymbolId;
+      }
+      return resolved as SymbolId;
+    }
+    return raw as SymbolId;
+  }
+
+  readNodeId(): i32 {
+    let raw = this.i32();
+    if (raw == -2) {
+      let span = this.str();
+      let nt = this.nodeTable;
+      let n = if (nt != null) nt.getBySpan(span) else null;
+      return if (n != null) n.id as i32 else -1;
+    }
+    return raw;
+  }
+
+  optNode(nt: OpenZirNodeTable | null = null): Node | null {
+    let raw = this.i32();
+    if (raw == -1) { return null; }
+    let table = nt ?? this.nodeTable;
+    if (raw == -2) {
+      let span = this.str();
+      return if (table != null) table.getBySpan(span) else null;
+    }
+    return if (table != null) table.get(raw) else null;
+  }
 
   u8(): i32 {
     if (this.pos >= this.bytes.length) {
@@ -1209,7 +1314,7 @@ final class BinaryReader {
     let tag = this.u8();
     if (tag == OT_SEMANTIC) { return new OpenSemantic(this.semType(pool)); }
     if (tag == OT_CELL) { return new OpenCell(this.openType(pool)); }
-    if (tag == OT_CLOSURE_ENV) { return new OpenClosureEnv(this.i32() as NodeId); }
+    if (tag == OT_CLOSURE_ENV) { return new OpenClosureEnv(this.readNodeId() as NodeId); }
     if (tag == OT_INLINE_SLOTS) { return new OpenInlineSlots(this.semType(pool)); }
     if (tag == OT_ITER) { return new OpenIter(this.semType(pool)); }
     if (tag == OT_EXC_PAYLOAD) { return new OpenExceptionPayload(); }
@@ -1596,7 +1701,7 @@ function encodeOpenRef(
       w.u8(REF_CLOSURE_CTX_GET);
       w.i32(fieldIndex);
       w.bool(isThis);
-      w.i32(symbolId as i32);
+      w.localSymId(symbolId);
       return true;
     }
     case OpenRefClosureCall {fnType}: {
@@ -1783,7 +1888,7 @@ function encodeOpenRef(
       w.optNodeId(closureNode as Node);
       w.bool(capturesThis);
       w.i32(captureSyms.length);
-      for (let sid in captureSyms) { w.i32(sid as i32); }
+      for (let sid in captureSyms) { w.localSymId(sid); }
       return true;
     }
     case OpenRefSendableFunction {node, functionType, environment}: {
@@ -1905,8 +2010,7 @@ function decodeOpenRef(
     let ct = r.optSemType(pool);
     let key = r.memberKey(resolver);
     let slotName = r.memberKey(resolver);
-    let accessId = r.i32();
-    let access = if (accessId >= 0 && nodeTable != null) nodeTable.get(accessId) else null;
+    let access = r.optNode(nodeTable);
     let targs = r.optTypeList(pool);
     return new OpenRefMethod(if (ct is ClassType) ct else null, key, slotName, access, targs);
   }
@@ -2084,7 +2188,7 @@ function decodeOpenRef(
     return if (ct is ClassType && ft is FunctionType) new OpenRefStaticFuncValue(ct, key, slotName, ft, targs) else null;
   }
   if (tag == REF_CLOSURE_CTX_GET) {
-    return new OpenRefClosureCtxGet(r.i32(), r.bool(), r.i32() as SymbolId);
+    return new OpenRefClosureCtxGet(r.i32(), r.bool(), r.readLocalSymId());
   }
   if (tag == REF_CLOSURE_CALL) {
     let ft = r.semType(pool);
@@ -2097,8 +2201,7 @@ function decodeOpenRef(
   if (tag == REF_TEMPLATE_CHECK) {
     let target = r.semType(pool);
     let isCast = r.bool();
-    let castId = r.i32();
-    let castNode = if (castId >= 0 && nodeTable != null) nodeTable.get(castId) else null;
+    let castNode = r.optNode(nodeTable);
     return new OpenRefTemplateCheck(target, isCast, if (castNode is AsExpression) castNode else null);
   }
   if (tag == REF_EXACT_CLASS_TEST) {
@@ -2213,35 +2316,30 @@ function decodeOpenRef(
   }
   if (tag == REF_RECORD_SPREAD) {
     let rt = r.semType(pool);
-    let litId = r.i32();
-    let lit = if (nodeTable != null) nodeTable.get(litId) else null;
+    let lit = r.optNode(nodeTable);
     return if (rt is RecordType && lit is RecordLiteral) new OpenRefRecordSpread(rt, lit) else null;
   }
   if (tag == REF_TAGGED_TEMPLATE_TSA) {
-    let exprId = r.i32();
-    let expr = if (nodeTable != null) nodeTable.get(exprId) else null;
+    let expr = r.optNode(nodeTable);
     return if (expr is TaggedTemplateExpression) new OpenRefTaggedTemplateTsa(expr) else null;
   }
   if (tag == REF_UI_TEMPLATE_GLOBAL) {
-    let exprId = r.i32();
-    let expr = if (nodeTable != null) nodeTable.get(exprId) else null;
+    let expr = r.optNode(nodeTable);
     return if (expr is DecoratedExpression) new OpenRefUiTemplateGlobal(expr) else null;
   }
   if (tag == REF_CLOSURE_NEW) {
-    let clId = r.i32();
+    let clNode = r.optNode(nodeTable);
     let capturesThis = r.bool();
     let n = r.i32();
     if (n < 0) { r.ok = false; return null; }
     let syms = new Array<SymbolId>(n);
-    for (var i = 0; i < n; i += 1) { syms.push(r.i32() as SymbolId); }
-    let clNode = if (nodeTable != null) nodeTable.get(clId) else null;
+    for (var i = 0; i < n; i += 1) { syms.push(r.readLocalSymId()); }
     return if (clNode is FunctionExpression) new OpenRefClosureNew(clNode, capturesThis, syms) else null;
   }
   if (tag == REF_SENDABLE_FUNCTION) {
-    let nodeId = r.i32();
+    let expr = r.optNode(nodeTable);
     let ft = r.semType(pool);
     let env = r.optSemType(pool);
-    let expr = if (nodeTable != null) nodeTable.get(nodeId) else null;
     return if (expr is Expression && ft is FunctionType) {
       new OpenRefSendableFunction(expr, ft, env)
     } else {
@@ -2264,9 +2362,8 @@ function decodeOpenRef(
     return new OpenRefBoolTupleAdapt(r.boolTupleAdapt(pool));
   }
   if (tag == REF_FUNC_ADAPT) {
-    let exprId = r.i32();
+    let expr = r.optNode(nodeTable);
     let a = r.funcAdapt(pool);
-    let expr = if (nodeTable != null) nodeTable.get(exprId) else null;
     return if (expr is Expression && a != null) new OpenRefFuncAdapt(expr, a) else null;
   }
   if (tag == REF_BOX_ADAPT) {
@@ -2275,11 +2372,10 @@ function decodeOpenRef(
   }
   if (tag == REF_INTRINSIC) {
     let name = r.str();
-    let callId = r.i32();
+    let call = r.optNode(nodeTable);
     let symId = r.i32();
     let gKey = r.optStr();
     let expT = r.optSemType(pool);
-    let call = if (nodeTable != null) nodeTable.get(callId) else null;
     let sym = if (gKey != null && resolver != null) {
       resolver.lookupGlobalSymbolByKey(gKey)
     } else if (symId >= 0 && symTable != null) {
@@ -2299,9 +2395,8 @@ function decodeOpenRef(
   }
   if (tag == REF_PATTERN_DROP) {
     let srcT = r.semType(pool);
-    let patId = r.i32();
+    let pat = r.optNode(nodeTable);
     let isNotTaken = r.bool();
-    let pat = if (nodeTable != null) nodeTable.get(patId) else null;
     return if (pat != null) new OpenRefPatternDrop(srcT, pat, isNotTaken) else null;
   }
   return null;
@@ -2464,7 +2559,7 @@ function readOpenSources(
   let clauseCount = r.i32();
   if (clauseCount < 0) { r.ok = false; return null; }
   for (var i = 0; i < clauseCount; i += 1) {
-    let clauseId = r.i32();
+    let rawClause = r.optNode(nodeTable);
     let condition = r.i32();
     let first = r.i32();
     let check = r.i32();
@@ -2472,7 +2567,7 @@ function readOpenSources(
     let entryBlock = r.i32();
     let entryPos = r.i32();
     let header = r.i32();
-    let subjId = r.i32();
+    let subjNode = r.optNode(nodeTable);
     let isFact = r.bool();
     let isHostCheck = r.bool();
     let isRuntimeOnly = r.bool();
@@ -2481,13 +2576,10 @@ function readOpenSources(
       new ContractClause(
         ContractKind.Assert, new BooleanLiteral(true, null), ContractMode.Spec, 'spec', null
       ) as Node
-    } else if (nodeTable != null) {
-      nodeTable.get(clauseId)
     } else {
-      null
+      rawClause
     };
     if (!(clauseNode is ContractClause)) { r.ok = false; return null; }
-    let subjNode = if (subjId >= 0 && nodeTable != null) nodeTable.get(subjId) else null;
     let subject: Parameter | Expression | null = if (subjNode is Parameter) {
       subjNode
     } else if (subjNode is Expression) {
@@ -2504,8 +2596,8 @@ function readOpenSources(
   let oldCount = r.i32();
   if (oldCount < 0) { r.ok = false; return null; }
   for (var i = 0; i < oldCount; i += 1) {
-    let callId = r.i32();
-    let clauseId = r.i32();
+    let callNode = r.optNode(nodeTable);
+    let clauseNode = r.optNode(nodeTable);
     let value = r.i32();
     let first = r.i32();
     let last = r.i32();
@@ -2513,8 +2605,6 @@ function readOpenSources(
     let startPos = r.i32();
     let endBlock = r.i32();
     let endPos = r.i32();
-    let callNode = if (nodeTable != null) nodeTable.get(callId) else null;
-    let clauseNode = if (nodeTable != null) nodeTable.get(clauseId) else null;
     if (!(callNode is CallExpression) || !(clauseNode is ContractClause)) {
       r.ok = false;
       return null;
@@ -2527,7 +2617,7 @@ function readOpenSources(
   let decCount = r.i32();
   if (decCount < 0) { r.ok = false; return null; }
   for (var i = 0; i < decCount; i += 1) {
-    let clauseId = r.i32();
+    let clauseNode = r.optNode(nodeTable);
     let header = r.i32();
     let isBackEdge = r.bool();
     let block = r.i32();
@@ -2538,7 +2628,6 @@ function readOpenSources(
     for (var j = 0; j < vCount; j += 1) {
       vals.push(r.i32());
     }
-    let clauseNode = if (nodeTable != null) nodeTable.get(clauseId) else null;
     if (!(clauseNode is ContractClause)) {
       r.ok = false;
       return null;
@@ -2551,7 +2640,7 @@ function readOpenSources(
   let qCount = r.i32();
   if (qCount < 0) { r.ok = false; return null; }
   for (var i = 0; i < qCount; i += 1) {
-    let nodeId = r.i32();
+    let qNode = r.optNode(nodeTable);
     let isForall = r.bool();
     let loVal = r.i32();
     let hiVal = r.i32();
@@ -2563,7 +2652,6 @@ function readOpenSources(
     let indexVal = r.i32();
     let bodyCondVal = r.i32();
     let resultVal = r.i32();
-    let qNode = if (nodeTable != null) nodeTable.get(nodeId) else null;
     if (!(qNode is QuantifierExpression)) {
       r.ok = false;
       return null;
@@ -2581,8 +2669,7 @@ function readOpenSources(
   let nodeCount = r.i32();
   if (nodeCount < 0) { r.ok = false; return null; }
   for (var i = 0; i < nodeCount; i += 1) {
-    let nid = r.i32();
-    sources.nodes.push(if (nid >= 0 && nodeTable != null) nodeTable.get(nid) else null);
+    sources.nodes.push(r.optNode(nodeTable));
   }
 
   let nameCount = r.i32();
@@ -3353,8 +3440,7 @@ function readOpenSummary(
     let targs = r.optTypeList(pool);
     let asValue = r.bool();
     let ft = r.optSemType(pool);
-    let aid = r.i32();
-    let accessNode = if (aid >= 0 && nodeTable != null) nodeTable.get(aid) else null;
+    let accessNode = r.optNode(nodeTable);
     s.memberAccesses.push(new OpenMemberDep(
       if (ct is ClassType) ct else null, key, isMethod, isStatic, isWrite,
       slotName, targs, asValue, if (ft is FunctionType) ft else null, accessNode,
@@ -3491,9 +3577,8 @@ function readOpenSummary(
   let faCount = r.i32();
   if (faCount < 0) { r.ok = false; return null; }
   for (var i = 0; i < faCount; i += 1) {
-    let eid = r.i32();
+    let expr = r.optNode(nodeTable);
     let a = r.funcAdapt(pool);
-    let expr = if (nodeTable != null) nodeTable.get(eid) else null;
     if (!(expr is Expression) || a == null) { r.ok = false; return null; }
     s.funcAdapts.push(new OpenFuncAdaptDep(expr, a));
   }
@@ -3501,26 +3586,23 @@ function readOpenSummary(
   let clCount = r.i32();
   if (clCount < 0) { r.ok = false; return null; }
   for (var i = 0; i < clCount; i += 1) {
-    let nid = r.i32();
-    let n = if (nodeTable != null) nodeTable.get(nid) else null;
+    let n = r.optNode(nodeTable);
     if (!(n is FunctionExpression)) { r.ok = false; return null; }
     s.closures.push(n);
   }
   let sfCount = r.i32();
   if (sfCount < 0) { r.ok = false; return null; }
   for (var i = 0; i < sfCount; i += 1) {
-    let nid = r.i32();
+    let n = r.optNode(nodeTable);
     let ft = r.semType(pool);
     let env = r.optSemType(pool);
-    let n = if (nodeTable != null) nodeTable.get(nid) else null;
     if (!(n is Expression) || !(ft is FunctionType)) { r.ok = false; return null; }
     s.sendableFunctions.push(new OpenRefSendableFunction(n, ft, env));
   }
   let ttNodeCount = r.i32();
   if (ttNodeCount < 0) { r.ok = false; return null; }
   for (var i = 0; i < ttNodeCount; i += 1) {
-    let nid = r.i32();
-    let n = if (nodeTable != null) nodeTable.get(nid) else null;
+    let n = r.optNode(nodeTable);
     if (!(n is TaggedTemplateExpression)) { r.ok = false; return null; }
     s.taggedTemplates.push(n);
   }
@@ -3577,32 +3659,28 @@ function readOpenSummary(
   if (intrCount < 0) { r.ok = false; return null; }
   for (var i = 0; i < intrCount; i += 1) {
     let name = r.str();
-    let cid = r.i32();
-    let n = if (nodeTable != null) nodeTable.get(cid) else null;
+    let n = r.optNode(nodeTable);
     if (!(n is CallExpression)) { r.ok = false; return null; }
     s.intrinsics.push(new OpenIntrinsicDep(name, n));
   }
   let uiCount = r.i32();
   if (uiCount < 0) { r.ok = false; return null; }
   for (var i = 0; i < uiCount; i += 1) {
-    let nid = r.i32();
-    let n = if (nodeTable != null) nodeTable.get(nid) else null;
+    let n = r.optNode(nodeTable);
     if (!(n is DecoratedExpression)) { r.ok = false; return null; }
     s.uiTemplates.push(n);
   }
   let clauseCount = r.i32();
   if (clauseCount < 0) { r.ok = false; return null; }
   for (var i = 0; i < clauseCount; i += 1) {
-    let nid = r.i32();
-    let n = if (nodeTable != null) nodeTable.get(nid) else null;
+    let n = r.optNode(nodeTable);
     if (!(n is ContractClause)) { r.ok = false; return null; }
     s.clauses.push(n);
   }
   let csCount = r.i32();
   if (csCount < 0) { r.ok = false; return null; }
   for (var i = 0; i < csCount; i += 1) {
-    let nid = r.i32();
-    let n = if (nodeTable != null) nodeTable.get(nid) else null;
+    let n = r.optNode(nodeTable);
     if (!(n is CallExpression)) { r.ok = false; return null; }
     s.callSiteNodes.push(n);
   }
@@ -4648,18 +4726,24 @@ function canonicalizeBodyKey(
   return `${prefix}:${outId}:${rest}`;
 }
 
+function summarySuffixOf(key: String) {
+  if (key.endsWith(':run')) { return ':run'; }
+  if (key.endsWith(':dbg')) { return ':dbg'; }
+  if (key.endsWith(':all')) { return ':all'; }
+  return '';
+}
+
 function canonicalizeCacheKey(
   key: String,
   nodeTable: OpenZirNodeTable | null,
   resolver: OpenZirTypeResolver | null,
 ): String {
-  let bar = indexOfByte(key, 124, 0); // '|'
-  if (bar < 0) {
-    return canonicalizeBodyKey(key, nodeTable, resolver);
+  let suffix = summarySuffixOf(key);
+  if (suffix.length > 0) {
+    let base = key.sliceBytes(0, key.length - suffix.length);
+    return canonicalizeBodyKey(base, nodeTable, resolver) + suffix;
   }
-  let left = canonicalizeBodyKey(key.sliceBytes(0, bar), nodeTable, resolver);
-  let right = key.sliceBytes(bar + 1, key.length);
-  return `${left}|${right}`;
+  return canonicalizeBodyKey(key, nodeTable, resolver);
 }
 
 function remapBodyKey(
@@ -4710,14 +4794,14 @@ function remapCacheKey(
   nodeTable: OpenZirNodeTable | null,
   resolver: OpenZirTypeResolver,
 ): String | null {
-  let bar = indexOfByte(key, 124, 0);
-  if (bar < 0) {
-    return remapBodyKey(key, nodeTable, resolver);
+  let suffix = summarySuffixOf(key);
+  if (suffix.length > 0) {
+    let base = key.sliceBytes(0, key.length - suffix.length);
+    let remapped = remapBodyKey(base, nodeTable, resolver);
+    if (remapped == null) { return null; }
+    return remapped + suffix;
   }
-  let left = remapBodyKey(key.sliceBytes(0, bar), nodeTable, resolver);
-  if (left == null) { return null; }
-  let right = key.sliceBytes(bar + 1, key.length);
-  return `${left}|${right}`;
+  return remapBodyKey(key, nodeTable, resolver);
 }
 
 export function encodeOpenZirModuleBundle(
@@ -4729,9 +4813,12 @@ export function encodeOpenZirModuleBundle(
   includeSources: boolean = true,
   resolver: OpenZirTypeResolver | null = null,
   nodeTable: OpenZirNodeTable | null = null,
+  symTable: OpenZirSymbolTable | null = null,
 ): ByteArray | null {
   let pool = new OpenZirTypePool();
   let payload = new BinaryWriter();
+  payload.nodeTable = nodeTable;
+  payload.symTable = symTable;
 
   // Sort body keys and encode bodies into `payload` (populating `pool`).
   let bodyKeys = new Array<String>(cache.bodies.size);
@@ -4884,6 +4971,8 @@ export function decodeOpenZirModuleBundle(
 
   let bodyCount = r.i32();
   if (bodyCount < 0) { lastOpenZirDecodeError = 'bad bodyCount'; return null; }
+  r.nodeTable = nodeTable;
+  r.symTable = symTable;
   let bodies = new HashMap<String, OpenBody>();
   for (var i = 0; i < bodyCount; i += 1) {
     let rawKey = r.str();

@@ -16,12 +16,13 @@
  */
 
 import { ParsedArgs } from 'zena:args';
+import { getEnv } from 'zena:cli';
 import { exists } from 'zena:fs';
 import { RelativePath, isAbsolute } from 'zena:path';
 import { CompileSession, defaultTarget, openCompileSession } from 'compiler/compile-file';
 import { collectZenaFiles } from 'lint/files';
 import { DiskFiles, readWorkspace } from 'package-manager/workspace';
-import { packageCacheDir } from './compile.zena';
+import { packageCacheDir, zirCacheDir, zirCompilerVersion } from './compile.zena';
 import {
   Options, envSet, repoRelative, resolveUserPath, stdlibDir, userCwd, workspaceRoot,
 } from './env.zena';
@@ -34,6 +35,7 @@ export async function checkCommand(args: ParsedArgs, options: Options): Future<i
   let verify = args.hasOption('verify');
   let trustSpec = args.getFlag('trust-spec');
   let replay = args.getFlag('replay');
+  let emitZir = args.getFlag('emit-zir');
   if (replay && !verify) {
     console.error('Error: --replay requires --verify');
     return 2;
@@ -50,7 +52,7 @@ export async function checkCommand(args: ParsedArgs, options: Options): Future<i
     return await verifyCommand(args, options);
   }
   if (args.rest.length == 0) {
-    return await checkPackage(target, time, verbose, trustSpec);
+    return await checkPackage(target, time, verbose, trustSpec, emitZir);
   }
   let files = new GrowableArray<String>();
   for (let argument in args.rest) {
@@ -88,6 +90,9 @@ export async function checkCommand(args: ParsedArgs, options: Options): Future<i
   if (specCode != 0) {
     return specCode;
   }
+  if (emitZir) {
+    await session.warmOpenZir(check, files);
+  }
   if (verbose) {
     let noun = if (files.length == 1) 'file' else 'files';
     console.log(`Checked ${i32ToString(files.length)} ${noun}`);
@@ -104,6 +109,7 @@ async function checkPackage(
   time: boolean,
   verbose: boolean,
   trustSpec: boolean,
+  emitZir: boolean,
 ): Future<i32> {
   let workspace = await readWorkspace(workspaceRoot().value, new DiskFiles());
   let own = workspace.packageAt(userCwd().value);
@@ -152,6 +158,9 @@ async function checkPackage(
   if (specCode != 0) {
     return specCode;
   }
+  if (emitZir) {
+    await session.warmOpenZir(check, files);
+  }
   if (verbose) {
     console.log(`Checked ${name}`);
   }
@@ -169,5 +178,7 @@ async function openSession(target: String, time: boolean): Future<CompileSession
     target,
     time,
     warnUnnecessaryCasts: envSet('ZENA_WARN_UNNECESSARY_CASTS'),
+    zirCacheDir: if (getEnv('ZENA_ZIR_CACHE') == '0') '' else await zirCacheDir(),
+    zirCompilerVersion: await zirCompilerVersion(),
   });
 }
