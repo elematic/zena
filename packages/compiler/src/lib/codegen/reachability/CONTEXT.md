@@ -158,6 +158,20 @@ The hybrid mode planned in docs/design/generic-specialization-strategy.md,
 which shares one body across reference type arguments, keeps this axis:
 arguments share a body only within one ownership kind.
 
+Two types that are not one type must not have one key, since the key is
+all that tells `Box<A>` from `Box<B>`. So a type with a list of parts
+writes the list in brackets, with `,` between the parts:
+`rec{a:i32,b:String~s3}` for a record, `tup(i32,bool)` and
+`itup(i32,bool)` for a tuple and an inline tuple, `union(A~s5,null)`,
+and `fn(i32)=>bool` for a function type. A field's name is followed by
+`:`. None of those characters can be in a name. Joined with `_` alone,
+`{a: i32, b: i32}` and `{a_i32_b: i32}` were both `rec_a_i32_b_i32`,
+and a class had one specialization for the two. A class's own type
+arguments are still joined with `_` (`Box~s5_i32`): the id after the
+class's name ends the name, and the class says how many arguments
+follow. A new kind of type with a list of parts needs brackets too.
+`src/test/codegen-utils_test.zena` has a pair of types for each kind.
+
 ## A Synthesized Member Is Replayed by Name
 
 A member reached on a generic class is recorded against the generic
