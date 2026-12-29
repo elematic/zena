@@ -23,9 +23,11 @@ import {
   ScriptRef,
   ServiceConfig,
   ZENA_BUILD_RULE_TYPE,
+  ZENA_PACKAGE_RULE_TYPE,
   ZENA_TEST_RULE_TYPE,
   ZenaBuildEntry,
   ZenaBuildRule,
+  ZenaPackageRule,
   ZenaTestRule,
   refKey,
 } from 'zebra/wireit-config';
@@ -996,6 +998,99 @@ export let tests = suite('zebra-config and plan-cache', () => {
     await checkBad(`{"scripts": {"b": {"type": "zena:build", "entries": []}}}`);
     await checkBad(`{"scripts": {"b": {"type": "zena:build", "output": "x.wasm", "entries": [{"entry": "a.zena", "output": "a.wasm"}]}}}`);
     await checkBad(`{"scripts": {"b": {"type": "zena:build", "entries": [{"entry": "a.zena", "output": "dup.wasm"}, {"entry": "b.zena", "output": "dup.wasm"}]}}}`);
+  });
+
+  test('ZenaPackageRuleResolver resolves entries, targets, compiler, and rejects invalid configs', async () => {
+    let files = {
+      'packages/pkg/zena-package.json' => `{
+        "name": "demo:pkg",
+        "scripts": {
+          "pkg": {"type": "zena:package"},
+          "sub": {
+            "type": "zena:package",
+            "entries": ["src/a.zena", "src/b.zena"],
+            "targets": ["zena-component", "zena-js"],
+            "compiler": "../compiler/out/cli.wasm"
+          },
+          "single": {
+            "type": "zena:package",
+            "entries": "src/a.zena",
+            "target": "core"
+          }
+        }
+      }`,
+    };
+    let ws = new ZebraWorkspace(async (path): Future<String?> =>
+      if (let (true, content) = files.get(path)) content else null,
+    );
+
+    let pkg = await ws.scriptConfig(new ScriptRef('packages/pkg', 'pkg'));
+    equal(pkg.ruleType, ZENA_PACKAGE_RULE_TYPE);
+    isNull(pkg.command);
+    equal(pkg.output.length, 0);
+    equal(pkg.dependencies.length, 1);
+    equal(refKey(pkg.dependencies[0].ref), 'packages/pkg:source');
+    let pkgRule = pkg.rule;
+    if (pkgRule is ZenaPackageRule) {
+      equal(pkgRule.entries.length, 0);
+      equal(pkgRule.targets.length, 0);
+      isNull(pkgRule.compiler);
+    } else {
+      throws(() => { throw new Error('expected ZenaPackageRule'); });
+    }
+
+    let sub = await ws.scriptConfig(new ScriptRef('packages/pkg', 'sub'));
+    isTrue(hasStr(sub.files, 'src/a.zena'));
+    isTrue(hasStr(sub.files, 'src/b.zena'));
+    isTrue(hasStr(sub.files, '../compiler/out/cli.wasm'));
+    let subRule = sub.rule;
+    if (subRule is ZenaPackageRule) {
+      equal(subRule.entries.length, 2);
+      equal(subRule.targets.length, 2);
+      equal(subRule.targets[0], 'zena-component');
+      equal(subRule.targets[1], 'zena-js');
+      equal(subRule.compiler, '../compiler/out/cli.wasm');
+    } else {
+      throws(() => { throw new Error('expected ZenaPackageRule'); });
+    }
+
+    let single = await ws.scriptConfig(new ScriptRef('packages/pkg', 'single'));
+    let singleRule = single.rule;
+    if (singleRule is ZenaPackageRule) {
+      equal(singleRule.entries.length, 1);
+      equal(singleRule.entries[0], 'src/a.zena');
+      equal(singleRule.targets.length, 1);
+      equal(singleRule.targets[0], 'core');
+    } else {
+      throws(() => { throw new Error('expected ZenaPackageRule'); });
+    }
+
+    // Round-trip through plan snapshot serialization.
+    let encoded = planSnapshotToText([], [pkg, sub, single]);
+    let decoded = planSnapshotFromText(encoded);
+    equal(decoded.configs.length, 3);
+    let rtSub = decoded.configs[1].rule;
+    if (rtSub is ZenaPackageRule) {
+      equal(rtSub.entries.length, 2);
+      equal(rtSub.targets.length, 2);
+      equal(rtSub.compiler, '../compiler/out/cli.wasm');
+    } else {
+      throws(() => { throw new Error('expected round-tripped ZenaPackageRule'); });
+    }
+
+    let checkBad = async (json: String) => {
+      let badWs = new ZebraWorkspace(async (path): Future<String?> =>
+        if (path == 'zebra.json') json else null,
+      );
+      await rejects(async () => {
+        await badWs.scriptConfig(new ScriptRef('', 'p'));
+      });
+    };
+    await checkBad(`{"scripts": {"p": {"type": "zena:package", "output": ["a.zir"]}}}`);
+    await checkBad(`{"scripts": {"p": {"type": "zena:package", "command": "true"}}}`);
+    await checkBad(`{"scripts": {"p": {"type": "zena:package", "target": "core", "targets": ["js"]}}}`);
+    await checkBad(`{"scripts": {"p": {"type": "zena:package", "entries": []}}}`);
+    await checkBad(`{"scripts": {"p": {"type": "zena:package", "targets": []}}}`);
   });
 
   test('RuleRegistry lets custom rules read language config files through RuleResolveContext.readFile', async () => {
