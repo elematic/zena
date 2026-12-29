@@ -1,13 +1,14 @@
 import { suite, test, TestContext } from 'zena:test';
 import { equal, isTrue, isFalse } from 'zena:assert';
 import {
-  typeContainsTypeParameter, sortStringsByLengthDescending, getTypeKeyForSpecialization,
+  getClassKey, getInterfaceKey, getTypeKeyForSpecialization,
+  sortStringsByLengthDescending, typeContainsTypeParameter,
 } from '../lib/codegen/codegen-utils.zena';
 import { noSymbolId } from '../lib/scope/symbol.zena';
 import {
-  Type, I32Type, BooleanType, ClassType, InterfaceType, TypeAliasType, MixinType,
-  TypeParameterType, TypeId, RecordType, TupleType, InlineTupleType, UnionType,
-  FunctionType,
+  Type, I32Type, BooleanType, ClassType, InterfaceType, StringLiteralType,
+  TypeAliasType, MixinType, TypeParameterType, TypeId, RecordType, TupleType,
+  InlineTupleType, UnionType, FunctionType,
 } from '../lib/types.zena';
 import { growable } from 'zena:core';
 
@@ -127,6 +128,21 @@ export let tests = suite('codegen-utils: typeContainsTypeParameter', () => {
     ]);
     aliasType.typeParameters = tps;
     isTrue(typeContainsTypeParameter(aliasType as Type));
+  });
+
+  test('an alias has the same specialization key each time it is asked', (ctx) => {
+    let meters = new TypeAliasType(
+      "Meters", null, new I32Type() as Type, false, null, false, "lib.zena");
+    equal(getTypeKeyForSpecialization(meters), "i32");
+    equal(getTypeKeyForSpecialization(meters), "i32");
+
+    let holder = new ClassType(3 as TypeId, noSymbolId, "Holder");
+    holder.typeArguments = growable<Type>([meters as Type]);
+    let other = new TypeAliasType(
+      "Meters", null, new I32Type() as Type, false, null, false, "lib.zena");
+    let again = new ClassType(3 as TypeId, noSymbolId, "Holder");
+    again.typeArguments = growable<Type>([other as Type]);
+    equal(getClassKey(holder) as String, getClassKey(again) as String);
   });
 
   test('MixinType details', (ctx) => {
@@ -260,6 +276,70 @@ export let tests = suite('codegen-utils: typeContainsTypeParameter', () => {
     equal(getTypeKeyForSpecialization(tupleOf([i32, boolean])), 'tup(i32,bool)');
     equal(getTypeKeyForSpecialization(inlineTupleOf([i32, boolean])), 'itup(i32,bool)');
     equal(getTypeKeyForSpecialization(functionOf([i32], boolean)), 'fn(i32)=>bool');
+  });
+
+  test('a string literal type has the key of the String class', (ctx) => {
+    let text = new ClassType(6 as TypeId, noSymbolId, "String");
+    text.sourcePath = "zena:core/string.zena";
+    let textKey = getTypeKeyForSpecialization(text);
+    let read = new StringLiteralType('read') as Type;
+    equal(getTypeKeyForSpecialization(read), textKey);
+
+    // So a class has one specialization for both, and one key.
+    let ofLiteral = new ClassType(7 as TypeId, noSymbolId, "Holder");
+    ofLiteral.typeArguments = growable<Type>([read]);
+    let ofString = new ClassType(7 as TypeId, noSymbolId, "Holder");
+    ofString.typeArguments = growable<Type>([text as Type]);
+    equal(getClassKey(ofLiteral) as String, getClassKey(ofString) as String);
+    let source = new InterfaceType(8 as TypeId, noSymbolId, "Source");
+    source.typeArguments = growable<Type>([read]);
+    equal(getInterfaceKey(source) as String, `Source~t8_${textKey}`);
+  });
+
+  test('a class named String outside the standard library has its own key', (ctx) => {
+    let text = new ClassType(9 as TypeId, noSymbolId, "String");
+    text.sourcePath = "zena:core/string.zena";
+    let other = new ClassType(10 as TypeId, noSymbolId, "String");
+    other.sourcePath = "/app/string.zena";
+    isFalse(getTypeKeyForSpecialization(text) == getTypeKeyForSpecialization(other));
+  });
+
+  test('no other declaration named String has the key of the String class', (ctx) => {
+    let text = new ClassType(14 as TypeId, noSymbolId, "String");
+    text.sourcePath = "zena:core/string.zena";
+    let textKey = getTypeKeyForSpecialization(text);
+    equal(textKey, 'String');
+
+    // The literal type whose text is `String` is a string literal type
+    // like any other.
+    equal(getTypeKeyForSpecialization(new StringLiteralType('String') as Type), textKey);
+
+    let named = new InterfaceType(15 as TypeId, noSymbolId, "String") as Type;
+    isTrue(getTypeKeyForSpecialization(named) != textKey);
+    let alias = new TypeAliasType(
+      "String", null, new I32Type() as Type, false, null, false, "/app/string.zena");
+    equal(getTypeKeyForSpecialization(alias), 'i32');
+    let parameter = new TypeParameterType("String", null, null) as Type;
+    equal(getTypeKeyForSpecialization(parameter), 'erased');
+  });
+
+  test('a field name does not spell a field of type String', (ctx) => {
+    let text = new ClassType(16 as TypeId, noSymbolId, "String");
+    text.sourcePath = "zena:core/string.zena";
+    let i32 = new I32Type() as Type;
+    let twoFields = recordOf([{name: 'a', type: text as Type}, {name: 'b', type: i32}]);
+    let oneField = recordOf([{name: 'a_String_b', type: i32}]);
+    equal(getTypeKeyForSpecialization(twoFields), 'rec{a:String,b:i32}');
+    equal(getTypeKeyForSpecialization(oneField), 'rec{a_String_b:i32}');
+  });
+
+  test('a key is computed once', (ctx) => {
+    let holder = new ClassType(11 as TypeId, noSymbolId, "Holder");
+    holder.typeArguments = growable<Type>([new StringLiteralType('read') as Type]);
+    let key = getTypeKeyForSpecialization(holder);
+    equal(holder.specializationKeyCache, key);
+    equal(getClassKey(holder) as String, key);
+    equal(holder.classKey, key);
   });
 });
 

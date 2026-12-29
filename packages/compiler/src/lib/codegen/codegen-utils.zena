@@ -16,6 +16,7 @@ import {
 import { SemanticModel } from '../semantic-model.zena';
 import { Symbol, SymbolId, noSymbolId } from '../scope/symbol.zena';
 import { symbolIdPart, typeIdPart } from '../name-ids.zena';
+import { WellKnown, isWellKnown } from '../well-known.zena';
 import { Program, CompilationUnit } from '../program.zena';
 import { HashMap, HashSet } from 'zena:collections';
 
@@ -384,19 +385,27 @@ export function isConcrete(t: Type): boolean {
 
 
 /**
- * Specialization key of the current compilation's `String` class (`String~s<id>`),
- * so `TemplateLiteralType`, `StringLiteralType`, and string-pattern unions
- * share the exact specialization key of `String` even before type erasure.
+ * The specialization key of the standard library's `String` class,
+ * and of every string literal type, template literal type and union of
+ * them: `'read'`, `'String'` and `` `/${String}` `` all have the key
+ * `String`, and none has its own text in its key. A value of such a
+ * type is a `String`, and `Box<'read'>` is the specialization
+ * `Box<String>`.
+ *
+ * The key has no id in it, as the key of every other class has, so
+ * that a literal type can be keyed without a String class at hand. A
+ * class named `String` in another library has a key with an id, as any
+ * class has.
  */
-var stringClassSpecKey = '';
+let stringClassKey = 'String';
 
-export function setStringClassSpecializationKey(ct: ClassType): void {
-  stringClassSpecKey = getTypeKeyForSpecialization(ct);
-}
-
+/**
+ * A type's specialization key. It depends on the type alone, so it is
+ * computed once and kept on the type, whenever it is first asked for.
+ */
 export function getTypeKeyForSpecialization(t: Type): String {
   if (t is StringLiteralType || t is TemplateLiteralType) {
-    return if (stringClassSpecKey.length > 0) stringClassSpecKey else 'string';
+    return stringClassKey;
   }
   let cached = t.specializationKeyCache;
   if (cached != null) {
@@ -409,9 +418,7 @@ export function getTypeKeyForSpecialization(t: Type): String {
     t.specializationKeyCache = recursiveAliasKey(t);
   }
   let key = getTypeKeyForSpecializationRaw(t);
-  if (stringClassSpecKey.length > 0) {
-    t.specializationKeyCache = key;
-  }
+  t.specializationKeyCache = key;
   countTypeKey(key);
   return key;
 }
@@ -460,7 +467,9 @@ function getTypeKeyForSpecializationRaw(type: Type): String {
     case VoidType: "void"
     case ClassType as ct: {
       let symId = (ct.genericSource ?? ct).symbolId;
-      let base = if (symId != noSymbolId) {
+      let base = if (isWellKnown(WellKnown.StringClass, ct.name, ct.sourcePath)) {
+        stringClassKey
+      } else if (symId != noSymbolId) {
         ct.name + symbolIdPart(symId as i32)
       } else {
         let baseId = if (ct.genericSource != null) (ct.genericSource as ClassType).id else ct.id;
@@ -575,8 +584,7 @@ function getTypeKeyForSpecializationRaw(type: Type): String {
     case AnyRefType: "anyref"
     case EqRefType: "eqref"
     case ExternRefType: "externref"
-    case StringLiteralType | TemplateLiteralType:
-      if (stringClassSpecKey.length > 0) stringClassSpecKey else "string"
+    case StringLiteralType | TemplateLiteralType: stringClassKey
     case NumLiteralType: "number"
     case ThisType: "this"
     case _: "unknown"
