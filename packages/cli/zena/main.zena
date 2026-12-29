@@ -27,7 +27,9 @@ import { benchCommand } from './bench-run.zena';
 import { CliBuildStepRunner } from './build-run.zena';
 import { checkCommand } from './check.zena';
 import {
-  CompileFailure, CompileRequest, compileBatch, compileTo, readDispatch, readHostRefinements
+  CompileFailure, CompileRequest, cleanOpenZirDiskCache, compileBatch,
+  compileTo, readDispatch, readHostRefinements, statOpenZirDiskCache,
+  zirCacheDir,
 } from './compile.zena';
 import { Options, repoRelative, resolveUserPath, userCwd } from './env.zena';
 import { runCommand } from './run.zena';
@@ -341,11 +343,39 @@ function describe() {
         help: 'Compile a .wasm to machine code ahead of its first run',
         options: {'help' => help},
       },
+      'cache' => {
+        help: 'Inspect or clean the local .zir build cache (info | clean)',
+        options: {'help' => help},
+      },
       // The commands about packages, which come up less often than building
       // and testing, under one noun: `zena pkg add`.
       'pkg' => describePkg(help),
     },
   });
+}
+
+function bytesToKiB(bytes: i64) {
+  return if (bytes <= (0 as i64)) 0 as i64 else (bytes + (1023 as i64)) >> (10 as i64);
+}
+
+async function cacheCommand(args: ParsedArgs): Future<i32> {
+  let action = if (args.rest.length > 0) args.rest[0] else 'info';
+  let dir = await zirCacheDir();
+  if (action == 'info') {
+    let (count, bytes) = await statOpenZirDiskCache(dir);
+    let kib = bytesToKiB(bytes);
+    console.log(`ZIR cache: ${dir}`);
+    console.log(`  files: ${count} (${kib} KiB)`);
+    return 0;
+  }
+  if (action == 'clean') {
+    let (removed, freed) = await cleanOpenZirDiskCache(dir);
+    let kib = bytesToKiB(freed);
+    console.log(`Cleaned ${removed} file(s) (${kib} KiB) from ${dir}`);
+    return 0;
+  }
+  console.error(`Error: unknown cache subcommand '${action}' (expected 'info' or 'clean')`);
+  return 2;
 }
 
 export async function main(): Future<i32> {
@@ -449,6 +479,9 @@ async function dispatch(
   }
   if (name == 'precompile') {
     return precompile(sub, options);
+  }
+  if (name == 'cache') {
+    return await cacheCommand(sub);
   }
   console.error('Error: no such command: ' + name);
   return 2;
