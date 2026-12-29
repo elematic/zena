@@ -295,9 +295,12 @@ analysis (`open-value-analysis.zena`), direct Open-ZIR verification
 (`packages/verifier`, `zena check --verify`, `zena build --verify`, retiring
 `verification.zena`, `open-world.zena` stand-ins, `client-edge.zena`, and
 `ClassFlow`), argument/result explosion on Open ZIR summaries (`explode.zena`),
-exhaustive binary `.zir` module-bundle serialization (`open-codec.zena`), and
-the per-file `.zir` disk cache (`open-disk-cache.zena`, wired into
-`compile-file.zena` and `packages/cli`) have shipped.
+exhaustive binary `.zir` module-bundle serialization (`open-codec.zena`,
+cross-build portable source-span keys, structural/canonical nominal types, and
+cross-module symbol remapping), and the per-file `.zir` disk cache with warm
+body-check skipping, bounded LRU eviction, and `zena cache info|clean`
+(`open-disk-cache.zena`, wired into `compiler.zena`, `compile-file.zena`, and
+`packages/cli`) have shipped.
 
 ## Open questions
 

@@ -15,7 +15,7 @@ import { console } from 'zena:console';
 import { i32ToString } from 'zena:core';
 import { getEnv } from 'zena:cli';
 import {
-  exists, isDirectory, listDir, mkdir, readFileBytes, rename, unlink,
+  exists, isDirectory, listDir, mkdir, readFileBytes, rename, stat, unlink,
   writeFileBytes,
 } from 'zena:fs';
 import { ProgramCheckResult } from '../../compiler.zena';
@@ -32,6 +32,138 @@ import {
 } from './open-codec.zena';
 
 var tmpCounter = 0;
+
+/** Default upper bounds for automatic `.zir` cache eviction. */
+let MAX_ZIR_CACHE_FILES: i32 = 1024;
+let MAX_ZIR_CACHE_BYTES = (256 * 1024 * 1024) as i64;
+
+final class ZirCacheEntry {
+  path: String;
+  size: i64;
+  modified: i64;
+  new(this.path, this.size, this.modified);
+}
+
+/**
+ * Reports `(fileCount, totalBytes)` for `.zir` artifacts currently stored in
+ * `cacheDir`. Returns `(0, 0)` if `cacheDir` does not exist.
+ */
+export async function statOpenZirDiskCache(cacheDir: String): Future<(i32, i64)> {
+  if (cacheDir == '') { return (0, 0 as i64); }
+  try {
+    if (!(await isDirectory(cacheDir))) { return (0, 0 as i64); }
+    var count = 0;
+    var total = 0 as i64;
+    for (let entry in await listDir(cacheDir)) {
+      if (entry.name.endsWith('.zir')) {
+        try {
+          let st = await stat(`${cacheDir}/${entry.name}`);
+          count += 1;
+          total += st.size;
+        } catch (e) {}
+      }
+    }
+    return (count, total);
+  } catch (e) {
+    return (0, 0 as i64);
+  }
+}
+
+/**
+ * Removes all `.zir` and `.tmp` files from `cacheDir`, returning
+ * `(removedFiles, freedBytes)`.
+ */
+export async function cleanOpenZirDiskCache(cacheDir: String): Future<(i32, i64)> {
+  if (cacheDir == '') { return (0, 0 as i64); }
+  try {
+    if (!(await isDirectory(cacheDir))) { return (0, 0 as i64); }
+    var removed = 0;
+    var freed = 0 as i64;
+    for (let entry in await listDir(cacheDir)) {
+      let name = entry.name;
+      if (name.endsWith('.zir') || name.endsWith('.tmp')) {
+        let p = `${cacheDir}/${name}`;
+        try {
+          let st = await stat(p);
+          await unlink(p);
+          removed += 1;
+          freed += st.size;
+        } catch (e) {}
+      }
+    }
+    return (removed, freed);
+  } catch (e) {
+    return (0, 0 as i64);
+  }
+}
+
+/**
+ * Evicts the oldest `.zir` files when `cacheDir` exceeds `MAX_ZIR_CACHE_FILES`
+ * or `MAX_ZIR_CACHE_BYTES`, down to 75% of both caps.
+ */
+async function pruneOpenZirDiskCache(cacheDir: String): Future<void> {
+  try {
+    let rawEntries = await listDir(cacheDir);
+    if (rawEntries.length <= MAX_ZIR_CACHE_FILES) {
+      // Quick check: only stat all files when over file cap or every ~64 files.
+      var totalSize = 0 as i64;
+      let items = new Array<ZirCacheEntry>();
+      for (let entry in rawEntries) {
+        if (!entry.name.endsWith('.zir')) { continue; }
+        let p = `${cacheDir}/${entry.name}`;
+        try {
+          let st = await stat(p);
+          totalSize += st.size;
+          items.push(new ZirCacheEntry(p, st.size, st.modified));
+        } catch (e) {}
+      }
+      if (totalSize <= MAX_ZIR_CACHE_BYTES) {
+        return;
+      }
+      await evictOldestZir(items, totalSize);
+      return;
+    }
+    var totalSize = 0 as i64;
+    let items = new Array<ZirCacheEntry>();
+    for (let entry in rawEntries) {
+      if (!entry.name.endsWith('.zir')) { continue; }
+      let p = `${cacheDir}/${entry.name}`;
+      try {
+        let st = await stat(p);
+        totalSize += st.size;
+        items.push(new ZirCacheEntry(p, st.size, st.modified));
+      } catch (e) {}
+    }
+    await evictOldestZir(items, totalSize);
+  } catch (e) {}
+}
+
+async function evictOldestZir(items: GrowableArray<ZirCacheEntry>, initialBytes: i64): Future<void> {
+  // Insertion sort by `modified` ascending (oldest first).
+  for (var i = 1; i < items.length; i += 1) {
+    let cur = items[i];
+    var j = i - 1;
+    while (j >= 0 && items[j].modified > cur.modified) {
+      items[j + 1] = items[j];
+      j -= 1;
+    }
+    items[j + 1] = cur;
+  }
+  let targetFiles = (MAX_ZIR_CACHE_FILES * 3) / 4;
+  let targetBytes = (MAX_ZIR_CACHE_BYTES * (3 as i64)) / (4 as i64);
+  var remainingFiles = items.length;
+  var remainingBytes = initialBytes;
+  for (let item in items) {
+    if (remainingFiles <= targetFiles && remainingBytes <= targetBytes) {
+      break;
+    }
+    try {
+      await unlink(item.path);
+      remainingFiles -= 1;
+      remainingBytes -= item.size;
+    } catch (e) {}
+  }
+}
 
 /**
  * Lists all `.zir` cache keys currently present in `cacheDir` via a single
@@ -245,6 +377,7 @@ export async function saveOpenZirDiskCache(
     return;
   }
   var dirCreated = false;
+  var savedCount = 0;
   var resolver = state.resolver;
   for (let u in program.units) {
     let unitPath = u.ast.path;
@@ -292,8 +425,12 @@ export async function saveOpenZirDiskCache(
     try {
       await writeFileBytes(tmpPath, encoded as FixedArray<u8>);
       await rename(tmpPath, finalPath);
+      savedCount += 1;
     } catch (e) {
       try { await unlink(tmpPath); } catch (e2) {}
     }
+  }
+  if (savedCount > 0) {
+    await pruneOpenZirDiskCache(state.cacheDir);
   }
 }
