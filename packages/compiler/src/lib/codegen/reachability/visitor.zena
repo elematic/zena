@@ -3345,6 +3345,167 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
   /** Diagnostic reason recorded when `tryDriveFromOpenSummary` returns false. */
   var lastOpenSummaryMissReason = '';
 
+  #isSummarySelfSufficient(s: OpenBodySummary): boolean {
+    return s.closures.length == 0 &&
+        s.uiTemplates.length == 0 &&
+        s.intrinsics.length == 0 &&
+        s.funcAdapts.length == 0 &&
+        s.sendableFunctions.length == 0 &&
+        s.taggedTemplates.length == 0 &&
+        s.clauses.length == 0 &&
+        !s.hasAwait && !s.hasYield;
+  }
+
+  #resolveOpenOwner(
+    root: Node,
+    model: SemanticModel,
+    classType: ClassType | null,
+    declaringType: ClassType | null,
+  ): (ClassType | null, ClassType | null) {
+    var openCt = classType;
+    while (openCt != null && openCt.genericSource != null) {
+      openCt = openCt.genericSource;
+    }
+    let openDecl: ClassType | null = if (declaringType != null && declaringType !== classType) {
+      declaringType.canonical()
+    } else {
+      null
+    };
+    if (openDecl == null && (root is MethodDefinition || root is AccessorDeclaration ||
+        root is SetterInfo || root is FieldDefinition)) {
+      let memberNode = if (root is SetterInfo) (model.getParent(root as Node) ?? root as Node) else root as Node;
+      let ownerModel = model.index?.ownerOfNode(memberNode.id) ?? model;
+      let parentDecl = ownerModel.getParent(memberNode);
+      if (parentDecl is ClassDeclaration) {
+        let rawParentT = this.pass.getClassDeclType(parentDecl as Node, ownerModel);
+        if (rawParentT != null) {
+          openCt = rawParentT.canonical();
+        }
+      }
+    }
+    return (openCt, openDecl);
+  }
+
+  hasSelfSufficientOpenCache(
+    root: Node,
+    model: SemanticModel,
+    classType: ClassType | null,
+    declaringType: ClassType | null = null,
+  ): boolean {
+    if (declaringType != null && declaringType !== classType) {
+      return false;
+    }
+    let (openCt, openDecl) = this.#resolveOpenOwner(root, model, classType, declaringType);
+    if (!isModelLocalOpenKey(model, openCt, openDecl)) {
+      return false;
+    }
+    let cache = openCacheOf(model);
+    if (cache.bodies.size == 0) {
+      return false;
+    }
+    let dbg = this.pass.wasm.debugContracts;
+    let checkKey = (key: String) => {
+      if (!cache.bodies.has(key)) { return false; }
+      let sum = cache.getSummary(openSummaryKey(key, false, dbg));
+      return sum != null && this.#isSummarySelfSufficient(sum);
+    };
+    if (root is FunctionExpression) {
+      let parent = model.getParent(root);
+      let isTopLevelFn = classType == null && parent != null &&
+          (parent is FunctionDeclaration || parent is VariableDeclaration) &&
+          model.getParent(parent) is Module;
+      if (!isTopLevelFn) { return false; }
+      return checkKey(openFnKey(root.id as i32));
+    }
+    if (root is VariableDeclaration) {
+      return checkKey(openGlobalInitKey(root.id as i32));
+    }
+    if (root is FieldDefinition) {
+      if (root.value == null) { return true; }
+      let fieldCt = if (root.isStatic) null else openCt;
+      return checkKey(openFieldInitKey(root.id as i32, root.isStatic, fieldCt, null));
+    }
+    if (root is MethodDefinition && openCt != null) {
+      if (root.body == null) { return false; }
+      let methName = if (root.name is Identifier) (root.name as Identifier).name else '<method>';
+      let isCtor = root.isConstructor || methName == '<constructor>';
+      if (isCtor) {
+        if (!checkKey(openCtorKey(root.id as i32, 0, openCt))) {
+          return false;
+        }
+        return cache.bodies.has(openCtorKey(root.id as i32, 1, openCt));
+      }
+      return checkKey(openMethodKey(root.id as i32, openCt, null));
+    }
+    if (root is AccessorDeclaration && openCt != null) {
+      if (root.getter != null && !checkKey(openAccessorKey(root.id as i32, root.isStatic, openCt, null))) {
+        return false;
+      }
+      if (root.setter != null && !checkKey(openAccessorKey((root.setter as Node).id as i32, root.isStatic, openCt, null))) {
+        return false;
+      }
+      return root.getter != null || root.setter != null;
+    }
+    return false;
+  }
+
+  hasCachedOpenBodyForFunc(
+    node: Node,
+    model: SemanticModel,
+    classType: ClassType | null,
+    declaringType: ClassType | null,
+    methodName: String | null,
+  ): boolean {
+    if (declaringType != null && declaringType !== classType) {
+      return false;
+    }
+    let (openCt, openDecl) = this.#resolveOpenOwner(node, model, classType, declaringType);
+    if (!isModelLocalOpenKey(model, openCt, openDecl)) {
+      return false;
+    }
+    let cache = openCacheOf(model);
+    if (cache.bodies.size == 0) {
+      return false;
+    }
+    if (node is FunctionExpression) {
+      let parent = model.getParent(node);
+      let isTopLevelFn = classType == null && parent != null &&
+          (parent is FunctionDeclaration || parent is VariableDeclaration) &&
+          model.getParent(parent) is Module;
+      if (isTopLevelFn) {
+        return cache.bodies.has(openFnKey(node.id as i32));
+      }
+      return false;
+    }
+    if (node is MethodDefinition && openCt != null) {
+      let isCtorInit = methodName != null &&
+          (methodName == '<ctor-init>' || methodName.startsWith('<ctor-init>.'));
+      if (isCtorInit) {
+        return cache.bodies.has(openCtorKey(node.id as i32, 1, openCt));
+      }
+      let isCtor = node.isConstructor ||
+          (methodName != null && (methodName == '<constructor>' || methodName.startsWith('<constructor>.')));
+      if (isCtor) {
+        return cache.bodies.has(openCtorKey(node.id as i32, 0, openCt));
+      }
+      return cache.bodies.has(openMethodKey(node.id as i32, openCt, null));
+    }
+    if (node is AccessorDeclaration && openCt != null) {
+      let isSetter = methodName != null && methodName.startsWith('set#');
+      if (isSetter) {
+        if (node.setter == null) { return false; }
+        return cache.bodies.has(openAccessorKey((node.setter as Node).id as i32, node.isStatic, openCt, null));
+      }
+      return cache.bodies.has(openAccessorKey(node.id as i32, node.isStatic, openCt, null));
+    }
+    if (node is SetterInfo && openCt != null) {
+      let parentAcc = model.getParent(node);
+      let isStatic = if (parentAcc is AccessorDeclaration) parentAcc.isStatic else false;
+      return cache.bodies.has(openAccessorKey(node.id as i32, isStatic, openCt, null));
+    }
+    return false;
+  }
+
   #getOrBuildOpenSummary(
     model: SemanticModel,
     modelLocal: boolean,

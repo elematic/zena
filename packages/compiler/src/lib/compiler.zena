@@ -40,6 +40,10 @@ import {
 } from './ast.zena';
 import { parse } from './parser.zena';
 import { checkModule, beginModule, finishModule, ModuleCheck, CheckResult, SharedCheckerState } from './checker.zena';
+import {
+  OPEN_ZIR_FORMAT_VERSION, computeOpenZirCacheKey, computeSingleUnitExportHash,
+  computeTransitiveDepInterfaceHash, fnv1aHex,
+} from './codegen/ir/open-codec.zena';
 import { walk } from './visitor.zena';
 import { Diagnostic, DiagnosticCode, DiagnosticSeverity, SourceSpan, spanOf } from './diagnostics.zena';
 import {
@@ -1747,7 +1751,9 @@ function checkPurityObligations(
  */
 export function checkCompilation(
   result: CompilationResult,
-  carried: ProgramCheckResult | null = null
+  carried: ProgramCheckResult | null = null,
+  zirCacheKeys: HashSet<String> | null = null,
+  zirCompilerVersion: String = ''
 ): ProgramCheckResult {
   return checkFiles({
     files: result.files,
@@ -1756,7 +1762,7 @@ export function checkCompilation(
     compilerOptions: result.compilerOptions,
     roots: growable<String>([result.entry.path]),
     localDirectory: null,
-  }, carried);
+  }, carried, zirCacheKeys, zirCompilerVersion);
 }
 
 /**
@@ -1802,7 +1808,9 @@ type FilesToCheck = {
 
 function checkFiles(
   result: FilesToCheck,
-  carried: ProgramCheckResult | null
+  carried: ProgramCheckResult | null,
+  zirCacheKeys: HashSet<String> | null = null,
+  zirCompilerVersion: String = ''
 ): ProgramCheckResult {
   let settings = {
     target: result.target,
@@ -1921,8 +1929,34 @@ function checkFiles(
       }
     }
   }
+  // Pre-index direct imports per file so we can compute transitive dependency
+  // interface hashes synchronously for warm `.zir` local-file body deferral.
+  let fileImports = new HashMap<String, GrowableArray<String>>();
+  let unitExportHashes = new HashMap<String, String>();
+  if (zirCacheKeys != null) {
+    for (let f in result.files) {
+      let depList = new Array<String>();
+      for (let {value as depPath} in f.imports) {
+        depList.push(depPath);
+      }
+      fileImports[f.path] = depList;
+    }
+  }
   let defersBodies = (path: String) =>
       !checkAllBodies && !localPaths.has(path);
+  let defersBodiesForFile = (file: SourceFile, inCycleNow: boolean) => {
+    if (checkAllBodies) { return false; }
+    if (!localPaths.has(file.path)) { return true; }
+    if (zirCacheKeys != null && !inCycleNow) {
+      let sHash = fnv1aHex(file.source);
+      let dHash = computeTransitiveDepInterfaceHash(file.path, fileImports, unitExportHashes);
+      let cKey = computeOpenZirCacheKey(sHash, dHash, zirCompilerVersion, OPEN_ZIR_FORMAT_VERSION);
+      if (zirCacheKeys.has(cKey)) {
+        return true;
+      }
+    }
+    return false;
+  };
 
   let tCheck = performance.start("check");
 
@@ -2059,6 +2093,9 @@ function checkFiles(
       let sr = scopeResult;
       let newSig = computeExportSignature(sr.exports, sr.rootScope, checkResult.model);
       allSignatures[file.path] = newSig;
+      if (zirCacheKeys != null) {
+        unitExportHashes[file.path] = computeSingleUnitExportHash(newSig);
+      }
 
       // If the signature changed, invalidate dependents that import
       // affected names. A dependent is only invalidated if at least one
@@ -2124,6 +2161,9 @@ function checkFiles(
         allAsts[file.path] = file.ast;
         if (prior.exportSignatures.has(file.path)) {
           allSignatures[file.path] = prior.exportSignatures[file.path];
+          if (zirCacheKeys != null) {
+            unitExportHashes[file.path] = computeSingleUnitExportHash(prior.exportSignatures[file.path]);
+          }
         }
         // Counted, not timed: how many files a warm compiler carried
         // forward is what says whether the incremental path is working.
@@ -2147,7 +2187,7 @@ function checkFiles(
       // exports, each of which times itself, so timing it here as well
       // would report the same milliseconds twice.
       performance.add("check-whole-files", 0.0);
-      recordChecked(file, checkFile(file, allResults, result.files, emitLocations, sharedState, warnUnnecessaryCasts, recheckPaths, defersBodies(file.path)));
+      recordChecked(file, checkFile(file, allResults, result.files, emitLocations, sharedState, warnUnnecessaryCasts, recheckPaths, defersBodiesForFile(file, false)));
     }
 
     // The last member of a cycle has registered. Every canonical type
