@@ -69,6 +69,7 @@ import {
 } from 'zena-lang:verifier';
 import {
   CompileFailure, CompileRequest, compileFileOptions, compileTo, ensureDir, packageCacheDir,
+  zirCacheDir, zirCompilerVersion,
 } from './compile.zena';
 import {
   Options, envSet, repoRelative, resolveUserPath, stdlibDir, userCwd, workspaceRoot,
@@ -160,6 +161,7 @@ export async function verifyCommand(args: ParsedArgs, options: Options): Future<
     return 1;
   }
   let program = check.program();
+  await session.loadZirCache(program, check.checked);
   let openProgram = collectOpenProgramUnits(program, files, true);
   // Code outside the named files can call what they export.
   verifier.boundary = new Boundary(program, check.libraries);
@@ -220,6 +222,7 @@ async function verifyPackage(target: String, flags: VerifyFlags): Future<i32> {
     return 1;
   }
   let program = checks[0].program();
+  await session.loadZirCache(program, checks[0].checked);
   let openProgram = collectReachableOpenProgramFrom(program, checks[0].libraries, true, true);
   let pkgCache = await packageCacheDir();
   if (!effectiveFlags.replay) {
@@ -906,6 +909,8 @@ async function openSession(target: String): Future<CompileSession | null> {
     packageCache: await packageCacheDir(),
     target,
     warnUnnecessaryCasts: envSet('ZENA_WARN_UNNECESSARY_CASTS'),
+    zirCacheDir: if (getEnv('ZENA_ZIR_CACHE') == '0') '' else await zirCacheDir(),
+    zirCompilerVersion: await zirCompilerVersion(),
   });
 }
 

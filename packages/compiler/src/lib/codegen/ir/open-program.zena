@@ -633,14 +633,6 @@ export final class OpenProgram {
       return null;
     }
     let node = fn.node as Node;
-    let deferred = fn.model.deferredBodies;
-    if (deferred != null) {
-      deferred.checkBodyOfNode(node.id as i32);
-      let parent = fn.model.getParent(node);
-      if (parent != null) {
-        deferred.checkBodyOfNode(parent.id as i32);
-      }
-    }
     let cache = openCacheOf(fn.model);
     let cacheKey = this.#cacheKeyFor(fn);
     let canUseModelCache = cacheKey != '' && isModelLocalOpenKey(fn.model, fn.classType, null);
@@ -650,6 +642,14 @@ export final class OpenProgram {
         fn.body = cached;
         this.bodies[fn.key] = cached;
         return cached;
+      }
+    }
+    let deferred = fn.model.deferredBodies;
+    if (deferred != null) {
+      deferred.checkBodyOfNode(node.id as i32);
+      let parent = fn.model.getParent(node);
+      if (parent != null) {
+        deferred.checkBodyOfNode(parent.id as i32);
       }
     }
 
@@ -665,6 +665,11 @@ export final class OpenProgram {
     }
     fn.lowerReason = res.reason;
     return null;
+  }
+
+  /** Exposes the canonical model-local `OpenZirCache` key for `fn`. */
+  cacheKeyForFunction(fn: OpenFunction): String {
+    return this.#cacheKeyFor(fn);
   }
 
   #cacheKeyFor(fn: OpenFunction): String {
@@ -1691,6 +1696,37 @@ export function collectOpenProgramUnits(
     }
   }
   return openProg;
+}
+
+/**
+ * Eagerly lowers every declaration in `targetPaths` into each unit's
+ * `OpenZirCache` (both `OpenBody` and release/debug `OpenBodySummary`s)
+ * without running reachability or emitting Wasm. Used to populate per-file
+ * `.zir` bundles ahead of downstream builds and tests (`zena check --emit-zir`,
+ * Zebra `"type": "zena:package"`).
+ */
+export function warmOpenZirUnits(
+  program: Program,
+  targetPaths: GrowableArray<String>,
+): void {
+  let openProg = collectOpenProgramUnits(program, targetPaths, false);
+  for (let fn in openProg.functions) {
+    let body = openProg.ensureLowered(fn);
+    if (body == null) { continue; }
+    let cacheKey = openProg.cacheKeyForFunction(fn);
+    if (cacheKey == '' || !isModelLocalOpenKey(fn.model, fn.classType, null)) {
+      continue;
+    }
+    let cache = openCacheOf(fn.model);
+    let relKey = openSummaryKey(cacheKey, false, false);
+    if (cache.getSummary(relKey) == null) {
+      cache.putSummary(relKey, summarizeOpenBody(body, false, false));
+    }
+    let dbgKey = openSummaryKey(cacheKey, false, true);
+    if (cache.getSummary(dbgKey) == null) {
+      cache.putSummary(dbgKey, summarizeOpenBody(body, false, true));
+    }
+  }
 }
 
 /**

@@ -42,6 +42,7 @@ import { ProvedChecks } from './codegen/ir/ir.zena';
 import {
   OpenZirDiskState, listOpenZirCacheKeys, loadOpenZirDiskCache, saveOpenZirDiskCache
 } from './codegen/ir/open-disk-cache.zena';
+import { warmOpenZirUnits } from './codegen/ir/open-program.zena';
 import { makeImportEncoder } from './codegen/wit-imports.zena';
 import {
   isWitModulePath, synthesizeWitModule, synthesizeExportWrapper,
@@ -924,12 +925,7 @@ export final class CompileSession {
     }
     this.#sources = sources;
 
-    let useZirDiskCache = zirCacheDir != "" && getEnv("ZENA_ZIR_CACHE") != "0";
-    let zirKeys = if (useZirDiskCache) {
-      await listOpenZirCacheKeys(zirCacheDir)
-    } else {
-      null
-    };
+    let zirKeys = await this.#zirCacheKeys();
     let checkResults = checkCompilation(
       compResult, this.#previous, zirKeys, zirCompilerVersion,
     );
@@ -1017,18 +1013,70 @@ export final class CompileSession {
     return false;
   }
 
+  async #zirCacheKeys(): Future<HashSet<String> | null> {
+    let {zirCacheDir = ""} = this.#options;
+    if (zirCacheDir == "" || getEnv("ZENA_ZIR_CACHE") == "0") {
+      return null;
+    }
+    return await listOpenZirCacheKeys(zirCacheDir);
+  }
+
+  /**
+   * Loads cached `.zir` bundles for `program` into each unit's `OpenZirCache`
+   * when `zirCacheDir` is configured. Returns the disk-cache state to pass to
+   * `saveZirCache`, or null when `.zir` caching is disabled.
+   */
+  async loadZirCache(
+    program: Program,
+    checked: ProgramCheckResult,
+  ): Future<OpenZirDiskState | null> {
+    let {zirCacheDir = "", zirCompilerVersion = ""} = this.#options;
+    if (zirCacheDir == "" || getEnv("ZENA_ZIR_CACHE") == "0") {
+      return null;
+    }
+    return await loadOpenZirDiskCache(
+      program, checked, zirCacheDir, zirCompilerVersion,
+    );
+  }
+
+  /** Flushes newly lowered `.zir` bundles for `program` to disk. */
+  async saveZirCache(
+    program: Program,
+    state: OpenZirDiskState | null,
+  ): Future<void> {
+    if (state != null) {
+      await saveOpenZirDiskCache(program, state);
+    }
+  }
+
+  /**
+   * Lowers every declaration in `targetPaths` of `check` to Open ZIR and
+   * saves any new `.zir` bundles to disk without running reachability or
+   * emitting WebAssembly.
+   */
+  async warmOpenZir(
+    check: LibraryCheck,
+    targetPaths: GrowableArray<String>,
+  ): Future<void> {
+    let program = check.program();
+    let zirState = await this.loadZirCache(program, check.checked);
+    warmOpenZirUnits(program, targetPaths);
+    await this.saveZirCache(program, zirState);
+  }
+
   /**
    * Type-checks `libraries` and returns the checked `LibraryCheck` (for
    * callers that also inspect `spec` clauses without re-checking), or
    * null after printing diagnostics.
    */
   async checkLibrariesProgram(libraries: GrowableArray<String>): Future<LibraryCheck | null> {
-    let {time = false} = this.#options;
+    let {time = false, zirCompilerVersion = ""} = this.#options;
     let target = this.#options.target ?? defaultTarget;
     let compiler = this.#begin("");
     try {
       let compilation = await compiler.compileLibraries({libraries, target});
-      let checked = checkLibraryCompilation(compilation);
+      let zirKeys = await this.#zirCacheKeys();
+      let checked = checkLibraryCompilation(compilation, null, zirKeys, zirCompilerVersion);
       if (this.#printDiagnostics(checked.diagnostics)) {
         return null;
       }
@@ -1064,10 +1112,13 @@ export final class CompileSession {
    */
   async checkPackagePrograms(packageName: String,
       targets: GrowableArray<String>): Future<GrowableArray<LibraryCheck> | null> {
-    let {time = false} = this.#options;
+    let {time = false, zirCompilerVersion = ""} = this.#options;
     let compiler = this.#begin("");
     try {
-      let checks = await compiler.checkPackage({package: packageName, targets});
+      let zirKeys = await this.#zirCacheKeys();
+      let checks = await compiler.checkPackage(
+        {package: packageName, targets}, zirKeys, zirCompilerVersion,
+      );
       var failed = false;
       for (let check in checks) {
         if (this.#printDiagnostics(check.checked.diagnostics)) {
