@@ -1,11 +1,40 @@
 import { suite, test, TestContext } from 'zena:test';
 import { equal, isTrue, isFalse } from 'zena:assert';
-import { typeContainsTypeParameter, sortStringsByLengthDescending } from '../lib/codegen/codegen-utils.zena';
+import {
+  typeContainsTypeParameter, sortStringsByLengthDescending, getTypeKeyForSpecialization,
+} from '../lib/codegen/codegen-utils.zena';
 import { noSymbolId } from '../lib/scope/symbol.zena';
 import {
-  Type, I32Type, ClassType, InterfaceType, TypeAliasType, MixinType, TypeParameterType, TypeId
+  Type, I32Type, BooleanType, ClassType, InterfaceType, TypeAliasType, MixinType,
+  TypeParameterType, TypeId, RecordType, TupleType, InlineTupleType, UnionType,
+  FunctionType,
 } from '../lib/types.zena';
 import { growable } from 'zena:core';
+
+/** A record type with the fields `fields`, none of them optional. */
+function recordOf(fields: Array<{name: String, type: Type}>): Type {
+  let properties = new HashMap<String, Type>();
+  for (let {name, type} in fields) {
+    properties[name] = type;
+  }
+  return new RecordType(properties, null, null, false);
+}
+
+function tupleOf(elements: FixedArray<Type>): Type {
+  return new TupleType(growable(elements), null, 0);
+}
+
+function inlineTupleOf(elements: FixedArray<Type>): Type {
+  return new InlineTupleType(growable(elements));
+}
+
+function unionOf(members: FixedArray<Type>): Type {
+  return new UnionType(growable(members));
+}
+
+function functionOf(parameters: FixedArray<Type>, result: Type): Type {
+  return new FunctionType(growable(parameters), result);
+}
 
 export let tests = suite('codegen-utils: typeContainsTypeParameter', () => {
   test('primitive types do not contain type parameters', (ctx) => {
@@ -171,6 +200,66 @@ export let tests = suite('codegen-utils: typeContainsTypeParameter', () => {
     isTrue(arr[3].length == 2);
     // Elements of length 1 should come last
     isTrue(arr[4].length == 1);
+  });
+
+  // A specialization key is what tells `Box<A>` from `Box<B>`, so two
+  // types that are not the same type must not have the same key. Each
+  // pair below had one key when a key joined its parts with `_` alone.
+  test('a field name with an underscore does not spell another record', (ctx) => {
+    let i32 = new I32Type() as Type;
+    let twoFields = recordOf([{name: 'a', type: i32}, {name: 'b', type: i32}]);
+    let oneField = recordOf([{name: 'a_i32_b', type: i32}]);
+    isTrue(getTypeKeyForSpecialization(twoFields) != getTypeKeyForSpecialization(oneField));
+  });
+
+  test('a field name does not spell a tuple in a field', (ctx) => {
+    let i32 = new I32Type() as Type;
+    let boolean = new BooleanType() as Type;
+    let tupleField = recordOf([{name: 'a', type: tupleOf([i32, boolean])}]);
+    let namedLikeIt = recordOf([{name: 'a_tup_i32', type: boolean}]);
+    isTrue(getTypeKeyForSpecialization(tupleField) != getTypeKeyForSpecialization(namedLikeIt));
+  });
+
+  test('a tuple in a tuple ends where it ends', (ctx) => {
+    let i32 = new I32Type() as Type;
+    let pairFirst = tupleOf([tupleOf([i32, i32]), i32, i32]);
+    let tripleFirst = tupleOf([tupleOf([i32, i32, i32]), i32]);
+    isTrue(getTypeKeyForSpecialization(pairFirst) != getTypeKeyForSpecialization(tripleFirst));
+    let inlinePairFirst = inlineTupleOf([tupleOf([i32, i32]), i32, i32]);
+    let inlineTripleFirst = inlineTupleOf([tupleOf([i32, i32, i32]), i32]);
+    isTrue(getTypeKeyForSpecialization(inlinePairFirst) !=
+        getTypeKeyForSpecialization(inlineTripleFirst));
+  });
+
+  test('a union in a tuple ends where it ends', (ctx) => {
+    let first = new ClassType(11 as TypeId, noSymbolId, "First") as Type;
+    let second = new ClassType(12 as TypeId, noSymbolId, "Second") as Type;
+    let third = new ClassType(13 as TypeId, noSymbolId, "Third") as Type;
+    let i32 = new I32Type() as Type;
+    let unionOfTwo = tupleOf([unionOf([first, second]), third, i32]);
+    let unionOfThree = tupleOf([unionOf([first, second, third]), i32]);
+    isTrue(getTypeKeyForSpecialization(unionOfTwo) != getTypeKeyForSpecialization(unionOfThree));
+  });
+
+  test('a function type ends where it ends', (ctx) => {
+    let i32 = new I32Type() as Type;
+    let boolean = new BooleanType() as Type;
+    // A tuple of a function and a boolean, and a tuple of one function
+    // with two parameters: both were `tup_func_i32_i32_bool`.
+    let functionThenBoolean = tupleOf([functionOf([i32], i32), boolean]);
+    let functionAlone = tupleOf([functionOf([i32, i32], boolean)]);
+    isTrue(getTypeKeyForSpecialization(functionThenBoolean) !=
+        getTypeKeyForSpecialization(functionAlone));
+  });
+
+  test('a record key lists its fields in the order of their names', (ctx) => {
+    let i32 = new I32Type() as Type;
+    let boolean = new BooleanType() as Type;
+    let written = recordOf([{name: 'b', type: boolean}, {name: 'a', type: i32}]);
+    equal(getTypeKeyForSpecialization(written), 'rec{a:i32,b:bool}');
+    equal(getTypeKeyForSpecialization(tupleOf([i32, boolean])), 'tup(i32,bool)');
+    equal(getTypeKeyForSpecialization(inlineTupleOf([i32, boolean])), 'itup(i32,bool)');
+    equal(getTypeKeyForSpecialization(functionOf([i32], boolean)), 'fn(i32)=>bool');
   });
 });
 

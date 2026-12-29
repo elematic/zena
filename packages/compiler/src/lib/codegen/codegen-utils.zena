@@ -416,6 +416,31 @@ export function getTypeKeyForSpecialization(t: Type): String {
   return key;
 }
 
+/** The specialization keys of `types`, with `,` between them. */
+function specializationKeyList(types: Array<Type>) {
+  let keys = new Array<String>.fixed(types.length, "");
+  var i = 0;
+  for (let type in types) {
+    keys[i] = getTypeKeyForSpecialization(type);
+    i += 1;
+  }
+  return joinKeys(keys);
+}
+
+/** `keys` with `,` between them. */
+function joinKeys(keys: Array<String>) {
+  if (keys.length == 0) {
+    return "";
+  }
+  let parts = new Array<String>.fixed(2 * keys.length - 1, ",");
+  var i = 0;
+  for (let key in keys) {
+    parts[2 * i] = key;
+    i += 1;
+  }
+  return String.fromParts(parts);
+}
+
 function getTypeKeyForSpecializationRaw(type: Type): String {
   return match (type) {
     case I32Type: "i32"
@@ -483,45 +508,32 @@ function getTypeKeyForSpecializationRaw(type: Type): String {
     }
     case ArrayType {elementType, elementsMutable}:
       (if (elementsMutable) "arr_" else "arrimm_") + getTypeKeyForSpecialization(elementType)
+    // A type with a list of parts writes the list in brackets, with
+    // `,` between the parts and `:` after a field's name. None of those
+    // can be in a name, so a key says where each part ends:
+    // `{a: i32, b: i32}` is `rec{a:i32,b:i32}` and `{a_i32_b: i32}` is
+    // `rec{a_i32_b:i32}`. Joined with `_` alone, both were
+    // `rec_a_i32_b_i32`, and the two were one type argument.
     case RecordType as rec: {
       let len = rec.properties.size;
-      let parts = new Array<String>.fixed(1 + 4 * len, "");
+      let parts = new Array<String>.fixed(2 + 4 * len, "");
       // An existential lowers to a fat pointer of its own.
-      parts[0] = if (rec.isExistential) "recx" else "rec";
+      parts[0] = if (rec.isExistential) "recx{" else "rec{";
       var i = 0;
       for (let key in sortedFieldNames(rec)) {
-        parts[1 + 4 * i] = "_";
+        parts[1 + 4 * i] = if (i > 0) "," else "";
         parts[2 + 4 * i] = if (rec.isOptional(key)) key + "?" else key;
-        parts[3 + 4 * i] = "_";
+        parts[3 + 4 * i] = ":";
         parts[4 + 4 * i] = getTypeKeyForSpecialization(rec.properties[key]);
         i += 1;
       }
+      parts[1 + 4 * len] = "}";
       String.fromParts(parts)
     }
-    case TupleType {elementTypes}: {
-      let parts = new Array<String>.fixed(1 + 2 * elementTypes.length, "");
-      parts[0] = "tup";
-      var i = 0;
-      while (i < elementTypes.length) {
-        parts[1 + 2 * i] = "_";
-        parts[2 + 2 * i] = getTypeKeyForSpecialization(elementTypes[i]);
-        i += 1;
-      }
-      String.fromParts(parts)
-    }
+    case TupleType {elementTypes}: `tup(${specializationKeyList(elementTypes)})`
     case InlineParamType {param}: getTypeKeyForSpecializationRaw(param)
     case InlineRecordType {record}: `inline ${getTypeKeyForSpecializationRaw(record)}`
-    case InlineTupleType {elementTypes}: {
-      let parts = new Array<String>.fixed(1 + 2 * elementTypes.length, "");
-      parts[0] = "itup";
-      var i = 0;
-      while (i < elementTypes.length) {
-        parts[1 + 2 * i] = "_";
-        parts[2 + 2 * i] = getTypeKeyForSpecialization(elementTypes[i]);
-        i += 1;
-      }
-      String.fromParts(parts)
-    }
+    case InlineTupleType {elementTypes}: `itup(${specializationKeyList(elementTypes)})`
     // A type parameter and its erasure key the SAME — a specialization
     // named with `T` still standing and one named with `T` erased are
     // the same physical shape, a top-typed slot — and both key APART
@@ -549,30 +561,11 @@ function getTypeKeyForSpecializationRaw(type: Type): String {
         // Sorted: the order a union's members are written in is not
         // part of the type (`typesEqual`).
         sortKeys(unique);
-        let parts = new Array<String>.fixed(1 + 2 * unique.length, "");
-        parts[0] = "union";
-        var i = 0;
-        while (i < unique.length) {
-          parts[1 + 2 * i] = "_";
-          parts[2 + 2 * i] = unique[i];
-          i += 1;
-        }
-        String.fromParts(parts)
+        `union(${joinKeys(unique)})`
       }
     }
-    case FunctionType as ft: {
-      let parts = new Array<String>.fixed(3 + 2 * ft.parameters.length, "");
-      parts[0] = "func";
-      var i = 0;
-      while (i < ft.parameters.length) {
-        parts[1 + 2 * i] = "_";
-        parts[2 + 2 * i] = getTypeKeyForSpecialization(ft.parameters[i]);
-        i += 1;
-      }
-      parts[1 + 2 * ft.parameters.length] = "_";
-      parts[2 + 2 * ft.parameters.length] = getTypeKeyForSpecialization(ft.returnType);
-      String.fromParts(parts)
-    }
+    case FunctionType as ft:
+      `fn(${specializationKeyList(ft.parameters)})=>${getTypeKeyForSpecialization(ft.returnType)}`
     case TypeAliasType as ta: aliasKeyForSpecialization(ta)
     case EnumType as et: getTypeKeyForSpecialization(et.backingType)
     case NeverType: "never"
