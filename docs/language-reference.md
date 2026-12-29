@@ -1528,12 +1528,14 @@ for itself.
 The rule covers a function that is sent to a worker and everything the
 function leads to: the functions it calls, the closures it creates,
 the methods of the classes that a worker can have an object of, and
-the initializers of the variables it reads. A function is sent where a
-closure or a function's name is written as the argument for a
-`SendableFunction<F>` parameter of `zena:worker`, such as the one of
-`pool.run`, or for a `FunctionId<F>` parameter, such as the one of
-`spawn`. The error is reported at that argument and names the calls
-that lead to the variable (`docs/design/sendable-functions.md`).
+the initializers of the variables it reads. The rule is checked in
+three places: where a closure or a function's name gets a `sendable`
+function type ([Sendable Function Types](#sendable-function-types)),
+where one is written as the argument for a `SendableFunction<F>`
+parameter of `zena:worker`, such as the one of `pool.run`, and where a
+function's name is written for a `FunctionId<F>` parameter, such as the
+one of `spawn`. The error is reported there and names the calls that
+lead to the variable (`docs/design/sendable-functions.md`).
 
 `local` goes after `export` and `static`, before `let` or `var`. It is
 an error on a variable inside a function and on a field that is not
@@ -1980,6 +1982,97 @@ an `i32` and not a `FunctionId` of another function type, and a program
 cannot make one from a number: every id it holds came from a function's
 name, so `functionOf` always finds a function of type `F`. `id as i32` gives
 the number, which means nothing to another build of the program.
+
+### Sendable Function Types
+
+```zena
+function hashTask(path: String): sendable () => i32 {
+  return () => path.utf8.length;
+}
+
+let work = sendable () => hashFile(path);
+```
+
+`sendable () => i32` is the type of a function that takes no arguments,
+returns an `i32`, and can be sent to another instance of the program, such
+as a worker. `sendable` is written before a function type. The compiler
+checks such a function where it is written, because there it can see which
+code the function runs and which values it captured.
+
+A function gets a `sendable` type in three places:
+
+- **An arrow function where the type is expected**: as an argument, after
+  `return`, or as the value of an annotated variable or field. The arrow in
+  `hashTask` above is one.
+- **An arrow function with `sendable` before it**, as `async` is written
+  before one. `work` above has the type `sendable () => i32` without an
+  annotation. With both words, `sendable` comes first:
+  `sendable async () => 1`.
+- **The name of a top-level function where the type is expected.**
+  `let size: sendable (path: String) => i32 = hashFile;`
+
+A value that has the type keeps it when it is passed on, stored or
+returned. A value of an ordinary function type never gets it, because its
+type does not say what the function captured:
+
+```zena
+let counting = () => count;
+let kept: sendable () => i32 = counting; // Error: 'counting' is a variable,
+                                         // and the compiler cannot tell what
+                                         // the function it holds captured.
+```
+
+Writing `sendable` before the arrow that `counting` is given makes the
+assignment compile, when the arrow passes these checks:
+
+- Each variable the arrow captures is a `let` of a
+  [Sendable](#the-sendable-interface) type. The other instance gets a copy
+  of its value. A captured `var` is an error, since an assignment in one
+  instance would not reach the other. A captured function is an error too,
+  a `sendable` one included.
+- The arrow does not use `this` and is not written in a generic function or
+  class. Both are limits of the compiler today.
+- Neither the function nor anything it calls reads or assigns a library
+  variable or `static` field whose value can change, unless the declaration
+  is [`local`](#local-variables).
+
+A `sendable` function is a function: it can be called, and it can be used
+wherever the same type without `sendable` is expected.
+
+```zena
+function twice(work: () => i32): i32 {
+  return work() + work();
+}
+
+twice(work);
+work();
+```
+
+One `sendable` type is never a subtype of another. A
+`sendable () => Dog` is not a `sendable () => Animal`, though without
+`sendable` the first type is a subtype of the second. The other instance
+finds the function by its exact type. For the same reason a function's
+name has to have exactly the type that is expected, apart from `sendable`.
+Two things are looser:
+
+- An arrow written for a `sendable () => i32` may return a value of a
+  refinement type or a literal type of `i32`, such as a string's length.
+  `sendable () => 1` has the type `sendable () => i32`.
+- The name of a generic function `same<T>(value: T): T`, written where a
+  `sendable (value: i32) => i32` is expected, stands for `same<i32>`.
+
+A program cannot test for a `sendable` type with `is`, or cast a function
+to one with `as`: a function value does not record whether it can be sent.
+
+The functions of `zena:worker` that send a function do not take a
+`sendable` function yet. `pool.run` and `pool.map` take a
+`SendableFunction<F>`, which has the same rules for the closure or name
+written as its argument, and which cannot be called or stored as a
+function.
+
+`sendable` is a contextual keyword: it is a word of the language only
+before a function type and before an arrow function, and a name anywhere
+else.
 
 ### Generic Functions
 

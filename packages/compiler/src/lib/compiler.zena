@@ -1735,8 +1735,9 @@ function checkPurityObligations(
  *
  * Like a purity verdict, this depends on bodies in every library, so
  * every check settles it again, and first takes out what the settling
- * before reported. A program that does not load `zena:worker` has no
- * function that crosses and is not walked.
+ * before reported. A program that does not load `zena:worker`, and
+ * gives no function a `sendable` type, has no function that crosses and
+ * is not walked.
  *
  * `localPaths` are the libraries being checked. The crossing points are
  * the ones their functions lead to, in whichever library those are. A
@@ -1759,7 +1760,11 @@ function checkWorkerReach(
       let {model, diagnostics} = checkResult;
       dropDiagnostics(diagnostics, DiagnosticCode.WorkerModuleState);
       dropDiagnostics(model.diagnostics, DiagnosticCode.WorkerModuleState);
-      if (file.path.startsWith('zena:worker/')) { loadsWorkers = true; }
+      // A `sendable` function type needs no library, so a program can
+      // have a function that crosses without `zena:worker`.
+      if (file.path.startsWith('zena:worker/') || model.hasSendableFunctions) {
+        loadsWorkers = true;
+      }
       if (!localPaths.has(file.path)) { continue; }
       var hasErrors = false;
       for (let reported in diagnostics) {

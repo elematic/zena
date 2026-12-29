@@ -90,7 +90,7 @@ import {
 import { OpenZirCache } from './open-cache.zena';
 
 /** Current binary `.zir` cache artifact format version. */
-export let OPEN_ZIR_FORMAT_VERSION: i32 = 4;
+export let OPEN_ZIR_FORMAT_VERSION: i32 = 5;
 
 /**
  * Computes a deterministic 64-bit FNV-1a hex cache key over
@@ -1786,11 +1786,12 @@ function encodeOpenRef(
       for (let sid in captureSyms) { w.i32(sid as i32); }
       return true;
     }
-    case OpenRefSendableFunction {node, functionType, environment}: {
+    case OpenRefSendableFunction {node, functionType, environment, isFunctionValue}: {
       w.u8(REF_SENDABLE_FUNCTION);
       w.optNodeId(node as Node);
       w.semType(functionType, pool);
       w.optSemType(environment, pool);
+      w.bool(isFunctionValue);
       return true;
     }
     case OpenRefRecordAdapt {adaptation}: {
@@ -2241,8 +2242,13 @@ function decodeOpenRef(
     let nodeId = r.i32();
     let ft = r.semType(pool);
     let env = r.optSemType(pool);
+    let isFunctionValue = r.bool();
     let expr = if (nodeTable != null) nodeTable.get(nodeId) else null;
-    return if (expr is Expression && ft is FunctionType) new OpenRefSendableFunction(expr, ft, env) else null;
+    return if (expr is Expression && ft is FunctionType) {
+      new OpenRefSendableFunction(expr, ft, env, isFunctionValue)
+    } else {
+      null
+    };
   }
   if (tag == REF_RECORD_ADAPT) {
     let a = r.recordAdapt(pool);
@@ -3183,6 +3189,7 @@ function writeOpenSummary(
     w.optNodeId(sf.node as Node);
     w.semType(sf.functionType, pool);
     w.optSemType(sf.environment, pool);
+    w.bool(sf.isFunctionValue);
   }
   w.i32(s.taggedTemplates.length);
   for (let tt in s.taggedTemplates) { w.optNodeId(tt as Node); }
@@ -3508,9 +3515,10 @@ function readOpenSummary(
     let nid = r.i32();
     let ft = r.semType(pool);
     let env = r.optSemType(pool);
+    let isFunctionValue = r.bool();
     let n = if (nodeTable != null) nodeTable.get(nid) else null;
     if (!(n is Expression) || !(ft is FunctionType)) { r.ok = false; return null; }
-    s.sendableFunctions.push(new OpenRefSendableFunction(n, ft, env));
+    s.sendableFunctions.push(new OpenRefSendableFunction(n, ft, env, isFunctionValue));
   }
   let ttNodeCount = r.i32();
   if (ttNodeCount < 0) { r.ok = false; return null; }
@@ -3913,8 +3921,9 @@ export function canonicalTypeSignature(t: Type, depth: i32 = 12): String {
       sb.append('}');
       sb.toString()
     }
-    case FunctionType {parameters, returnType, typeParameters}: {
+    case FunctionType {parameters, returnType, typeParameters, isSendable}: {
       let sb = new StringBuilder();
+      if (isSendable) { sb.append('sendable'); }
       if (typeParameters != null && typeParameters.length > 0) {
         sb.append('<');
         for (var i = 0; i < typeParameters.length; i += 1) {
@@ -4274,6 +4283,7 @@ function writeSelfContainedType(
       } else {
         w.i32(-1);
       }
+      w.bool(fnT.isSendable);
       return true;
     }
     case UnionType {types}: {
@@ -4529,12 +4539,13 @@ function readSelfContainedType(
       for (var i = 0; i < pnCount; i += 1) { arr.push(r.str()); }
       pNames = arr;
     }
+    let isSendable = r.bool();
     if (key != '' && tps == null && tas == null) {
       let found = resolver.lookup(key);
       if (found != null) { return found; }
     }
     let fnInfo = if (pNames != null) new FunctionDeclInfo(pNames) else null;
-    return new FunctionType(params, ret, fnInfo, tps, tas);
+    return new FunctionType(params, ret, fnInfo, tps, tas, null, null, isSendable);
   }
   if (tag == TP_UNION) {
     let key = r.str();

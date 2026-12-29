@@ -1,0 +1,46 @@
+// @mode: check
+
+// A function that gets a `sendable` type may not use ordinary module
+// state, in its body or in what the body calls
+// (docs/design/sendable-functions.md, "Reach"). The check runs where the
+// function gets the type, whether or not the program sends it, and
+// needs no library.
+
+var hashed = 0;
+var counted = 0;
+var kept = 0;
+local var cached = 0;
+
+function hashFile(path: String): i32 {
+  hashed += 1;
+  return 1;
+}
+
+function countFile(path: String): i32 {
+  counted += 1;
+  return 1;
+}
+
+function keepFile(path: String): i32 {
+  kept += 1;
+  return 1;
+}
+
+function cachedSize(path: String): i32 {
+  cached += 1;
+  return cached;
+}
+
+function each(work: sendable (path: String) => i32): void {}
+
+function later(work: sendable () => i32): void {}
+
+export function main(): void {
+  each(hashFile); // @error: 'hashFile' crosses to another instance, and it assigns the module variable 'hashed'. Each instance has its own 'hashed'. Declare it 'local var' if that is meant.
+  each(cachedSize);
+  // A use is reported at the first place that leads to it.
+  each(hashFile);
+  later(() => countFile('a')); // @error: This closure crosses to another instance, and it calls 'countFile', which assigns the module variable 'counted'.
+  let read = sendable () => hashed; // @error: This closure crosses to another instance, and it reads the module variable 'hashed'
+  let named: sendable (path: String) => i32 = keepFile; // @error: 'keepFile' crosses to another instance, and it assigns the module variable 'kept'. Each instance has its own 'kept'. Declare it 'local var' if that is meant.
+}

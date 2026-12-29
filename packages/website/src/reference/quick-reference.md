@@ -450,6 +450,37 @@ it moves to whoever receives the value. No other `Own<T>` is.
 error of a class with a field that is not Sendable arrives as the nearest
 class above its own whose fields are.
 
+### Sendable Function Types
+
+`sendable` before a function type makes the type of a function that can be
+sent to another instance of the program, such as a worker. A function gets
+the type where it is written: an arrow function where the type is expected,
+an arrow function with `sendable` before it, or the name of a top-level
+function where the type is expected.
+
+```zena
+function hashFile(path: String): i32 {
+  return path.utf8.length;
+}
+
+function hashTask(path: String): sendable () => i32 {
+  return () => hashFile(path); // an arrow where the type is expected
+}
+
+let path = 'notes.txt';
+let work = sendable () => hashFile(path); // sendable () => i32
+let named: sendable (path: String) => i32 = hashFile;
+
+let plain: () => i32 = work; // a sendable function is a function
+work();
+```
+
+Such an arrow captures only `let` variables of Sendable types, and the
+other instance gets a copy of each. Neither it nor anything it calls may
+use a library variable that can change, unless the variable is `local`. A
+value of an ordinary function type never becomes `sendable`, and a
+`sendable () => Dog` is not a `sendable () => Animal`.
+
 ### Generic Functions
 
 Generic functions work with multiple types while preserving type safety. Type

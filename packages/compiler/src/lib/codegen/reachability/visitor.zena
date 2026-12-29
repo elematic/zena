@@ -4411,6 +4411,8 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     // A function handed to another instance. A closure's maker and
     // number are registered with the closure (`noteSendableClosure`).
     for (let sendable in summary.sendableFunctions) {
+      // A value of a `sendable` function type calls no converter.
+      if (sendable.isFunctionValue) { continue; }
       let functionType = resolveType(sendable.functionType);
       let {environment} = sendable;
       if (functionType is FunctionType) {
@@ -5806,7 +5808,8 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       this.#numberFunction(ident, model, nodeType);
     }
     // The name of a function handed to another instance.
-    if (model.getSendableFunction(ident) != null) {
+    let sendableSite = model.getSendableFunction(ident);
+    if (sendableSite != null && !sendableSite.isFunctionValue) {
       this.noteSendableConverter(nodeType, null, model);
     }
   }
@@ -6998,7 +7001,7 @@ function eraseType(t: Type): Type {
         params.push(eraseType(p));
       }
       let ret = internFunctionType(params, eraseType(ft.returnType), ft.info,
-          ft.typeParameters);
+          ft.typeParameters, null, null, null, ft.isSendable);
       ret.functionSymbolId = ft.functionSymbolId;
       ret.functionSymbolName = ft.functionSymbolName;
       ret

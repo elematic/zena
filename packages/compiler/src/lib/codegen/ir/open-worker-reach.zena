@@ -31,7 +31,7 @@
 import { HashMap, HashSet } from 'zena:collections';
 import { growable } from 'zena:core';
 import {
-  Expression, FieldDefinition, FunctionExpression, Node, VariableDeclaration,
+  Expression, FieldDefinition, FunctionExpression, Identifier, Node, VariableDeclaration,
 } from '../../ast.zena';
 import { SymbolId } from '../../scope/symbol.zena';
 import { SemanticModel } from '../../semantic-model.zena';
@@ -514,6 +514,19 @@ function crossingsIn(
         found.push(new WorkerCrossing(
           target, node as Node, fn.unitPath, ref.functionType, ref.environment,
         ));
+      } else if (node is Identifier && ref.isFunctionValue && unit != null) {
+        // The name of a function where a `sendable` function type is
+        // expected. A name for a `SendableFunction<F>` parameter is the
+        // `OpenRefFuncValue` above.
+        let named = unit.model.resolve(node)?.resolveTarget();
+        let target = if (named != null) {
+          program.resolveTopLevel(named.modulePath, named.id, named.name)
+        } else {
+          null
+        };
+        if (target != null) {
+          found.push(new WorkerCrossing(target, node as Node, fn.unitPath, ref.functionType, null));
+        }
       }
     }
   }

@@ -1,0 +1,68 @@
+// @mode: check
+
+// The four ways to get a value of a `sendable` function type
+// (docs/design/sendable-functions.md, "Where a value of the type comes
+// from"), and what such a value can be used as.
+
+function hashFile(path: String): i32 {
+  return 7;
+}
+
+function same<T>(value: T): T {
+  return value;
+}
+
+function later(work: sendable () => i32): i32 {
+  return work();
+}
+
+function each(work: sendable (path: String) => i32): void {}
+
+function ordinary(work: () => i32): i32 {
+  return work();
+}
+
+class Job {
+  work: sendable () => i32;
+  new(this.work);
+}
+
+// An arrow function where the type is expected: a `return`, an
+// annotated variable, a field and an argument.
+function hashTask(path: String): sendable () => i32 {
+  return () => hashFile(path);
+}
+
+export function main(): void {
+  let path = 'a.txt';
+  let annotated: sendable () => i32 = () => hashFile(path);
+  let job = new Job(() => hashFile(path));
+  later(() => hashFile(path));
+
+  // An arrow function with `sendable` before it.
+  let written = sendable () => hashFile(path);
+  later(written);
+
+  // The name of a top-level function. A generic function stands for the
+  // specialization that the type names.
+  each(hashFile);
+  let named: sendable (path: String) => i32 = hashFile;
+  let specialized: sendable (value: i32) => i32 = same;
+
+  // A value that already has the type.
+  later(annotated);
+  later(job.work);
+  later(hashTask(path));
+  let tasks: Array<sendable () => i32> = [annotated, written];
+
+  // A `sendable` function is an ordinary function too.
+  ordinary(annotated);
+  let plain: () => i32 = written;
+  let called = annotated() + written();
+
+  // The result of a closure may be a refinement or a literal type of
+  // the result that the type names.
+  let length: sendable () => i32 = () => path.utf8.length;
+  let one = sendable () => 1;
+  later(one);
+}

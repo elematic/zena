@@ -1,0 +1,43 @@
+// @mode: check
+
+// What a closure with a `sendable` type may capture: `let` variables of
+// Sendable types. The other instance gets a copy of each value.
+
+class Counter {
+  var count = 0;
+}
+
+class Point(x: i32, y: i32)
+
+function later(work: sendable () => i32): void {}
+
+class Session {
+  id = 4;
+
+  start(): void {
+    later(() => this.id); // @error: A closure that crosses to another instance cannot use 'this' yet. Copy what it needs to 'let' variables, and use those in the closure.
+  }
+}
+
+export function main(): void {
+  let point = new Point(1, 2);
+  let name = 'a';
+  later(() => point.x + name.utf8.length);
+  let both = sendable () => point.y;
+
+  var total = 0;
+  later(() => total); // @error: A closure that crosses to another instance cannot capture 'total', which is a 'var': the other instance would get a copy, and an assignment on either side would not reach the other. Copy the value to a 'let' and capture that.
+  let counted = sendable () => total; // @error: A closure that crosses to another instance cannot capture 'total', which is a 'var': the other instance would get a copy, and an assignment on either side would not reach the other. Copy the value to a 'let' and capture that.
+
+  let counter = new Counter();
+  let kept: sendable () => i32 = () => counter.count; // @error: A closure that crosses to another instance captures 'counter', and a value of its type 'Counter' cannot be sent
+
+  // A function is not Sendable, so a closure that crosses cannot capture
+  // one, a `sendable` one included.
+  let inner = sendable () => 1;
+  later(() => inner()); // @error: A closure that crosses to another instance captures 'inner', and a value of its type 'sendable () => i32' cannot be sent
+}
+
+function inGeneric<T>(value: T): void {
+  later(() => 1); // @error: A closure that crosses to another instance cannot be written in a generic function or class yet. Write it in a function without type parameters, and pass that function what it needs.
+}

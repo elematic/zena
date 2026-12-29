@@ -1,0 +1,31 @@
+// @mode: check
+
+// A value of an ordinary function type never becomes `sendable`: its
+// type does not say what the function captured.
+
+function later(work: sendable () => i32): void {}
+
+function make(): () => i32 {
+  return () => 1;
+}
+
+class Holder {
+  static work(): i32 {
+    return 1;
+  }
+}
+
+export function main(): void {
+  var count = 0;
+  let counting = () => {
+    count += 1;
+    return count;
+  };
+  later(counting); // @error: A value of the type 'sendable () => i32' is a closure written where the type is expected, a closure with 'sendable' before it, or the name of a top-level function. 'counting' is a variable, and the compiler cannot tell what the function it holds captured.
+  let kept: sendable () => i32 = counting; // @error: A value of the type 'sendable () => i32' is a closure written where the type is expected, a closure with 'sendable' before it, or the name of a top-level function. 'counting' is a variable, and the compiler cannot tell what the function it holds captured.
+  later(make()); // @error: Type mismatch: argument '() => i32' is not assignable to parameter 'sendable () => i32'.
+}
+
+function parameter(work: () => i32): sendable () => i32 {
+  return work; // @error: A value of the type 'sendable () => i32' is a closure written where the type is expected, a closure with 'sendable' before it, or the name of a top-level function. 'work' is a variable, and the compiler cannot tell what the function it holds captured.
+}

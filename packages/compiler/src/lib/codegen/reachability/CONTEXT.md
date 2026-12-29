@@ -458,6 +458,15 @@ the source names them:
   `FunctionLowerer.lowerSendableMaker` in `ir/lowering.zena` writes its
   body.
 
+None of the three exists for a closure or a name that gets a
+`sendable` function type (`SendableFunctionSite.isFunctionValue`,
+`OpenRefSendableFunction.isFunctionValue`;
+docs/design/sendable-functions.md). Such a value is held as any
+function value is: the reference takes the closure and gives it back,
+and it is there for the reach check to find
+(`ir/open-worker-reach.zena`). Reachability and specialization skip
+such a site wherever they read one.
+
 A closure is compiled as an `F`, which can differ from the closure's
 own type in the result (`sendableFunctionAccepts` in the checker).
 `noteSendableClosure` throws when the closure's function does not have
