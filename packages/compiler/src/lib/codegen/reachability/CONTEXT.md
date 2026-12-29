@@ -129,6 +129,14 @@ is, `R`), `Scoped<T>`, which keys apart from `T`, and refinement types
 with one layout, and a body's `T` names its instantiation's own handle.
 See owner-futures.md §"Specialization".
 
+A string literal type, a template literal type and a union of them key
+as `String`, so `Box<'read' | 'write'>` is the specialization
+`Box<String>`. The key of the standard library's String class is the
+fixed text `String`, without the symbol id that every other class's
+key has, so that a literal type's key needs no String class at hand. A
+key therefore depends on the type alone. It is computed once and kept
+on the type, by the check's analyses as well as by code generation.
+
 Three things have to agree for that to hold, and a new key or erasure
 has to keep them agreeing:
 
