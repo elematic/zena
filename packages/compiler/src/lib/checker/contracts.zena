@@ -18,7 +18,7 @@ import {
   PropertyAssignment, RangeExpression, RecordLiteral, ReturnStatement, SpreadElement,
   Statement, StringLiteral, SuperExpression, TaggedTemplateExpression, TemplateLiteral,
   ThisExpression, ThrowExpression, TryExpression, TupleLiteral, UnaryExpression,
-  VariableDeclaration, contractKeyword, isOldCallee,
+  VariableDeclaration, contractKeyword, decreasesMeasuresOf, isOldCallee,
 } from '../ast.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
 import { FlowNode } from '../analysis/flow.zena';
@@ -26,8 +26,9 @@ import { SymbolId } from '../scope/symbol.zena';
 import { PurityObligation, accessKeyOf } from '../semantic-model.zena';
 import {
   ArrayType, BoolLiteralType, BooleanType, ClassInvariantInfo, ClassType, EnumType,
-  ErrorType, FieldInfo, InlineTupleType, MethodInfo, NeverType, NullType,
-  NumLiteralType, RecordType, StringLiteralType, TupleType, Type, UnionType, VoidType,
+  ErrorType, FieldInfo, I16Type, I32Type, I64Type, I8Type, InlineTupleType, MethodInfo,
+  NeverType, NullType, NumLiteralType, RecordType, StringLiteralType, TupleType, Type,
+  U16Type, U32Type, U64Type, U8Type, UnionType, VoidType,
   isNumericType, typeToString, unwrapAliases,
 } from '../types.zena';
 import { WellKnown, isWellKnown } from '../well-known.zena';
@@ -52,6 +53,46 @@ function isInlineTupleResult(t: Type): boolean {
     return true;
   }
   return false;
+}
+
+function isIntegerMeasureType(t: Type) {
+  let bare = unwrapAliases(t);
+  return bare is I32Type || bare is I64Type || bare is U32Type || bare is U64Type ||
+    bare is I8Type || bare is U8Type || bare is I16Type || bare is U16Type ||
+    bare is NumLiteralType;
+}
+
+/** Checks a `decreases (e1, e2, ...)` termination clause on a function or loop. */
+function checkDecreasesClause(ctx: CheckerContext, clause: ContractClause) {
+  if (clause.mode == ContractMode.Debug) {
+    ctx.error(
+      "A 'decreases' clause is always proof-only and cannot be marked 'debug'.",
+      DiagnosticCode.TypeMismatch, clause.loc);
+  }
+  for (let expr in decreasesMeasuresOf(clause)) {
+    let measureType = checkExpression(ctx, expr, null);
+    if (!(measureType is ErrorType) && !isIntegerMeasureType(measureType)) {
+      ctx.error(
+        `A 'decreases' measure must be an integer expression, got '${typeToString(measureType)}'.`,
+        DiagnosticCode.TypeMismatch, expr.loc);
+    }
+    walkEnter(expr, (n) => {
+      if (n is AssignmentExpression) {
+        ctx.error(
+          "A 'decreases' measure cannot assign.",
+          DiagnosticCode.InvalidAssignment, n.loc);
+      } else if (n is AwaitExpression) {
+        ctx.error(
+          "A 'decreases' measure cannot await.",
+          DiagnosticCode.TypeMismatch, n.loc);
+      }
+    });
+    if (!(measureType is ErrorType)) {
+      ctx.model.addPurityObligation(new PurityObligation(
+        expr, "A 'decreases' measure", false, false, false, clause
+      ));
+    }
+  }
 }
 
 /** Checks one condition as a boolean, and that evaluating it changes nothing. */
@@ -149,7 +190,18 @@ export function checkRequiresClauses(
     if (parameter != null) { parameterIds.add(parameter.id); }
   }
   let onParameters = new ConditionNarrowings();
+  var decreasesCount = 0;
   for (let clause in contracts) {
+    if (clause.kind == ContractKind.Decreases) {
+      decreasesCount += 1;
+      if (decreasesCount > 1) {
+        ctx.error(
+          "A function can have at most one 'decreases' clause.",
+          DiagnosticCode.TypeMismatch, clause.loc);
+      }
+      checkDecreasesClause(ctx, clause);
+      continue;
+    }
     if (clause.kind != ContractKind.Requires) { continue; }
     checkCondition(ctx, clause);
     // A `debug` clause is left out of some builds, so nothing after it can
@@ -280,7 +332,18 @@ export function checkLoopInvariants(
   invariants: GrowableArray<ContractClause> | null
 ): void {
   if (invariants == null) { return; }
+  var decreasesCount = 0;
   for (let clause in invariants) {
+    if (clause.kind == ContractKind.Decreases) {
+      decreasesCount += 1;
+      if (decreasesCount > 1) {
+        ctx.error(
+          "A loop can have at most one 'decreases' clause.",
+          DiagnosticCode.TypeMismatch, clause.loc);
+      }
+      checkDecreasesClause(ctx, clause);
+      continue;
+    }
     checkCondition(ctx, clause);
     if (clause.mode == ContractMode.Checked || clause.mode == ContractMode.Spec) {
       ctx.pushFlowCondition(clause.condition, true);

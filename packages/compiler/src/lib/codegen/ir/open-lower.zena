@@ -51,7 +51,7 @@ import {
   TaggedTemplateExpression, TemplateLiteral, TemplateLiteralTypeAnnotation,
   ThisExpression, ThrowExpression, TryExpression, TupleLiteral, TuplePattern,
   UnaryExpression, UsingStatement, VariableDeclaration, WhileStatement,
-  YieldStatement, contractFailureMessage,
+  YieldStatement, contractFailureMessage, decreasesMeasuresOf,
   hasOptionalChainStep, isBuiltinDecoratorName, isMethodCallStep, isOldCallee, isOptionalPostfixStep,
   postfixStepTarget, samePostfixChain,
 } from '../../ast.zena';
@@ -91,7 +91,7 @@ import { OpenCfg } from './open-cfg.zena';
 import { analyzeOpenDropPlan } from './open-flow.zena';
 import { promoteOpenVars } from './open-promote-vars.zena';
 import {
-  OpenBody, OpenBuilder, OpenCell, OpenClauseCheck, OpenClosureEnv,
+  OpenBody, OpenBuilder, OpenCell, OpenClauseCheck, OpenClosureEnv, OpenDecreasesMeasure,
   OpenExceptionPayload, OpenFinallyRouting, OpenInlineSlots, OpenIter,
   OpenMoveEvent, OpenMoveKind, OpenOldValue, OpenRef,
   OpenRefArrayMethod, OpenRefArrayPatOp, OpenRefAwait, OpenRefBoolTupleAdapt, OpenRefBoxAdapt,
@@ -2674,6 +2674,11 @@ final class OpenFunctionLowerer {
             this.hasEnsures = true;
           }
         }
+        for (let clause in contracts) {
+          if (clause.kind == ContractKind.Decreases) {
+            this.#lowerDecreasesMeasure(clause, -1, false);
+          }
+        }
       } else {
         for (let clause in contracts) {
           if (clause.kind == ContractKind.Ensures) {
@@ -2833,6 +2838,14 @@ final class OpenFunctionLowerer {
         if (!this.reachable) { break; }
         if (clause.kind == ContractKind.Requires) {
           this.#lowerContractClause(clause);
+        }
+      }
+      if (this.reachable) {
+        for (let clause in contracts) {
+          if (!this.reachable) { break; }
+          if (clause.kind == ContractKind.Decreases) {
+            this.#lowerDecreasesMeasure(clause, -1, false);
+          }
         }
       }
       if (this.reachable) {
@@ -5159,23 +5172,78 @@ final class OpenFunctionLowerer {
     }
   }
 
+  #findLoopDecreases(clauses: GrowableArray<ContractClause> | null): ContractClause | null {
+    if (clauses == null) { return null; }
+    for (let clause in clauses) {
+      if (clause.kind == ContractKind.Decreases) {
+        return clause;
+      }
+    }
+    return null;
+  }
+
+  #lowerLoopInvariantsOnly(clauses: GrowableArray<ContractClause> | null, headB: i32): void {
+    if (clauses == null) { return; }
+    for (let inv in clauses) {
+      if (inv.kind != ContractKind.Decreases) {
+        this.#lowerContractClause(inv, headB);
+      }
+    }
+  }
+
+  #lowerDecreasesMeasure(clause: ContractClause, header: i32, isBackEdge: boolean): void {
+    if (!this.recordSources || !this.reachable || this.forFlowOnly) { return; }
+    let entryBlock = this.b.currentBlock();
+    let entryPos = this.body.blocks[entryBlock].insts.length;
+    let evalB = this.b.newBlock();
+    this.b.br(evalB, emptyArgs());
+    this.b.switchTo(evalB);
+    this.reachable = true;
+    let first = this.body.instCount();
+    let vals = new GrowableArray<i32>();
+    for (let expr in decreasesMeasuresOf(clause)) {
+      if (!this.reachable) { break; }
+      vals.push(this.#lowerExpr(expr, null));
+    }
+    if (!this.reachable) { return; }
+    let doneBlock = this.b.currentBlock();
+    let bt = new BooleanType();
+    let cond = this.#recordValType(this.b.constI32(1, this.#openTypeOf(bt)), bt);
+    let passB = this.b.newBlock();
+    let failB = this.b.newBlock();
+    let checkInst = this.b.brIf(cond, passB, emptyArgs(), failB, emptyArgs());
+    this.b.switchTo(failB);
+    this.b.unreachable();
+    var sources = this.body.sources;
+    if (sources == null) {
+      sources = new OpenSources(false);
+      this.body.sources = sources;
+    }
+    sources.clauses.push(new OpenClauseCheck(
+      clause, cond, first, checkInst, passB, entryBlock, entryPos, header, null, false, false, false,
+    ));
+    sources.decreases.push(new OpenDecreasesMeasure(
+      clause, header, isBackEdge, doneBlock, first, vals,
+    ));
+    this.b.switchTo(passB);
+    this.reachable = true;
+  }
+
   #lowerWhile(ws: WhileStatement): void {
     let mutInfo = this.classMutationInfo;
     if (mutInfo != null && !this.watchedFieldDirty && mutInfo.nodeWritesWatchedField(ws.body as Node)) {
       this.watchedFieldDirty = true;
     }
+    let loopDec = this.#findLoopDecreases(ws.invariants);
     let headB = this.b.newBlock();
     let bodyB = this.b.newBlock();
+    let latchB = if (loopDec != null && this.recordSources) this.b.newBlock() else headB;
     let exitB = this.b.newBlock();
     this.b.br(headB, emptyArgs());
 
     this.b.switchTo(headB);
     this.reachable = true;
-    if (ws.invariants != null) {
-      for (let inv in ws.invariants) {
-        this.#lowerContractClause(inv, headB);
-      }
-    }
+    this.#lowerLoopInvariantsOnly(ws.invariants, headB);
     var whileLetVal = -1;
     var whileLetRawT: Type | null = null;
     if (ws.test is LetPatternCondition) {
@@ -5203,18 +5271,30 @@ final class OpenFunctionLowerer {
       this.#bail('unsupported while condition');
     }
 
-    this.loopStack.push(new LoopTargets(headB, exitB));
+    this.loopStack.push(new LoopTargets(latchB, exitB));
     this.b.switchTo(bodyB);
     this.reachable = true;
+    if (loopDec != null) {
+      this.#lowerDecreasesMeasure(loopDec, headB, false);
+    }
     let whilePat: Node | null = if (ws.test is LetPatternCondition) (ws.test as LetPatternCondition).pattern as Node else null;
     if (whilePat != null && whileLetRawT != null && whileLetVal >= 0) {
       this.#emitPatternDrop(whileLetVal, whileLetRawT, whilePat, false);
     }
     this.#lowerStmtWithPatternDrops(whilePat, ws.body);
     if (this.reachable) {
-      this.b.br(headB, emptyArgs());
+      this.b.br(latchB, emptyArgs());
     }
     this.loopStack.pop();
+
+    if (latchB != headB && loopDec != null) {
+      this.b.switchTo(latchB);
+      this.reachable = true;
+      this.#lowerDecreasesMeasure(loopDec, headB, true);
+      if (this.reachable) {
+        this.b.br(headB, emptyArgs());
+      }
+    }
 
     this.b.switchTo(exitB);
     this.reachable = true;
@@ -5260,6 +5340,7 @@ final class OpenFunctionLowerer {
       this.watchedFieldDirty = true;
     }
 
+    let loopDec = this.#findLoopDecreases(fs.invariants);
     let headB = this.b.newBlock();
     let bodyB = this.b.newBlock();
     let updateB = this.b.newBlock();
@@ -5268,11 +5349,7 @@ final class OpenFunctionLowerer {
 
     this.b.switchTo(headB);
     this.reachable = true;
-    if (fs.invariants != null) {
-      for (let inv in fs.invariants) {
-        this.#lowerContractClause(inv, headB);
-      }
-    }
+    this.#lowerLoopInvariantsOnly(fs.invariants, headB);
     let test = fs.test;
     if (test != null) {
       let cond = this.#lowerExpr(test, new BooleanType());
@@ -5286,6 +5363,9 @@ final class OpenFunctionLowerer {
     this.loopStack.push(new LoopTargets(updateB, exitB));
     this.b.switchTo(bodyB);
     this.reachable = true;
+    if (loopDec != null) {
+      this.#lowerDecreasesMeasure(loopDec, headB, false);
+    }
     this.#lowerStmt(fs.body);
     if (this.reachable) {
       this.b.br(updateB, emptyArgs());
@@ -5305,6 +5385,9 @@ final class OpenFunctionLowerer {
     let upd = fs.update;
     if (upd != null) {
       this.#lowerExpr(upd, null);
+    }
+    if (loopDec != null && this.reachable) {
+      this.#lowerDecreasesMeasure(loopDec, headB, true);
     }
     if (this.reachable) {
       this.b.br(headB, emptyArgs());
@@ -5359,13 +5442,10 @@ final class OpenFunctionLowerer {
         let exitB = this.b.newBlock();
         this.b.br(headB, emptyArgs());
 
+        let loopDec = this.#findLoopDecreases(invs);
         this.b.switchTo(headB);
         this.reachable = true;
-        if (invs != null) {
-          for (let inv in invs) {
-            this.#lowerContractClause(inv, headB);
-          }
-        }
+        this.#lowerLoopInvariantsOnly(invs, headB);
         let curIdx = this.#recordValType(this.b.varGet(idxVar, i32Open), i32t);
         let cond = this.#recordValType(
           this.b.binary(IrOp.i32_lt_s, this.#openTypeOf(bt), curIdx, len),
@@ -5381,6 +5461,9 @@ final class OpenFunctionLowerer {
           elemC,
         );
         this.#bindIrrefutablePattern(fis.pattern as Node, elem, elemC);
+        if (loopDec != null) {
+          this.#lowerDecreasesMeasure(loopDec, headB, false);
+        }
         this.#lowerStmt(fis.body);
         if (this.reachable) {
           this.b.br(stepB, emptyArgs());
@@ -5394,6 +5477,9 @@ final class OpenFunctionLowerer {
           i32t,
         );
         this.b.varSet(idxVar, nextIdx);
+        if (loopDec != null) {
+          this.#lowerDecreasesMeasure(loopDec, headB, true);
+        }
         this.b.br(headB, emptyArgs());
 
         this.b.switchTo(exitB);
@@ -5426,13 +5512,10 @@ final class OpenFunctionLowerer {
       let exitB = this.b.newBlock();
       this.b.br(headB, emptyArgs());
 
+      let loopDec = this.#findLoopDecreases(invs);
       this.b.switchTo(headB);
       this.reachable = true;
-      if (invs != null) {
-        for (let inv in invs) {
-          this.#lowerContractClause(inv, headB);
-        }
-      }
+      this.#lowerLoopInvariantsOnly(invs, headB);
       let curIdx = this.#recordValType(this.b.varGet(idxVar, i32Open), i32t);
       let cond = this.#recordValType(
         this.b.binary(IrOp.i32_lt_s, this.#openTypeOf(bt), curIdx, len),
@@ -5448,6 +5531,9 @@ final class OpenFunctionLowerer {
         elemC,
       );
       this.#bindIrrefutablePattern(fis.pattern as Node, elem, elemC);
+      if (loopDec != null) {
+        this.#lowerDecreasesMeasure(loopDec, headB, false);
+      }
       this.#lowerStmt(fis.body);
       if (this.reachable) {
         this.b.br(stepB, emptyArgs());
@@ -5461,6 +5547,9 @@ final class OpenFunctionLowerer {
         i32t,
       );
       this.b.varSet(idxVar, nextIdx);
+      if (loopDec != null) {
+        this.#lowerDecreasesMeasure(loopDec, headB, true);
+      }
       this.b.br(headB, emptyArgs());
 
       this.b.switchTo(exitB);
@@ -5506,11 +5595,7 @@ final class OpenFunctionLowerer {
 
         this.b.switchTo(headB);
         this.reachable = true;
-        if (invs != null) {
-          for (let inv in invs) {
-            this.#lowerContractClause(inv, headB);
-          }
-        }
+        this.#lowerLoopInvariantsOnly(invs, headB);
         let nextRef = this.b.addRef(new OpenRefIterNext(srcT, elemC));
         let step = this.b.callFunc(nextRef, oneArg(iter), new OpenIter(srcT));
         var bodyElem = -1;
@@ -5650,11 +5735,8 @@ final class OpenFunctionLowerer {
     this.b.switchTo(headB);
     this.reachable = true;
     let invs = fis.invariants;
-    if (invs != null) {
-      for (let inv in invs) {
-        this.#lowerContractClause(inv, headB);
-      }
-    }
+    let loopDec = this.#findLoopDecreases(invs);
+    this.#lowerLoopInvariantsOnly(invs, headB);
     let curIdx = this.#recordValType(this.b.varGet(idxVar, i32Open), i32t);
     if (bounded) {
       let cond = this.#recordValType(this.b.binary(IrOp.i32_lt_s, bOpen, curIdx, end), bt);
@@ -5667,6 +5749,9 @@ final class OpenFunctionLowerer {
       this.reachable = true;
     }
     this.#bindIrrefutablePattern(fis.pattern as Node, curIdx, i32t);
+    if (loopDec != null) {
+      this.#lowerDecreasesMeasure(loopDec, headB, false);
+    }
     this.loopStack.push(new LoopTargets(stepB, exitB));
     this.#lowerStmt(fis.body);
     if (this.reachable) {
@@ -5690,6 +5775,9 @@ final class OpenFunctionLowerer {
       i32t,
     );
     this.b.varSet(idxVar, nextIdx);
+    if (loopDec != null) {
+      this.#lowerDecreasesMeasure(loopDec, headB, true);
+    }
     this.b.br(headB, emptyArgs());
 
     this.b.switchTo(exitB);

@@ -1,0 +1,60 @@
+// @mode: check
+
+// Valid function and loop `decreases` clauses.
+function validFunc(m: i32, n: u32): i32
+  requires (m >= 0)
+  decreases (m, n)
+{
+  var i = m;
+  while (i > 0) decreases (i) {
+    i -= 1;
+  }
+  for (var j = 0; j < m; j += 1) decreases (m - j) {
+    let _ = j;
+  }
+  return 0;
+}
+
+// `debug decreases` is rejected.
+function badDebug(n: i32): i32
+  debug decreases (n) // @error: A 'decreases' clause is always proof-only and cannot be marked 'debug'.
+{
+  return n;
+}
+
+// Non-integer measure is rejected.
+function badType(flag: boolean): i32
+  decreases (flag) // @error: A 'decreases' measure must be an integer expression, got 'boolean'.
+{
+  return 0;
+}
+
+// Duplicate `decreases` on the same function is rejected.
+function dupFunc(n: i32): i32
+  decreases (n)
+  decreases (n) // @error: A function can have at most one 'decreases' clause.
+{
+  return n;
+}
+
+// Duplicate `decreases` on the same loop is rejected.
+function dupLoop(n: i32): void {
+  var i = n;
+  while (i > 0)
+    decreases (i)
+    decreases (i) // @error: A loop can have at most one 'decreases' clause.
+  {
+    i -= 1;
+  }
+}
+
+// Impure assignment in `decreases` is rejected.
+function impureAssign(n: i32): i32 {
+  var x = n;
+  while (x > 0)
+    decreases (x = x - 1) // @error: A 'decreases' measure cannot assign.
+  {
+    x -= 1;
+  }
+  return x;
+}
