@@ -1,0 +1,70 @@
+// @mode: check
+
+// Contextual keywords: `forall` and `exists` remain ordinary identifiers.
+function contextualIdentifiers(): i32 {
+  let forall = 1;
+  let exists = 2;
+  return forall + exists;
+}
+
+// Valid quantifiers in contract clauses and `spec` code.
+function validQuantifiers(
+  a: FixedArray<i32>,
+  b: ImmutableArray<i32>,
+  c: Array<i32>,
+  n: i32,
+): i32
+  requires (n >= 0 && forall (let i in 0..n) (i >= 0))
+  requires (forall (let x in a) (x >= 0))
+  requires (exists (let y in b) (y == 0) || b.length == 0)
+  ensures (forall (let z in c) (z == z))
+{
+  var i = 0;
+  while (i < n)
+    invariant (forall (let k in 0..i) (k < n))
+  {
+    i += 1;
+  }
+  assert (forall (let r in 0..2) (exists (let s in 0..2) (r == s)));
+  spec {
+    let ok = forall (let k in 0..n) (k >= 0);
+    assert (ok);
+  }
+  return i;
+}
+
+spec function specWithQuantifier(a: FixedArray<i32>): boolean {
+  return forall (let k in 0..a.length) (a[k] >= 0);
+}
+
+// Reject quantifiers outside contract clauses and `spec` code.
+function badOutsideClause(n: i32): boolean {
+  return forall (let k in 0..n) (k >= 0); // @error: can only appear inside contract clauses or 'spec' code
+}
+
+function badExistsOutsideClause(n: i32): boolean {
+  return exists (let k in 0..n) (k == 0); // @error: can only appear inside contract clauses or 'spec' code
+}
+
+// Reject non-boolean quantifier bodies.
+function badNonBooleanBody(n: i32): void
+  requires (forall (let k in 0..n) (k + 1)) // @error: Condition must be a boolean
+{}
+
+// Reject unbounded ranges.
+function badOpenEndRange(n: i32): void
+  requires (forall (let k in 0..) (k >= 0)) // @error: must be bounded
+{}
+
+function badOpenStartRange(n: i32): void
+  requires (exists (let k in ..n) (k == 0)) // @error: must be bounded
+{}
+
+function badFullRange(): void
+  requires (forall (let k in ..) (k == 0)) // @error: must be bounded
+{}
+
+// Reject non-iterable domain.
+function badNonIterable(): void
+  requires (forall (let k in 42) (k == 0)) // @error: is not iterable
+{}

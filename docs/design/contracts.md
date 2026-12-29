@@ -90,7 +90,21 @@ for (var i = 0; i < n; i += 1) invariant (total >= 0) { ... }
 for (let item in items) invariant (total >= 0) { ... }
 ```
 
-A loop with `invariant` clauses takes a block as its body.
+A loop with `invariant` or `decreases` clauses takes a block as its body.
+
+### Termination and bounded quantifiers
+
+Functions, methods, and loops may declare a proof-only `decreases (e1, e2, ...)`
+clause specifying a lexicographic tuple of pure integer measures that must stay
+non-negative and strictly decrease on recursive calls or loop back-edges.
+
+Inside contract clauses and `spec` code, bounded quantifiers range over a
+bounded `i32` range (`lo..hi`), array, or `Iterable`:
+
+```zena
+spec ensures (forall (let k in 0..items.length) (items[k] <= result))
+spec ensures (exists (let x in items) (x == result))
+```
 
 ### `result` and `old`
 
@@ -107,18 +121,24 @@ builder and the checker give them their meaning.
 
 ### Contextual keywords
 
-`requires`, `ensures` and `invariant` are not reserved words. Each is a
-keyword only in the position where a clause can stand:
+`requires`, `ensures`, `invariant`, `decreases`, `spec`, `forall`, and
+`exists` are not reserved words. Each is a keyword only in the position
+where its construct can stand:
 
 - After a signature, nothing but a body, `=>` or `;` is valid, so a
-  name there has no other reading. `requires` or `ensures` in that
-  position starts a clause.
+  name there has no other reading. `requires`, `ensures`, or `decreases`
+  in that position starts a clause.
 - After a loop header the body follows, and a body can be any
   statement, so `while (c) invariant(x);` is a loop whose body calls a
-  function named `invariant`. The word starts a clause only when its
-  parenthesized condition is followed by `{` or by another `invariant`
-  clause. A call statement is followed by `;`, so the two never
-  overlap. This is why a loop with clauses takes a block.
+  function named `invariant`. `invariant` or `decreases` starts a clause
+  only when its parenthesized expression is followed by `{` or by
+  another loop clause. A call statement is followed by `;`, so the two
+  never overlap. This is why a loop with clauses takes a block.
+- `forall` and `exists` start a quantifier expression only when followed
+  by `(let <ident> in <domain>) (<body>)`.
+- `spec` starts a proof-only function, method, clause, or statement
+  (`spec function`, `spec { ... }`, `spec let`/`spec var`, or
+  `spec call(...);`) when followed by the corresponding construct.
 
 ### Formatting
 

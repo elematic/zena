@@ -10,7 +10,7 @@ import { HashMap } from 'zena:collections';
 import { StringBuilder, f64ToString, i32ToString, i64ToString, growable } from 'zena:core';
 import {
   AsExpression, CallExpression, ContractClause, DecoratedExpression, Expression,
-  FunctionExpression, Node, NodeId, Parameter, RecordLiteral, SourceLocation,
+  FunctionExpression, Node, NodeId, Parameter, QuantifierExpression, RecordLiteral, SourceLocation,
   TaggedTemplateExpression,
 } from '../../ast.zena';
 import {
@@ -506,9 +506,50 @@ export final class OpenDecreasesMeasure {
   new(this.clause, this.header, this.isBackEdge, this.block, this.first, this.values);
 }
 
+/** A bounded `forall` / `exists` quantifier lowered as a short-circuiting loop. */
+export final class OpenQuantifier {
+  node: QuantifierExpression;
+  isForall: boolean;
+  /** Lower bound `lo` (`i32` value id). */
+  var loVal: i32;
+  /** Upper bound `hi` (`i32` value id). */
+  var hiVal: i32;
+  /** The loop header block id (entry of the lowered quantifier loop). */
+  headerBlock: i32;
+  /** The body block id where the loop index is bound and the predicate begins. */
+  bodyBlock: i32;
+  /** The block where the predicate finishes evaluating `bodyCondVal`. */
+  bodyEndBlock: i32;
+  /** The step block id (increments index and branches back to `headerBlock`). */
+  stepBlock: i32;
+  /** The exit block id where `resultVal` holds the quantifier's boolean result. */
+  exitBlock: i32;
+  /** SSA value id of the loop index `i` (`headerBlock` param). */
+  var indexVal: i32;
+  /** SSA value id of the boolean predicate value evaluated at the end of `bodyEndBlock`. */
+  var bodyCondVal: i32;
+  /** SSA value id of the final boolean quantifier result (`exitBlock` param). */
+  var resultVal: i32;
+
+  new(
+    this.node,
+    this.isForall,
+    this.loVal,
+    this.hiVal,
+    this.headerBlock,
+    this.bodyBlock,
+    this.bodyEndBlock,
+    this.stepBlock,
+    this.exitBlock,
+    this.indexVal,
+    this.bodyCondVal,
+    this.resultVal,
+  );
+}
+
 /** Source-level metadata attached to an `OpenBody` for flow checks and verification. */
 export final class OpenSources {
-  /** When false, only `clauses`, `olds`, and `decreases` are recorded (skips per-instruction nodes, names, and flow events). */
+  /** When false, only `clauses`, `olds`, `decreases`, and `quantifiers` are recorded (skips per-instruction nodes, names, and flow events). */
   recordDetails: boolean;
   nodes = new Array<Node | null>();
   names = new HashMap<i32, GrowableArray<Symbol>>();
@@ -516,6 +557,7 @@ export final class OpenSources {
   clauses = new Array<OpenClauseCheck>();
   olds = new Array<OpenOldValue>();
   decreases = new Array<OpenDecreasesMeasure>();
+  quantifiers = new Array<OpenQuantifier>();
   borrowEvents = new Array<OpenBorrowEvent>();
   moveEvents = new Array<OpenMoveEvent>();
 

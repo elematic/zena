@@ -1,0 +1,123 @@
+// Verifier tests for bounded `forall` and `exists` quantifiers.
+
+export function fillZeros(a: FixedArray<i32>): void
+  spec ensures (forall (let k in 0..a.length) (a[k] == 0))
+{
+  var i = 0;
+  while (i < a.length)
+    invariant (0 <= i && i <= a.length)
+    spec invariant (forall (let k in 0..i) (a[k] == 0))
+  {
+    a[i] = 0;
+    i += 1;
+  }
+}
+
+export function arrayMax(a: FixedArray<i32>): i32
+  requires (a.length > 0)
+  spec ensures (forall (let k in 0..a.length) (a[k] <= result))
+  spec ensures (exists (let k in 0..a.length) (a[k] == result))
+{
+  var max = a[0];
+  var i = 1;
+  while (i < a.length)
+    invariant (1 <= i && i <= a.length)
+    spec invariant (forall (let k in 0..i) (a[k] <= max))
+    spec invariant (exists (let k in 0..i) (a[k] == max))
+  {
+    if (a[i] > max) {
+      max = a[i];
+    }
+    i += 1;
+  }
+  return max;
+}
+
+export function sortedPair(a: FixedArray<i32>, n: i32, j: i32): i32
+  requires (0 <= n && n <= a.length)
+  requires (0 <= j && j + 1 < n)
+  spec requires (forall (let k in 0..n - 1) (a[k] <= a[k + 1]))
+  spec ensures (a[j] <= a[j + 1])
+{
+  return a[j];
+}
+
+export function allNonNegElements(a: FixedArray<i32>): void
+  spec requires (forall (let x in a) (x >= 0))
+  spec ensures (a.length == 0 || a[0] >= 0)
+{}
+
+export function immArrayElements(a: ImmutableArray<i32>, idx: i32): i32
+  requires (0 <= idx && idx < a.length)
+  spec requires (forall (let x in a) (x > 0))
+  spec ensures (result > 0)
+{
+  return a[idx];
+}
+
+export function emptyRangeQuantifiers(): void
+  spec ensures (forall (let k in 5..5) (k > 100))
+  spec ensures (!(exists (let k in 5..2) (k == 0)))
+{}
+
+export function existsWitness(a: FixedArray<i32>, idx: i32): void
+  requires (0 <= idx && idx < a.length && a[idx] == 42)
+  spec ensures (exists (let k in 0..a.length) (a[k] == 42))
+{}
+
+export function useExistsRequires(a: FixedArray<i32>): i32
+  spec requires (exists (let k in 0..a.length) (a[k] == 7))
+  spec ensures (result > 0)
+{
+  return a.length;
+}
+
+export function freshFillArray(n: i32): FixedArray<i32>
+  requires (n >= 0)
+  spec ensures (forall (let k in 0..result.length) (result[k] == 9))
+{
+  let a = new FixedArray<i32>(n, 9);
+  return a;
+}
+
+export function nestedQuantifier(g: FixedArray<FixedArray<i32>>): void
+  spec requires (forall (let i in 0..g.length) (forall (let j in 0..g[i].length) (g[i][j] >= 0)))
+  spec ensures (forall (let i in 0..g.length) (forall (let j in 0..g[i].length) (g[i][j] >= 0)))
+{}
+
+spec function allPos(a: FixedArray<i32>): boolean {
+  return forall (let k in 0..a.length) (a[k] > 0);
+}
+
+export function checkAllPos(a: FixedArray<i32>, idx: i32): i32
+  requires (0 <= idx && idx < a.length)
+  spec requires (allPos(a))
+  spec ensures (result > 0)
+{
+  return a[idx];
+}
+
+// --- Negative cases (must fail verification) ---
+
+export function brokenForallRange(n: i32): void
+  requires (n > 0)
+  spec ensures (forall (let k in 0..n) (k > 0))
+{}
+
+export function brokenExistsEmpty(): void
+  spec ensures (exists (let k in 0..0) (k == 0))
+{}
+
+export function brokenFillZeros(a: FixedArray<i32>): void
+  requires (a.length > 0)
+  spec ensures (forall (let k in 0..a.length) (a[k] == 0))
+{
+  var i = 0;
+  while (i < a.length)
+    invariant (0 <= i && i <= a.length)
+    spec invariant (forall (let k in 0..i) (a[k] == 1))
+  {
+    a[i] = 1;
+    i += 1;
+  }
+}

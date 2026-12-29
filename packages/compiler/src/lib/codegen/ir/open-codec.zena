@@ -21,7 +21,7 @@ import { f64_reinterpret_i64, i64_reinterpret_f64 } from 'zena:math';
 import {
   AsExpression, BooleanLiteral, CallExpression, ClassDeclaration, ContractClause, ContractKind,
   ContractMode, DecoratedExpression, Expression, FunctionExpression, Module, Node, NodeId,
-  Parameter, RecordLiteral, TaggedTemplateExpression,
+  Parameter, QuantifierExpression, RecordLiteral, TaggedTemplateExpression,
 } from '../../ast.zena';
 import { walkEnter } from '../../visitor.zena';
 import {
@@ -43,7 +43,7 @@ import { IrBlock, IrOp } from './opcodes.zena';
 import {
   OpenBody, OpenBorrowEvent, OpenCell, OpenClauseCheck, OpenClosureEnv, OpenDecreasesMeasure,
   OpenExceptionPayload, OpenFinallyRouting, OpenInlineSlots, OpenIter,
-  OpenMoveEvent, OpenMoveKind, OpenOldValue, OpenRef, OpenRefAdoptReturn,
+  OpenMoveEvent, OpenMoveKind, OpenOldValue, OpenQuantifier, OpenRef, OpenRefAdoptReturn,
   OpenRefArrayMethod, OpenRefArrayPatOp, OpenRefAwait, OpenRefBigIntLit,
   OpenRefBoolTupleAdapt, OpenRefBoxAdapt, OpenRefCellEmpty, OpenRefCellGet,
   OpenRefCellNew, OpenRefCellSet, OpenRefCheckCancel, OpenRefClass,
@@ -1944,6 +1944,23 @@ function writeOpenSources(w: BinaryWriter, sources: OpenSources) {
     }
   }
 
+  // Bounded quantifiers (`forall` / `exists`).
+  w.i32(sources.quantifiers.length);
+  for (let q in sources.quantifiers) {
+    w.optNodeId(q.node as Node);
+    w.bool(q.isForall);
+    w.i32(q.loVal);
+    w.i32(q.hiVal);
+    w.i32(q.headerBlock);
+    w.i32(q.bodyBlock);
+    w.i32(q.bodyEndBlock);
+    w.i32(q.stepBlock);
+    w.i32(q.exitBlock);
+    w.i32(q.indexVal);
+    w.i32(q.bodyCondVal);
+    w.i32(q.resultVal);
+  }
+
   if (!sources.recordDetails) {
     return;
   }
@@ -2091,6 +2108,32 @@ function readOpenSources(
     }
     sources.decreases.push(new OpenDecreasesMeasure(
       clauseNode, header, isBackEdge, block, first, vals,
+    ));
+  }
+
+  let qCount = r.i32();
+  if (qCount < 0) { r.ok = false; return null; }
+  for (var i = 0; i < qCount; i += 1) {
+    let nodeId = r.i32();
+    let isForall = r.bool();
+    let loVal = r.i32();
+    let hiVal = r.i32();
+    let headerBlock = r.i32();
+    let bodyBlock = r.i32();
+    let bodyEndBlock = r.i32();
+    let stepBlock = r.i32();
+    let exitBlock = r.i32();
+    let indexVal = r.i32();
+    let bodyCondVal = r.i32();
+    let resultVal = r.i32();
+    let qNode = if (nodeTable != null) nodeTable.get(nodeId) else null;
+    if (!(qNode is QuantifierExpression)) {
+      r.ok = false;
+      return null;
+    }
+    sources.quantifiers.push(new OpenQuantifier(
+      qNode, isForall, loVal, hiVal, headerBlock, bodyBlock, bodyEndBlock,
+      stepBlock, exitBlock, indexVal, bodyCondVal, resultVal,
     ));
   }
 

@@ -11,7 +11,7 @@ import {
   RangeExpression, PipelineExpression, PipePlaceholder, FunctionExpression,
   CallExpression, MemberExpression, IndexExpression, ThisExpression,
   SuperExpression, NewExpression, ArrayLiteral, RecordLiteral, MapLiteral, MapEntry,
-  TupleLiteral, MatchExpression, IfExpression, ThrowExpression, TryExpression, AwaitExpression, NodeLiteral, BindingExpression, DecoratedExpression, ShieldedStatement, AssertStatement, SpecStatement,
+  TupleLiteral, MatchExpression, IfExpression, ThrowExpression, TryExpression, QuantifierExpression, AwaitExpression, NodeLiteral, BindingExpression, DecoratedExpression, ShieldedStatement, AssertStatement, SpecStatement,
   // Statements
   VariableDeclaration, UsingStatement, FunctionDeclaration, ModuleAccessorDeclaration, ExpressionStatement, BlockStatement,
   ReturnStatement, YieldStatement, BreakStatement, ContinueStatement, IfStatement,
@@ -1377,6 +1377,18 @@ export final class ScopeBuilder {
         this.#imply(WellKnown.StringIndexAlias);
         if (start != null) { this.#processExpression(start); }
         if (end != null) { this.#processExpression(end); }
+      }
+      case QuantifierExpression {variable, domain, body}: {
+        this.#imply(WellKnown.IterableInterface);
+        this.#imply(WellKnown.IteratorInterface);
+        this.#processExpression(domain);
+        this.#enterScope(ScopeKind.Block);
+        this.#current.declare(variable.name, false, variable, this.#modulePath);
+        let sym = this.#current.getLocal(variable.name) as Symbol;
+        this.#symbols.record(variable, sym);
+        this.#allVariables.push(sym);
+        this.#processExpression(body);
+        this.#exitScope();
       }
       case ThisExpression: {}
       case SuperExpression: {}

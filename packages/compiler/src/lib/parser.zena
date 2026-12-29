@@ -109,6 +109,7 @@ import {
   NewExpression,
   ThrowExpression,
   TryExpression,
+  QuantifierExpression,
   CatchClause,
   EnumDeclaration,
   EnumMember,
@@ -3175,6 +3176,27 @@ export final class Parser {
   
   #parsePrimary(): Expression {
     let startToken = this.#peek();
+
+    // Bounded quantifiers: `forall (let x in domain) (body)` / `exists (let x in domain) (body)`.
+    // Contextual: only recognized when followed by `(let ...)` so `forall(x)` / `let exists = ...` stay identifiers.
+    if ((this.#isNameAt(0, 'forall') || this.#isNameAt(0, 'exists')) &&
+        this.#peek2().kind == TokenType.LParen &&
+        this.#peek3().kind == TokenType.Let) {
+      let isForall = this.#peek().value == 'forall';
+      this.#advance(); // consume 'forall' / 'exists'
+      this.#advance(); // consume '('
+      this.#advance(); // consume 'let'
+      let varStart = this.#peek();
+      let varIdent = this.#parseIdentifier();
+      let variable = new IdentifierPattern(varIdent.name, this.#makeLocation(varStart));
+      this.#consume(TokenType.In, "Expected 'in' after quantifier variable");
+      let domain = this.#parseExpression();
+      this.#consume(TokenType.RParen, "Expected ')' after quantifier domain");
+      this.#consume(TokenType.LParen, "Expected '(' before quantifier body");
+      let body = this.#parseExpression();
+      this.#consume(TokenType.RParen, "Expected ')' after quantifier body");
+      return new QuantifierExpression(isForall, variable, domain, body, this.#makeLocation(startToken));
+    }
     
     // Boolean literals
     if (this.#match(TokenType.True)) {

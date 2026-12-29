@@ -15,7 +15,7 @@ import {
   IfExpression, IndexExpression, IsExpression, LetPatternCondition, MatchExpression,
   MemberExpression, ModuleAccessorDeclaration, NewExpression, Node, NodeLiteral,
   NullLiteral, NumberLiteral, Parameter, PipePlaceholder, PipelineExpression,
-  PropertyAssignment, RangeExpression, RecordLiteral, ReturnStatement, SpreadElement,
+  PropertyAssignment, QuantifierExpression, RangeExpression, RecordLiteral, ReturnStatement, SpreadElement,
   Statement, StringLiteral, SuperExpression, TaggedTemplateExpression, TemplateLiteral,
   ThisExpression, ThrowExpression, TryExpression, TupleLiteral, UnaryExpression,
   VariableDeclaration, contractKeyword, decreasesMeasuresOf, isOldCallee,
@@ -110,12 +110,15 @@ function checkCondition(ctx: CheckerContext, clause: ContractClause) {
     }
   }
   let prevSpec = ctx.inSpecContext;
+  let prevClause = ctx.inContractClause;
+  ctx.inContractClause = true;
   if (clause.mode == ContractMode.Spec) {
     ctx.inSpecContext = true;
   }
   let {condition} = clause;
   let conditionType = checkExpression(ctx, condition, null);
   ctx.inSpecContext = prevSpec;
+  ctx.inContractClause = prevClause;
   // An error type has been reported where it arose.
   if (!(conditionType is ErrorType)) {
     validateConditionType(ctx, conditionType, condition);
@@ -979,6 +982,10 @@ function validateInvariantExpr(
     case RangeExpression {start, end}: {
       if (start != null) { validateInvariantExpr(ctx, ownerClass, clause, start, info); }
       if (end != null) { validateInvariantExpr(ctx, ownerClass, clause, end, info); }
+    }
+    case QuantifierExpression {domain, body}: {
+      validateInvariantExpr(ctx, ownerClass, clause, domain, info);
+      validateInvariantExpr(ctx, ownerClass, clause, body, info);
     }
     case RecordLiteral {properties}: {
       for (let prop in properties) {

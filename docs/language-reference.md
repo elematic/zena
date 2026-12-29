@@ -2754,6 +2754,101 @@ known.
 Reading linear memory changes nothing. Writing it, or growing it, is an
 effect.
 
+#### Termination: `decreases`
+
+A function, method, or loop can declare a `decreases (e1, e2, ...)` clause
+giving one or more pure integer expressions ordered lexicographically. A
+`decreases` clause is always proof-only (never emitted at run time, and
+cannot be marked `debug`). The verifier checks that each measure is
+non-negative at entry and strictly decreases at each recursive call in the
+same strongly connected component or at each loop back-edge.
+
+```zena
+function gcd(a: i32, b: i32): i32
+  requires (a >= 0 && b >= 0)
+  decreases (b)
+{
+  if (b == 0) { return a; }
+  return gcd(b, a % b);
+}
+```
+
+Recursive pure functions unfolded inside contract clauses, and recursive
+`spec` functions or methods, must declare a `decreases` clause.
+
+#### Proof-only functions, methods, and statements: `spec`
+
+`spec` can also mark functions (`spec function`, `export spec function`),
+class and interface methods (`spec helper(): boolean`), and statements
+(`spec { ... }`, `spec let`, `spec var`, `spec call(...);`). Everything
+marked `spec` is type-checked and verified at compile time and erased from
+run-time WebAssembly output.
+
+```zena
+spec function boundedLemma(a: FixedArray<i32>, n: i32): void
+  requires (0 <= n && n <= a.length)
+  ensures (n >= 0)
+  decreases (n)
+{
+  if (n > 0) {
+    boundedLemma(a, n - 1);
+  }
+}
+
+function useLemma(a: FixedArray<i32>): void {
+  spec boundedLemma(a, a.length);
+  spec var steps = 0;
+  spec {
+    steps += 1;
+    assert (steps == 1);
+  }
+}
+```
+
+Inside `spec` code:
+
+- Bare `requires`, `ensures`, `invariant`, and `assert` clauses are
+  implicitly `spec` clauses; `debug` clauses are rejected.
+- Non-`spec` variables, fields, and arrays cannot be mutated, and `throw`
+  is rejected.
+- `return`, `break`, and `continue` cannot escape a `spec` statement.
+- Runtime code cannot call `spec` functions/methods or read `spec`
+  variables.
+
+#### Bounded quantifiers: `forall` and `exists`
+
+Inside contract clauses and `spec` code, `forall` and `exists` express
+bounded universal and existential conditions over a bounded `i32` range
+(`lo..hi`), an array (`FixedArray<T>`, `ImmutableArray<T>`, `Array<T>`),
+or an `Iterable<T>`:
+
+```zena
+function arrayMax(a: FixedArray<i32>): i32
+  requires (a.length > 0)
+  spec ensures (forall (let k in 0..a.length) (a[k] <= result))
+  spec ensures (exists (let x in a) (x == result))
+{
+  var max = a[0];
+  var i = 1;
+  while (i < a.length)
+    invariant (1 <= i && i <= a.length)
+    spec invariant (forall (let k in 0..i) (a[k] <= max))
+    spec invariant (exists (let k in 0..i) (a[k] == max))
+  {
+    if (a[i] > max) {
+      max = a[i];
+    }
+    i += 1;
+  }
+  return max;
+}
+```
+
+Quantifiers may be nested arbitrarily, and `forall` / `exists` remain
+contextual keywords (usable as ordinary identifiers elsewhere). Unbounded
+ranges (`0..`, `..n`, `..`) are rejected. In unmarked and `debug` clauses,
+quantifiers execute as short-circuiting loops at run time.
+
 #### Intermediate assertions: `assert`
 
 An `assert` statement is a contract clause in statement position. It has
