@@ -12,7 +12,7 @@ import { isIdentifierStart } from 'compiler/tokenizer';
 import {
   Comment, Node, Module, // Expressions
   Expression, Identifier, NumberLiteral, StringLiteral, BooleanLiteral, NullLiteral, TemplateLiteral, TaggedTemplateExpression, BinaryExpression, UnaryExpression, AssignmentExpression, AsExpression, IsExpression, RangeExpression, PipelineExpression, PipePlaceholder, FunctionExpression, CallExpression, MemberExpression, IndexExpression, ThisExpression, SuperExpression, NewExpression, ArrayLiteral, RecordLiteral, MapLiteral, TupleLiteral, MatchExpression, IfExpression, ThrowExpression, TryExpression, AwaitExpression, NodeLiteral, BindingExpression, DecoratedExpression, // Statements
-  Statement, VariableDeclaration, UsingStatement, ShieldedStatement, AssertStatement, FunctionDeclaration, ModuleAccessorDeclaration, ExpressionStatement, BlockStatement, ReturnStatement, YieldStatement, BreakStatement, ContinueStatement, IfStatement, WhileStatement, ForStatement, ForInStatement, ClassDeclaration, InterfaceDeclaration, EnumDeclaration, MixinDeclaration, TypeAliasDeclaration, Decorator, ImportDeclaration, ExportAllDeclaration, ExportFromDeclaration, DeclareFunction, SymbolDeclaration, isSymbolFieldDeclaration, // Patterns
+  Statement, VariableDeclaration, UsingStatement, ShieldedStatement, AssertStatement, SpecStatement, FunctionDeclaration, ModuleAccessorDeclaration, ExpressionStatement, BlockStatement, ReturnStatement, YieldStatement, BreakStatement, ContinueStatement, IfStatement, WhileStatement, ForStatement, ForInStatement, ClassDeclaration, InterfaceDeclaration, EnumDeclaration, MixinDeclaration, TypeAliasDeclaration, Decorator, ImportDeclaration, ExportAllDeclaration, ExportFromDeclaration, DeclareFunction, SymbolDeclaration, isSymbolFieldDeclaration, // Patterns
   Pattern, BindingPattern, IdentifierPattern, RecordPattern, TuplePattern, ArrayPattern, RestPattern, AsPattern, ClassPattern, LogicalPattern, AssignmentPattern, AbsencePattern, LiteralPattern, // Type Annotations
   TypeAnnotation, NamedTypeAnnotation, UnionTypeAnnotation, NullableTypeAnnotation, FunctionTypeAnnotation, LiteralTypeAnnotation, TemplateLiteralTypeAnnotation, RecordTypeAnnotation, TupleTypeAnnotation, InlineTypeAnnotation, ThisTypeAnnotation, // Direct Node variants
   TemplateElement, PropertyAssignment, SpreadElement, MapEntry, BindingProperty, LetPatternCondition, TypeParameter, Parameter, CaseClassParam, SealedVariant, FieldDefinition, MethodDefinition, AccessorDeclaration, SetterInfo, ConditionalConstraint, ConditionalBlock, FieldInitializer, SuperInitializer, MethodSignature, AccessorSignature, CatchClause, PropertySignature, ImportSpecifier, SymbolPropertyName, ContractClause, ContractKind, ContractMode, contractKeyword, contractModifier, decreasesMeasuresOf,
@@ -437,6 +437,7 @@ function printStatementInner(stmt: Statement): Doc {
     };
     concat(docs3(text(`${prefix}assert (`), printExpression(clause.condition), text(');')))
   }
+  case SpecStatement {body}: concat(docs2(text('spec '), printStatementInner(body)))
   case FunctionDeclaration {}: printFunctionDeclaration(stmt)
   case ModuleAccessorDeclaration {}: printModuleAccessorDeclaration(stmt)
   case ExpressionStatement {expression}: concat(docs2(printExpression(expression), text(';')))
@@ -483,6 +484,7 @@ function printVariableDeclarator(decl: VariableDeclaration) {
   let parts = new Array<Doc>();
   if (decl.exported) { parts.push(text('export ')); }
   if (decl.isLocal) { parts.push(text('local ')); }
+  if (decl.isSpec) { parts.push(text('spec ')); }
   parts.push(text(decl.kind));
   parts.push(text(' '));
   parts.push(printPattern(decl.pattern));
@@ -526,6 +528,7 @@ function printFunctionDeclaration(decl: FunctionDeclaration): Doc {
   let parts = new Array<Doc>();
   printDecorators(decl.decorators, parts);
   if (decl.exported) { parts.push(text('export ')); }
+  if (decl.isSpec) { parts.push(text('spec ')); }
   if (decl.isReadonly) { parts.push(text('readonly ')); }
   if (fn.isGenerator) { parts.push(text('gen ')); }
   if (fn.isAsync) { parts.push(text('async ')); }
@@ -1062,6 +1065,7 @@ function printMethodDefinition(method: MethodDefinition): Doc {
   if (method.isFinal) { parts.push(text('final ')); }
   if (method.isDeclare) { parts.push(text('declare ')); }
   if (method.isStatic) { parts.push(text('static ')); }
+  if (method.isSpec) { parts.push(text('spec ')); }
   if (method.isReadonly) { parts.push(text('readonly ')); }
   if (method.isGenerator) { parts.push(text('gen ')); }
   if (method.isAsync) { parts.push(text('async ')); }
@@ -1287,8 +1291,9 @@ function printInterfaceMember(member: Node): Doc {
   let doc = match (member) {
     // An interface constructor: the same node a class constructor is.
     case MethodDefinition {}: printMethodDefinition(member)
-    case MethodSignature {name, typeParameters, params, returnType, isReadonly, contracts}: {
+    case MethodSignature {name, typeParameters, params, returnType, isReadonly, contracts, isSpec}: {
       let parts = new Array<Doc>();
+      if (isSpec) { parts.push(text('spec ')); }
       if (isReadonly) { parts.push(text('readonly ')); }
       if (isOperatorMethodName(name)) { parts.push(text('operator ')); }
       // Not always an Identifier: a symbol-keyed signature such as

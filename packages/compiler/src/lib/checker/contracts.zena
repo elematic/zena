@@ -69,6 +69,8 @@ function checkDecreasesClause(ctx: CheckerContext, clause: ContractClause) {
       "A 'decreases' clause is always proof-only and cannot be marked 'debug'.",
       DiagnosticCode.TypeMismatch, clause.loc);
   }
+  let prevSpec = ctx.inSpecContext;
+  ctx.inSpecContext = true;
   for (let expr in decreasesMeasuresOf(clause)) {
     let measureType = checkExpression(ctx, expr, null);
     if (!(measureType is ErrorType) && !isIntegerMeasureType(measureType)) {
@@ -93,12 +95,27 @@ function checkDecreasesClause(ctx: CheckerContext, clause: ContractClause) {
       ));
     }
   }
+  ctx.inSpecContext = prevSpec;
 }
 
 /** Checks one condition as a boolean, and that evaluating it changes nothing. */
 function checkCondition(ctx: CheckerContext, clause: ContractClause) {
+  if (ctx.inSpecContext) {
+    if (clause.mode == ContractMode.Debug) {
+      ctx.error(
+        "A 'debug' clause cannot appear inside 'spec' code.",
+        DiagnosticCode.TypeMismatch, clause.loc);
+    } else if (clause.mode == ContractMode.Checked) {
+      clause.mode = ContractMode.Spec;
+    }
+  }
+  let prevSpec = ctx.inSpecContext;
+  if (clause.mode == ContractMode.Spec) {
+    ctx.inSpecContext = true;
+  }
   let {condition} = clause;
   let conditionType = checkExpression(ctx, condition, null);
+  ctx.inSpecContext = prevSpec;
   // An error type has been reported where it arose.
   if (!(conditionType is ErrorType)) {
     validateConditionType(ctx, conditionType, condition);

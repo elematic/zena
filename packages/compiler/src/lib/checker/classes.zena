@@ -1540,6 +1540,14 @@ export function registerClassDeclaration(ctx: CheckerContext, cd: ClassDeclarati
                 );
                 overrideInfo.receiverKind = receiverKind;
                 overrideInfo.isReadonly = md.isReadonly;
+                overrideInfo.isSpec = md.isSpec;
+                if (inheritedMethodInfo.isSpec != md.isSpec) {
+                  ctx.error(
+                    `Method '${displayMemberName(methodName)}' must match the 'spec' modifier of the method it overrides.`,
+                    DiagnosticCode.IncompatibleTypes,
+                    md.loc
+                  );
+                }
                 if (md.contracts != null) { overrideInfo.contractSource = md; }
                 members[methodName] = overrideInfo;
                 targetOwnMethods.add(methodName);
@@ -1587,6 +1595,7 @@ export function registerClassDeclaration(ctx: CheckerContext, cd: ClassDeclarati
               );
               info.receiverKind = receiverKind;
               info.isReadonly = md.isReadonly;
+              info.isSpec = md.isSpec;
               if (md.contracts != null) { info.contractSource = md; }
               members[methodName] = info;
               targetOwnMethods.add(methodName);
@@ -2083,6 +2092,7 @@ function registerConditionalBlock(
         let info = new MethodInfo(methodType, md.isAbstract, false, isPrivate, md.isFinal);
         info.receiverKind = receiverKind;
         info.isReadonly = md.isReadonly;
+        info.isSpec = md.isSpec;
         if (md.contracts != null) { info.contractSource = md; }
         classType.members[methodName] = info;
         ownMethodNames.add(methodName);
@@ -3632,6 +3642,9 @@ function readOnlyPromiseOf(
 ): String | null {
   let key = getMemberName(ctx, md.name);
   let name = displayMemberName(key);
+  if (md.isSpec) {
+    return `The 'spec' method '${name}'`;
+  }
   if (md.isReadonly) {
     return `The 'readonly' method '${name}'`;
   }
@@ -3971,6 +3984,16 @@ export function checkMethodBody(
   }
   let prevBody = ctx.enterBody(body);
   let prevFlowState = ctx.enterBodyFlow(false);
+  let prevSpec = ctx.inSpecContext;
+  let prevSpecFn = ctx.inSpecFunction;
+  let prevSpecStmt = ctx.inSpecStatement;
+  let prevSpecFloor = ctx.specBlockLoopFloor;
+  if (md.isSpec) {
+    ctx.inSpecContext = true;
+    ctx.inSpecFunction = true;
+    ctx.inSpecStatement = false;
+    ctx.specBlockLoopFloor = -1;
+  }
 
   if (md.isGenerator) {
     // The other half of the generator-disposal gate (see the
@@ -4231,6 +4254,10 @@ export function checkMethodBody(
     checkInlineBindingUses(ctx, methodBody, effectiveReturnType);
   }
 
+  ctx.inSpecContext = prevSpec;
+  ctx.inSpecFunction = prevSpecFn;
+  ctx.inSpecStatement = prevSpecStmt;
+  ctx.specBlockLoopFloor = prevSpecFloor;
   ctx.exitBody(prevBody);
   ctx.exitBodyFlow(prevFlowState);
   ctx.exitScope();

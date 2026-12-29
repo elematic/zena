@@ -35,7 +35,7 @@ import {
 } from '../../checker/template-literals.zena';
 import { canonicalIntSliceHelperName } from '../ir/template-types.zena';
 import {
-  Node, Parameter, decoratorStringArg, hasTransparentDecorator, AsExpression, IsExpression, MatchExpression, RecordLiteral, ClassPattern, MatchCase, LetPatternCondition, AsPattern, AssignmentPattern, BindingPattern, LogicalPattern, TuplePattern, ArrayPattern, RestPattern, RecordPattern, AccessorDeclaration, AccessorSignature, FieldDefinition, MethodSignature, SetterInfo, BinaryExpression, LiteralPattern, NewExpression, MethodDefinition, SymbolPropertyName, RangeExpression, ArrayLiteral, MapLiteral, TupleLiteral, Expression, TemplateElement, TaggedTemplateExpression, NodeLiteral, DecoratedExpression, ForInStatement, MemberExpression, AwaitExpression, IndexExpression, AssignmentExpression, Identifier, CallExpression, VariableDeclaration, FunctionDeclaration, ModuleAccessorDeclaration, Pattern, ImportDeclaration, DeclareFunction, ImportSpecifier, IdentifierPattern, FunctionExpression, MixinDeclaration, ClassDeclaration, Module, NumberLiteral, ThrowExpression, TryExpression, ContractClause, contractFailureMessage, ShieldedStatement, StringLiteral, SuperInitializer, TemplateLiteral, TemplateLiteralTypeAnnotation, UnaryExpression,
+  Node, Parameter, decoratorStringArg, hasTransparentDecorator, AsExpression, IsExpression, MatchExpression, RecordLiteral, ClassPattern, MatchCase, LetPatternCondition, AsPattern, AssignmentPattern, BindingPattern, LogicalPattern, TuplePattern, ArrayPattern, RestPattern, RecordPattern, AccessorDeclaration, AccessorSignature, FieldDefinition, MethodSignature, SetterInfo, BinaryExpression, LiteralPattern, NewExpression, MethodDefinition, SymbolPropertyName, RangeExpression, ArrayLiteral, MapLiteral, TupleLiteral, Expression, TemplateElement, TaggedTemplateExpression, NodeLiteral, DecoratedExpression, ForInStatement, MemberExpression, AwaitExpression, IndexExpression, AssignmentExpression, Identifier, CallExpression, VariableDeclaration, FunctionDeclaration, ModuleAccessorDeclaration, Pattern, ImportDeclaration, DeclareFunction, ImportSpecifier, IdentifierPattern, FunctionExpression, MixinDeclaration, ClassDeclaration, Module, NumberLiteral, ThrowExpression, TryExpression, ContractClause, contractFailureMessage, ShieldedStatement, SpecStatement, StringLiteral, SuperInitializer, TemplateLiteral, TemplateLiteralTypeAnnotation, UnaryExpression,
 } from '../../ast.zena';
 import {
   WasmStruct, WasmField, WasmGlobal, WasmFunction, WasmSignature, RecordDispatchInfo, TypeTestSite, isWasmConstGlobalInit, singletonClassOfConstNew, MessageOpenUse, MessageRole, asWasmSignature,
@@ -54,7 +54,7 @@ import {
 
 import { dirName, normalizePath } from '../../module-resolver.zena';
 import { Program, CompilationUnit } from '../../program.zena';
-import { walkEnter } from '../../visitor.zena';
+import { walk, walkEnter } from '../../visitor.zena';
 import { resolveImportedSymbolId } from './import-resolver.zena';
 import { WellKnown, isWellKnown } from '../../well-known.zena';
 import { stdlibLibraryOf, stdlibLibraryAnswers } from '../../stdlib-manifest.zena';
@@ -4778,7 +4778,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     // The body's own mixin scope, if it was written in a mixin: it
     // decides which member a private name in this body refers to.
     let bodyScope = mixinScopeOfNode(model, root);
-    walkEnter(root, (n) => {
+    let visitNode = (n: Node) => {
       // One field increment per node walked, on this class rather than
       // through `pass`: a compound write to a field reached through an
       // interface-typed reference does not lower ("zir unsupported:
@@ -5446,7 +5446,19 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
           }
         }
       }
-    });
+    };
+    walk(
+      root,
+      (n) => {
+        if (n is SpecStatement || (n is VariableDeclaration && n.isSpec) ||
+            (n is FunctionDeclaration && n.isSpec) || (n is MethodDefinition && n.isSpec)) {
+          return false;
+        }
+        visitNode(n);
+        return true;
+      },
+      (_) => {},
+    );
   }
 
   discoverIdentifierReferenceAsValue(ident: Identifier, model: SemanticModel, nodeType: Type): void {
@@ -5936,6 +5948,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
    * struct.
    */
   discoverFunctionDeclaration(symId: SymbolId, funcDecl: FunctionDeclaration, moduleModel: SemanticModel): void {
+    if (funcDecl.isSpec) { return; }
     // Everything below reads node types the body check writes, and
     // this is reached on demand from a use site as well as from the
     // queue walk — so the module whose bodies waited is asked here too.

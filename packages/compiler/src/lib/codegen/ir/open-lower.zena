@@ -47,7 +47,7 @@ import {
   NullLiteral, NumberLiteral, Parameter, Pattern, PipePlaceholder,
   PipelineExpression, PropertyAssignment,
   RangeExpression, RecordLiteral, RecordPattern, RestPattern, ReturnStatement, SetterInfo,
-  ShieldedStatement, SpreadElement, Statement, StringLiteral, SuperExpression, SuperInitializer,
+  ShieldedStatement, SourceLocation, SpecStatement, SpreadElement, Statement, StringLiteral, SuperExpression, SuperInitializer,
   TaggedTemplateExpression, TemplateLiteral, TemplateLiteralTypeAnnotation,
   ThisExpression, ThrowExpression, TryExpression, TupleLiteral, TuplePattern,
   UnaryExpression, UsingStatement, VariableDeclaration, WhileStatement,
@@ -2059,6 +2059,7 @@ final class OpenFunctionLowerer {
   var b: OpenBuilder;
   var returnSemType: Type = new VoidType();
   var reachable: boolean = true;
+  var inSpecLowering: boolean = false;
   var thisVal: i32 = -1;
   var receiverSym: Symbol | null = null;
   var forFlowOnly: boolean = false;
@@ -4210,6 +4211,13 @@ final class OpenFunctionLowerer {
         );
       }
       if (s is VariableDeclaration) {
+        if (s.isSpec) {
+          this.#lowerSpecRegion(s.loc, () => {
+            this.#lowerVarDecl(s);
+          });
+          i += 1;
+          continue;
+        }
         this.#lowerVarDecl(s);
         if (!this.reachable) { return -1; }
         let dropSyms = new Array<SymbolId>();
@@ -4277,7 +4285,13 @@ final class OpenFunctionLowerer {
         }
       }
       case VariableDeclaration as vd: {
-        this.#lowerVarDecl(vd);
+        if (vd.isSpec) {
+          this.#lowerSpecRegion(vd.loc, () => {
+            this.#lowerVarDecl(vd);
+          });
+        } else {
+          this.#lowerVarDecl(vd);
+        }
       }
       case ReturnStatement as rs: {
         this.#lowerReturn(rs);
@@ -4326,6 +4340,11 @@ final class OpenFunctionLowerer {
       }
       case AssertStatement {clause}: {
         this.#lowerContractClause(clause);
+      }
+      case SpecStatement {body, loc}: {
+        this.#lowerSpecRegion(loc, () => {
+          this.#lowerStmt(body);
+        });
       }
       case YieldStatement {argument}: {
         if (!this.isPresplitGen) {
@@ -5191,10 +5210,45 @@ final class OpenFunctionLowerer {
     }
   }
 
+  #lowerSpecRegion(loc: SourceLocation | null, emitBody: () => void): void {
+    if (!this.recordSources || !this.reachable || this.forFlowOnly) { return; }
+    if (this.inSpecLowering) {
+      emitBody();
+      return;
+    }
+    let evalB = this.b.newBlock();
+    this.b.br(evalB, emptyArgs());
+    this.b.switchTo(evalB);
+    this.reachable = true;
+    let first = this.body.instCount();
+    this.inSpecLowering = true;
+    emitBody();
+    this.inSpecLowering = false;
+    if (!this.reachable) { return; }
+    let bt = new BooleanType();
+    let cond = this.#recordValType(this.b.constI32(1, this.#openTypeOf(bt)), bt);
+    let passB = this.b.newBlock();
+    let failB = this.b.newBlock();
+    let checkInst = this.b.brIf(cond, passB, emptyArgs(), failB, emptyArgs());
+    this.b.switchTo(failB);
+    this.b.unreachable();
+    var sources = this.body.sources;
+    if (sources == null) {
+      sources = new OpenSources(false);
+      this.body.sources = sources;
+    }
+    let marker = new ContractClause(
+      ContractKind.Assert, new BooleanLiteral(true, loc), ContractMode.Spec, 'spec', loc,
+    );
+    sources.clauses.push(new OpenClauseCheck(
+      marker, cond, first, checkInst, passB, evalB, 0, -1, null, false, false, false, true,
+    ));
+    this.b.switchTo(passB);
+    this.reachable = true;
+  }
+
   #lowerDecreasesMeasure(clause: ContractClause, header: i32, isBackEdge: boolean): void {
     if (!this.recordSources || !this.reachable || this.forFlowOnly) { return; }
-    let entryBlock = this.b.currentBlock();
-    let entryPos = this.body.blocks[entryBlock].insts.length;
     let evalB = this.b.newBlock();
     this.b.br(evalB, emptyArgs());
     this.b.switchTo(evalB);
@@ -5220,7 +5274,7 @@ final class OpenFunctionLowerer {
       this.body.sources = sources;
     }
     sources.clauses.push(new OpenClauseCheck(
-      clause, cond, first, checkInst, passB, entryBlock, entryPos, header, null, false, false, false,
+      clause, cond, first, checkInst, passB, evalB, 0, header, null, false, false, false,
     ));
     sources.decreases.push(new OpenDecreasesMeasure(
       clause, header, isBackEdge, doneBlock, first, vals,

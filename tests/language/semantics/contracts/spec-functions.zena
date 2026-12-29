@@ -1,0 +1,96 @@
+// @mode: check
+
+// Valid spec functions, spec methods, and spec statements.
+export spec function specHelper(x: i32): i32
+  requires (x >= 0)
+  ensures (result >= 0)
+{
+  var local = x;
+  local += 1;
+  assert (local >= 1);
+  return local;
+}
+
+class Holder {
+  var value: i32;
+  new(this.value);
+
+  spec checkValue(): boolean {
+    return this.value >= 0;
+  }
+
+  useSpec(): i32
+    spec requires (this.checkValue())
+  {
+    spec let snap = this.value;
+    spec var count = 0;
+    spec {
+      count += 1;
+      assert (count == 1 && snap == this.value);
+    }
+    spec specHelper(0);
+    return this.value;
+  }
+}
+
+// Calling a `spec` function from runtime code is rejected.
+function badCallRuntime(): i32 {
+  return specHelper(1); // @error: is declared 'spec'
+}
+
+// Calling a `spec` function from an unmarked `requires` is rejected.
+function badCallCheckedClause(x: i32): i32
+  requires (specHelper(x) > 0) // @error: is declared 'spec'
+{
+  return x;
+}
+
+// Reading a `spec let` from runtime code is rejected.
+function badReadSpecLocal(x: i32): i32 {
+  spec let g = x + 1;
+  return g; // @error: is declared 'spec'
+}
+
+// Calling a `spec` method from runtime code is rejected.
+function badCallSpecMethod(h: Holder): boolean {
+  return h.checkValue(); // @error: is declared 'spec'
+}
+
+// `debug` clauses inside `spec` functions or `spec` blocks are rejected.
+spec function badDebugInSpec(x: i32): i32
+  debug requires (x >= 0) // @error: A 'debug' clause cannot appear inside 'spec' code.
+{
+  debug assert (x >= 0); // @error: A 'debug' clause cannot appear inside 'spec' code.
+  return x;
+}
+
+// Mutating non-`spec` locals, fields, or arrays inside `spec` code is rejected.
+function badMutations(h: Holder, xs: FixedArray<i32>): void {
+  var real = 0;
+  spec {
+    real = 1; // @error: Cannot assign to non-'spec' variable
+    h.value = 2; // @error: Cannot mutate fields or array elements inside 'spec' code.
+    xs[0] = 3; // @error: Cannot mutate fields or array elements inside 'spec' code.
+  }
+}
+
+// `return`, `break`, `continue`, `throw` escaping a `spec` statement are rejected.
+function badControlFlow(n: i32): i32 {
+  var i = 0;
+  while (i < n) {
+    spec {
+      if (i == 0) {
+        return 0; // @error: Cannot 'return' from inside a 'spec' statement.
+      }
+      if (i == 1) {
+        break; // @error: Cannot 'break' out of a 'spec' statement.
+      }
+      if (i == 2) {
+        continue; // @error: Cannot 'continue' out of a 'spec' statement.
+      }
+      throw new Error('nope'); // @error: Cannot 'throw' inside 'spec' code.
+    }
+    i += 1;
+  }
+  return i;
+}

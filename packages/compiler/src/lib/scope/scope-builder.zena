@@ -11,7 +11,7 @@ import {
   RangeExpression, PipelineExpression, PipePlaceholder, FunctionExpression,
   CallExpression, MemberExpression, IndexExpression, ThisExpression,
   SuperExpression, NewExpression, ArrayLiteral, RecordLiteral, MapLiteral, MapEntry,
-  TupleLiteral, MatchExpression, IfExpression, ThrowExpression, TryExpression, AwaitExpression, NodeLiteral, BindingExpression, DecoratedExpression, ShieldedStatement, AssertStatement,
+  TupleLiteral, MatchExpression, IfExpression, ThrowExpression, TryExpression, AwaitExpression, NodeLiteral, BindingExpression, DecoratedExpression, ShieldedStatement, AssertStatement, SpecStatement,
   // Statements
   VariableDeclaration, UsingStatement, FunctionDeclaration, ModuleAccessorDeclaration, ExpressionStatement, BlockStatement,
   ReturnStatement, YieldStatement, BreakStatement, ContinueStatement, IfStatement,
@@ -700,11 +700,14 @@ export final class ScopeBuilder {
           }
         }
       }
-      case FunctionDeclaration {name as namePat, func, exported}: {
+      case FunctionDeclaration {name as namePat, func, exported, isSpec}: {
         // Same predeclaration as an annotated `let f = () => ...`, which is
         // what makes forward references and mutual recursion work.
         this.#current.declare(namePat.name, false, namePat, this.#modulePath);
         let sym = this.#current.getLocal(namePat.name) as Symbol;
+        if (isSpec) {
+          sym.isSpec = true;
+        }
         var full = func.returnType != null;
         for (let p in func.params) {
           if (p.typeAnnotation == null && !p.isThisParam && p.defaultValue == null) {
@@ -765,7 +768,10 @@ export final class ScopeBuilder {
       case AssertStatement {clause}: {
         this.#processExpression(clause.condition);
       }
-      case VariableDeclaration {kind, pattern, typeAnnotation, init, exported, decorators}: {
+      case SpecStatement {body}: {
+        this.#processStatement(body);
+      }
+      case VariableDeclaration {kind, pattern, typeAnnotation, init, exported, decorators, isSpec}: {
         if (decorators != null) {
           this.#processDecorators(decorators);
         }
@@ -786,6 +792,7 @@ export final class ScopeBuilder {
               this.#current.declare(name, kind == "var", pat, this.#modulePath);
               let sym = this.#current.getLocal(name) as Symbol;
               sym.hasFullSignature = typeAnnotation != null;
+              if (isSpec) { sym.isSpec = true; }
               this.#symbols.record(pat, sym);
               this.#allVariables.push(sym);
               if (exported) {
@@ -800,6 +807,7 @@ export final class ScopeBuilder {
               // the checker reports once this pattern resolves to that
               // symbol (`bindPattern`): left unresolved, it reached codegen.
               let sym = this.#current.getLocal(name) as Symbol;
+              if (isSpec && sym.declaration === pat) { sym.isSpec = true; }
               this.#symbols.record(pat, sym);
               if (sym.declaration === pat) {
                 this.#allVariables.push(sym);

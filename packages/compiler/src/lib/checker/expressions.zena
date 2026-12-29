@@ -307,6 +307,13 @@ function checkExpressionInner(
     let resolved = ctx.resolveIdentifier(expr);
     if (resolved != null) {
       let idSym = ctx.model.resolve(expr);
+      if (idSym != null && idSym.resolveTarget().isSpec && !ctx.inSpecContext) {
+        ctx.error(
+          `'${name}' is declared 'spec' and can only be used in 'spec' code or 'spec' clauses.`,
+          DiagnosticCode.TypeMismatch,
+          loc
+        );
+      }
       if (idSym != null && !ctx.isMoveCheckSuppressed(expr.id as i32)) {
         if (let ModuleAccessorDeclaration {getter} = idSym.resolveTarget().declaration) {
           if (getter == null) {
@@ -441,6 +448,13 @@ function checkExpressionInner(
             loc
           );
           return new ErrorType();
+        } else if ((ctx.inSpecFunction || ctx.inSpecStatement) && !targetSym.isSpec) {
+          ctx.error(
+            `Cannot assign to non-'spec' variable '${name}' inside 'spec' code.`,
+            DiagnosticCode.InvalidAssignment,
+            loc
+          );
+          return new ErrorType();
         }
         let target = targetSym.id;
         let assignmentId = expr.id as i32;
@@ -452,6 +466,17 @@ function checkExpressionInner(
           ctx.model.lastAssignment[target] = assignmentId;
         }
       }
+    }
+
+    // Disallow mutating fields or array elements inside `spec` functions/statements.
+    if ((ctx.inSpecFunction || ctx.inSpecStatement) && (left is MemberExpression || left is IndexExpression)) {
+      checkExpression(ctx, value, null);
+      ctx.error(
+        "Cannot mutate fields or array elements inside 'spec' code.",
+        DiagnosticCode.InvalidAssignment,
+        loc
+      );
+      return new ErrorType();
     }
 
     // Check for read-only indexer assignment: arr[i] = x
@@ -1936,6 +1961,13 @@ function checkExpressionInner(
   }
 
   case ThrowExpression {argument, loc}: {
+    if (ctx.inSpecContext) {
+      ctx.error(
+        "Cannot 'throw' inside 'spec' code.",
+        DiagnosticCode.TypeMismatch,
+        loc
+      );
+    }
     let deps = ctx.currentDependencies();
     if (deps != null) {
       deps.needsExceptionInfra = true;
