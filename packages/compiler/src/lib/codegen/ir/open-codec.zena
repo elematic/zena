@@ -90,7 +90,7 @@ import {
 import { OpenZirCache } from './open-cache.zena';
 
 /** Current binary `.zir` cache artifact format version. */
-export let OPEN_ZIR_FORMAT_VERSION: i32 = 3;
+export let OPEN_ZIR_FORMAT_VERSION: i32 = 4;
 
 /**
  * Computes a deterministic 64-bit FNV-1a hex cache key over
@@ -527,6 +527,10 @@ export final class OpenZirTypeResolver {
         if ((ta.typeArguments == null || (ta.typeArguments as Array<Type>).length == 0) &&
             ta.declaringModule != '') {
           this.#registerNominal(ta as Type, `alias:${ta.declaringModule}::${ta.name}`);
+        }
+        let decl = ta.declaration;
+        if (decl != null) {
+          this.register(decl as Type, unitPath, tpNext);
         }
         let tas = ta.typeArguments;
         if (tas != null) {
@@ -4075,6 +4079,8 @@ function writeSelfContainedType(
       w.str(ta.declaringModule);
       w.bool(ta.isDistinct);
       w.bool(ta.isOpaque);
+      w.bool(ta.isStructuralRefinement);
+      w.str(ta.intrinsicName ?? '');
       if (!writeSelfContainedType(w, ta.target, resolver, depth - 1)) { return false; }
       if (tas != null) {
         w.i32(tas.length);
@@ -4280,6 +4286,8 @@ function readSelfContainedType(
     let declMod = r.str();
     let isDist = r.bool();
     let isOpq = r.bool();
+    let isStructRef = r.bool();
+    let intrinsic = r.str();
     let target = readSelfContainedType(r, resolver);
     let taLen = r.i32();
     var tas: Array<Type> | null = null;
@@ -4293,7 +4301,21 @@ function readSelfContainedType(
       tas = arr;
     }
     if (target == null) { return null; }
-    return new TypeAliasType(name, null, target, isDist, tas, isOpq, declMod);
+    let inst = new TypeAliasType(name, null, target, isDist, tas, isOpq, declMod);
+    inst.isStructuralRefinement = isStructRef;
+    inst.intrinsicName = if (intrinsic != '') intrinsic else null;
+    if (declMod != '') {
+      let decl = resolver.lookupNominal(`alias:${declMod}::${name}`);
+      if (decl is TypeAliasType) {
+        inst.typeParameters = decl.typeParameters;
+        inst.predicate = decl.predicate;
+        inst.declaration = decl;
+        if (inst.intrinsicName == null) {
+          inst.intrinsicName = decl.intrinsicName;
+        }
+      }
+    }
+    return inst;
   }
   if (tag == TP_ARRAY) {
     let key = r.str();
