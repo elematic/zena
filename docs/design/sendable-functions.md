@@ -2,18 +2,21 @@
 
 ## Status
 
-Proposal. Its first two steps are built. A module variable and a
-`static` field can be declared `local`, and the compiler records the
-word on the declaration ([Module state](#module-state)). The standard
-library declares all of its module state `local`. Nothing checks the
-word yet.
+Proposal. The first three steps of its
+[implementation order](#implementation-order) are built. A module
+variable and a
+`static` field can be declared `local`
+([Module state](#module-state)), and the standard library declares all
+of its module state `local`. The compiler reports a use of ordinary
+module state in code that a worker can run ([Reach](#reach)).
+[What is built](#what-is-built) lists where that check does less than
+this document describes.
 
-A program still sends a function with the design this document would
-replace: a function crosses to a worker when it is written as the
-argument for a parameter of the library type `SendableFunction<F>`
-([concurrency.md](./concurrency.md#closures-that-cross)). That design
-checks what a closure captures. It does not check the module variables
-a function uses, so the first example below compiles today.
+A program still sends a function the way it did before this document:
+a function crosses to a worker when it is written as the argument for
+a parameter of the library type `SendableFunction<F>`
+([concurrency.md](./concurrency.md#closures-that-cross)). The check
+runs at those arguments, so the first example below is an error today.
 
 Four things in this document are decided.
 [Decision 4 of concurrency.md](./concurrency.md#decisions) records two
@@ -489,6 +492,67 @@ is, the closure has a body for each set of type arguments that the
 program uses, and each of those bodies is a starting point of the
 reach.
 
+### What is built
+
+The check is `workerStateUses` in
+[open-worker-reach.zena](../../packages/compiler/src/lib/codegen/ir/open-worker-reach.zena).
+It is the last step of type-checking a program (`checkWorkerReach` in
+[compiler.zena](../../packages/compiler/src/lib/compiler.zena)), after
+the check of `spec` clauses, and it runs only when the program imports
+`zena:worker`. `zena check`, a build and the editor all type-check a
+program this way, so all three report the error. A library that has an
+error of another kind is not searched for crossing points until that
+error is fixed.
+
+The check collects the reach by the four rules above. It differs from
+what this document describes in three places:
+
+- A crossing point is an argument for a `SendableFunction<F>`
+  parameter or for a `FunctionId<F>` parameter. The check looks for
+  crossing points in the functions of the program's own libraries and
+  in every function that those functions call, directly or through
+  other calls. It does not look in a function of a package that
+  nothing in the program calls.
+- The classes that can arrive in a message are taken from these types:
+  the parameter types and the result type of the function that
+  crosses, the types of the variables that a closure captured, and the
+  type arguments of a class or interface of `zena:worker` that a body
+  in the reach names. A body that names `Receiver<Job>` gives `Job`. A
+  type parameter among these types gives no class. So when a generic
+  function reads a `T` from a channel and calls a method on it through
+  an interface, the reach can lack that method of the class that `T`
+  stands for, and a use of module state in the method is then not
+  reported.
+- A module `let` whose initializer calls a host function is treated as
+  a constant when nothing in its value can be assigned, so reading it
+  in a worker is no error. [Decision 7](#decisions) would make it
+  module state, and is open.
+
+A body in the reach is read with its `debug` clauses and without its
+`spec` clauses, because a `spec` clause never runs.
+
+The compiler leaves the body of a standard library function unchecked
+until something needs it, and `zena check` needs few of them. The
+reach check needs every body it walks. So `zena check` on a program
+that uses workers now type-checks the standard library bodies that the
+workers' code leads to. A build type-checks those bodies anyway. For
+[mandelbrot.zena](../../examples/workers/mandelbrot.zena) the reach
+check takes about as long as the rest of the type check, and about a
+tenth of the time of a build. The module that the build writes has the
+same bytes with the reach check and without it.
+
+[open-writes.zena](../../packages/compiler/src/lib/codegen/ir/open-writes.zena)
+already computes, for each function, the module state that the
+function and everything it calls can read and assign. The reach check
+does not use that result. For a call through an interface,
+`open-writes.zena` counts the method in every class of the program,
+and rule 3 counts only the classes that a worker can have an object
+of. So the reach check walks the bodies itself. For each body the
+compiler keeps a list of the functions, variables and classes that the
+body names
+([open-summary.zena](../../packages/compiler/src/lib/codegen/ir/open-summary.zena)),
+and the walk reads those lists.
+
 ## Representation
 
 This section is a sketch, and none of it is measured.
@@ -713,7 +777,8 @@ it is part of decision 4 of concurrency.md.
    today: an argument for a `SendableFunction<F>` parameter and an
    argument for a `FunctionId<F>` parameter. The error has the chain
    of calls. This step gives the overview's program its error, and it
-   does not depend on the steps after it.
+   does not depend on the steps after it. This step is built
+   ([What is built](#what-is-built)).
 4. The `sendable` function type: the parser, the type and its subtype
    rule, the conversions, and the representation. `run` and `map` take
    it, and `SendableFunction<F>` is removed.

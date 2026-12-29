@@ -1,0 +1,57 @@
+// @mode: check
+// @compileTarget: zena-component
+
+// A call through an interface, or of a method that a subclass
+// overrides, leads to the method of each class that a worker can have
+// an object of. Here the worker's code constructs a `CountingLog` and a
+// `LoudStep`, so their methods are checked.
+
+import {SendableFunction} from 'zena:worker';
+
+var written = 0;
+var steps = 0;
+
+interface Log {
+  write(line: String): void;
+}
+
+class CountingLog implements Log {
+  write(line: String): void {
+    written += 1;
+  }
+}
+
+class Step {
+  run(): void {}
+}
+
+class LoudStep extends Step {
+  run(): void {
+    steps += 1;
+  }
+}
+
+function report(log: Log): void {
+  log.write('done');
+}
+
+function runStep(step: Step): void {
+  step.run();
+}
+
+function work(): i32 {
+  report(new CountingLog());
+  return 1;
+}
+
+function stepping(): i32 {
+  runStep(new LoudStep());
+  return 1;
+}
+
+function later(work: SendableFunction<() => i32>): void {}
+
+export function main(): void {
+  later(work); // @error: 'work' crosses to another instance, and it calls 'report', which calls 'write' of 'CountingLog', which assigns the module variable 'written'.
+  later(stepping); // @error: 'stepping' crosses to another instance, and it calls 'runStep', which calls 'run' of 'LoudStep', which assigns the module variable 'steps'.
+}

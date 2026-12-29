@@ -1525,78 +1525,152 @@ export final class OpenProgram {
   collectReachableFrom(
     roots: GrowableArray<OpenFunction>,
     includeDebugClauses: boolean = false,
+    includeAllClauses: boolean = true,
   ): GrowableArray<OpenFunction> {
     let visitedKeys = new HashSet<String>();
     let worklist = new Array<OpenFunction>();
-    let enqueue = (fn: OpenFunction | null) => {
-      if (fn == null || visitedKeys.has(fn.key)) { return; }
+    let enqueue = (fn: OpenFunction, kind: OpenEdgeKind, owner: ClassType | null) => {
+      if (visitedKeys.has(fn.key)) { return; }
       visitedKeys.add(fn.key);
       worklist.push(fn);
     };
     for (let root in roots) {
-      enqueue(root);
+      enqueue(root, OpenEdgeKind.Named, null);
     }
     var wi = 0;
     while (wi < worklist.length) {
       let fn = worklist[wi];
       wi += 1;
-      let body = this.ensureLowered(fn);
-      if (body == null) { continue; }
-      let summary = getOrComputeSummary(fn, body, includeDebugClauses);
-      for (let fd in summary.calledFunctions) {
-        enqueue(this.resolveTopLevel(fd.unitPath, fd.symbolId, fd.name, fd.chosenOverload));
-      }
-      for (let gd in summary.accessedGlobals) {
-        enqueue(this.resolveModuleAccessor(gd.unitPath, gd.symbolId, gd.isWritten));
-      }
-      for (let md in summary.memberAccesses) {
-        let ct = md.classType;
-        if (ct == null) { continue; }
-        if (md.isStatic) {
-          if (md.isMethod) {
-            enqueue(this.resolveClassMethod(ct, md.key, true, md.slotName));
-          } else {
-            enqueue(this.resolveClassAccessor(ct, md.key, true, md.isWrite));
-          }
-        } else if (md.isMethod) {
-          for (let target in this.resolveMethodOverrides(ct, md.key, md.slotName)) {
-            enqueue(target);
-          }
-        } else {
-          enqueue(this.resolveClassAccessor(ct, md.key, false, md.isWrite));
-          for (let sub in this.hierarchy.allSubclasses(ct)) {
-            enqueue(this.resolveClassAccessor(sub, md.key, false, md.isWrite));
-          }
-        }
-      }
-      for (let cd in summary.ctorCalls) {
-        enqueue(this.resolveConstructor(cd.classType, cd.ctorName));
-        var sup = cd.classType.superType;
-        while (sup != null) {
-          enqueue(this.resolveConstructor(sup, '<constructor>'));
-          sup = sup.superType;
-        }
-      }
-      for (let icd in summary.ifaceCtors) {
-        enqueue(this.resolveInterfaceNewRef(new OpenRefInterfaceNew(icd.interfaceType, icd.ctorName)));
-      }
-      for (let ic in summary.ifaceCalls) {
-        let ref = new OpenRefInterfaceMethod(ic.interfaceType, ic.key, ic.typeArgs, ic.chosenOverload);
-        for (let target in this.resolveInterfaceTargets(ref)) {
-          enqueue(target);
-        }
-      }
-      for (let clNode in summary.closures) {
-        let cl = this.registerClosure(
-          this.program.unitFor(fn.unitPath) as CompilationUnit,
-          clNode,
-          fn.classType ?? fn.lexicalClass,
-        );
-        enqueue(cl);
-      }
+      let summary = this.summaryOf(fn, includeDebugClauses, includeAllClauses);
+      if (summary == null) { continue; }
+      this.forEachEdge(fn, summary, enqueue);
     }
     return worklist;
   }
+
+  /**
+   * The summary of `fn`'s body, or null when `fn` has no body. Summaries
+   * are cached with the body, one for each pair of the two flags.
+   */
+  summaryOf(
+    fn: OpenFunction,
+    includeDebugClauses: boolean = false,
+    includeAllClauses: boolean = true,
+  ): OpenBodySummary | null {
+    let body = this.ensureLowered(fn);
+    if (body == null) { return null; }
+    return getOrComputeSummary(fn, body, includeDebugClauses, includeAllClauses);
+  }
+
+  /**
+   * Calls `visit` with each body that the body of `fn` can lead to,
+   * going by `summary`: the functions, constructors and accessors it
+   * names, the closures it creates, and for a call of a method that can
+   * be overridden or of an interface's method, that method in every
+   * class of the program that has one.
+   *
+   * `owner` is the class the target was found for. A caller that knows
+   * which classes can have objects, as the reach of code that runs in a
+   * worker does (`open-worker-reach.zena`), leaves out an
+   * `OpenEdgeKind.Override` or `OpenEdgeKind.Interface` target whose
+   * owner has none.
+   */
+  forEachEdge(
+    fn: OpenFunction,
+    summary: OpenBodySummary,
+    visit: (target: OpenFunction, kind: OpenEdgeKind, owner: ClassType | null) => void,
+  ): void {
+    let named = (target: OpenFunction | null, owner: ClassType | null) => {
+      if (target != null) { visit(target, OpenEdgeKind.Named, owner); }
+    };
+    for (let fd in summary.calledFunctions) {
+      named(this.resolveTopLevel(fd.unitPath, fd.symbolId, fd.name, fd.chosenOverload), null);
+    }
+    for (let gd in summary.accessedGlobals) {
+      named(this.resolveModuleAccessor(gd.unitPath, gd.symbolId, gd.isWritten), null);
+    }
+    for (let md in summary.memberAccesses) {
+      let ct = md.classType;
+      if (ct == null) { continue; }
+      if (md.isStatic) {
+        if (md.isMethod) {
+          named(this.resolveClassMethod(ct, md.key, true, md.slotName), ct);
+        } else {
+          named(this.resolveClassAccessor(ct, md.key, true, md.isWrite), ct);
+        }
+      } else if (md.isMethod) {
+        let own = this.resolveClassMethod(ct, md.key, false, md.slotName);
+        if (own != null && own.kind == OpenFunctionKind.Method) {
+          visit(own, OpenEdgeKind.Named, ct);
+        }
+        for (let sub in this.hierarchy.allSubclasses(ct)) {
+          let target = this.resolveClassMethod(sub, md.key, false, md.slotName);
+          if (target != null && target.kind == OpenFunctionKind.Method) {
+            visit(target, OpenEdgeKind.Override, sub);
+          }
+        }
+      } else {
+        named(this.resolveClassAccessor(ct, md.key, false, md.isWrite), ct);
+        for (let sub in this.hierarchy.allSubclasses(ct)) {
+          let target = this.resolveClassAccessor(sub, md.key, false, md.isWrite);
+          if (target != null) { visit(target, OpenEdgeKind.Override, sub); }
+        }
+      }
+    }
+    for (let cd in summary.ctorCalls) {
+      named(this.resolveConstructor(cd.classType, cd.ctorName), cd.classType);
+      var sup = cd.classType.superType;
+      while (sup != null) {
+        named(this.resolveConstructor(sup, '<constructor>'), sup);
+        sup = sup.superType;
+      }
+    }
+    for (let icd in summary.ifaceCtors) {
+      named(
+        this.resolveInterfaceNewRef(new OpenRefInterfaceNew(icd.interfaceType, icd.ctorName)),
+        null,
+      );
+    }
+    for (let ic in summary.ifaceCalls) {
+      let isGetter = ic.key.startsWith('get#');
+      let isSetter = ic.key.startsWith('set#');
+      let propKey = if (isGetter || isSetter) ic.key.sliceBytes(4, ic.key.length) else ic.key;
+      for (let ct in this.hierarchy.allImplementors(ic.interfaceType)) {
+        let target = if (isGetter || isSetter) {
+          this.resolveClassAccessor(ct, propKey, false, isSetter)
+        } else {
+          this.resolveClassMethod(ct, ic.key, false)
+        };
+        if (target != null) { visit(target, OpenEdgeKind.Interface, ct); }
+      }
+    }
+    let unit = this.program.unitFor(fn.unitPath);
+    if (unit != null) {
+      for (let clNode in summary.closures) {
+        visit(
+          this.registerClosure(unit, clNode, fn.classType ?? fn.lexicalClass),
+          OpenEdgeKind.Closure,
+          null,
+        );
+      }
+    }
+  }
+}
+
+/** How one body leads to another (`OpenProgram.forEachEdge`). */
+export enum OpenEdgeKind {
+  /**
+   * The body names the target: a call of a function, a constructor, an
+   * accessor or a method of the class the call is typed with, or a
+   * function used as a value.
+   */
+  Named,
+  /** The target is the method or accessor that a subclass has for a call. */
+  Override,
+  /** The target is the method or accessor that a class has for a call through an interface. */
+  Interface,
+  /** The body creates the target, a closure. */
+  Closure,
 }
 
 /**
@@ -1747,14 +1821,15 @@ function getOrComputeSummary(
   fn: OpenFunction,
   body: OpenBody,
   includeDebugClauses: boolean,
+  includeAllClauses: boolean,
 ): OpenBodySummary {
   let cache = openCacheOf(fn.model);
-  let sumKey = openSummaryKey(fn.key, true, includeDebugClauses);
+  let sumKey = openSummaryKey(fn.key, includeAllClauses, includeDebugClauses);
   let cached = cache.getSummary(sumKey);
   if (cached != null) {
     return cached;
   }
-  let computed = summarizeOpenBody(body, true, includeDebugClauses);
+  let computed = summarizeOpenBody(body, includeAllClauses, includeDebugClauses);
   cache.putSummary(sumKey, computed);
   return computed;
 }

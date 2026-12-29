@@ -1497,10 +1497,43 @@ is meant to be used that way: code that runs in a worker reads and
 assigns the worker's copy. A task queue that each instance fills for
 itself is `local`, and so is a cache that each worker keeps.
 
-The word is recorded on the declaration and changes nothing about how
-the variable is compiled. No rule reads it yet. The rule it is for
-refuses a use of a variable that is not `local` in code that runs in a
-worker (`docs/design/sendable-functions.md`).
+The word changes nothing about how the variable is compiled. One rule
+reads it: code that runs in a worker may not read or assign a library
+variable or a `static` field whose value can change, unless the
+declaration is `local`. A value can change when the declaration is a
+`var`, and when it is a `let` whose value has something assignable in
+it, such as a `HashMap` or an object with a `var` field. A `let` of a
+number, a `String` or a record of them is a constant, and any code may
+read it.
+
+```zena
+var hashed = 0;
+
+function hashFile(path: String): i32 {
+  hashed += 1;
+  return path.utf8.length;
+}
+
+// error: 'hashFile' crosses to another instance, and it assigns the
+// module variable 'hashed'. Each instance has its own 'hashed'.
+// Declare it 'local var' if that is meant.
+let sizes = await pool.map(paths, hashFile);
+```
+
+Each worker would add to its own `hashed`, and the `hashed` of the
+instance that called `map` would stay 0. With `local var hashed` the
+program compiles, and the declaration says that each instance counts
+for itself.
+
+The rule covers a function that is sent to a worker and everything the
+function leads to: the functions it calls, the closures it creates,
+the methods of the classes that a worker can have an object of, and
+the initializers of the variables it reads. A function is sent where a
+closure or a function's name is written as the argument for a
+`SendableFunction<F>` parameter of `zena:worker`, such as the one of
+`pool.run`, or for a `FunctionId<F>` parameter, such as the one of
+`spawn`. The error is reported at that argument and names the calls
+that lead to the variable (`docs/design/sendable-functions.md`).
 
 `local` goes after `export` and `static`, before `let` or `var`. It is
 an error on a variable inside a function and on a field that is not

@@ -1,0 +1,37 @@
+// @mode: check
+// @compileTarget: zena-component
+
+// The rule covers what a function that crosses calls, and the closures
+// it creates. The error is at the place where the function crosses,
+// and names the calls that lead to the variable.
+
+import {SendableFunction} from 'zena:worker';
+
+var hashed = 0;
+var longest = 0;
+
+function count(): void {
+  hashed += 1;
+}
+
+function hashFile(path: String): i32 {
+  count();
+  return 1;
+}
+
+function lengths(paths: ImmutableArray<String>): i32 {
+  let all = paths.map((path) => {
+    longest = 1;
+    return 1;
+  });
+  return all.length;
+}
+
+function later<R>(work: SendableFunction<() => R>): void {}
+
+export function main(): void {
+  let path = 'a.txt';
+  later(() => hashFile(path)); // @error: This closure crosses to another instance, and it calls 'hashFile', which calls 'count', which assigns the module variable 'hashed'. Each instance has its own 'hashed'. Declare it 'local var' if that is meant.
+  let paths = ['a.txt', 'b.txt'];
+  later(() => lengths(paths)); // @error: This closure crosses to another instance, and it calls 'lengths', which creates a closure, which assigns the module variable 'longest'.
+}

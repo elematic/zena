@@ -45,6 +45,7 @@ import { Diagnostic, DiagnosticCode, DiagnosticSeverity, SourceSpan, spanOf } fr
 import {
   OpenAnalysisSession, OpenPurityChecker, describeOpenCause, openCauseLocation,
 } from './codegen/ir/open-effects.zena';
+import { workerStateUses } from './codegen/ir/open-worker-reach.zena';
 import { SemanticModel } from './semantic-model.zena';
 import { nowMs, performance } from './time.zena';
 import {
@@ -1721,6 +1722,84 @@ function checkPurityObligations(
 }
 
 /**
+ * Reports each use of ordinary module state by code that runs in a
+ * worker, at the place where the function that leads to it crosses
+ * (docs/design/sendable-functions.md, "Reach").
+ *
+ * Like a purity verdict, this depends on bodies in every library, so
+ * every check settles it again, and first takes out what the settling
+ * before reported. A program that does not load `zena:worker` has no
+ * function that crosses and is not walked.
+ *
+ * `localPaths` are the libraries being checked. The crossing points are
+ * the ones their functions lead to, in whichever library those are. A
+ * library with errors is passed over as a place to start, as the purity
+ * check passes over one: its bodies may hold nodes without types. A
+ * body of such a library that the walk comes to is skipped when it does
+ * not lower. `session` is the one the purity check made, when it made
+ * one.
+ */
+function checkWorkerReach(
+  files: GrowableArray<SourceFile>,
+  allResults: HashMap<String, CheckResult>,
+  localPaths: Set<String>,
+  session: OpenAnalysisSession | null,
+): OpenAnalysisSession | null {
+  var loadsWorkers = false;
+  let targetPaths = new Array<String>();
+  for (let file in files) {
+    if (let (true, checkResult) = allResults.get(file.path)) {
+      let {model, diagnostics} = checkResult;
+      dropDiagnostics(diagnostics, DiagnosticCode.WorkerModuleState);
+      dropDiagnostics(model.diagnostics, DiagnosticCode.WorkerModuleState);
+      if (file.path.startsWith('zena:worker/')) { loadsWorkers = true; }
+      if (!localPaths.has(file.path)) { continue; }
+      var hasErrors = false;
+      for (let reported in diagnostics) {
+        if (reported.severity == DiagnosticSeverity.Error) { hasErrors = true; }
+      }
+      if (!hasErrors) {
+        targetPaths.push(file.path);
+      }
+    }
+  }
+  if (!loadsWorkers || targetPaths.length == 0) {
+    return session;
+  }
+
+  var analysis = session;
+  if (analysis == null) {
+    let units = new Array<CompilationUnit>();
+    for (let file in files) {
+      if (let (true, checkResult) = allResults.get(file.path)) {
+        units.push({ ast: file.ast, model: checkResult.model });
+      }
+    }
+    analysis = new OpenAnalysisSession(new Program(units, null), targetPaths, true);
+  } else {
+    analysis.ensureUnits(targetPaths);
+  }
+
+  for (let use in workerStateUses(analysis.openProgram, targetPaths)) {
+    let {crossing} = use;
+    if (let (true, checkResult) = allResults.get(crossing.unitPath)) {
+      let loc = crossing.site.loc;
+      let span: SourceSpan | null = if (loc != null) {
+        spanOf(loc, checkResult.model.sourcePath)
+      } else {
+        null
+      };
+      let diagnostic = new Diagnostic(
+        DiagnosticCode.WorkerModuleState, use.message, DiagnosticSeverity.Error, span
+      );
+      checkResult.diagnostics.push(diagnostic);
+      checkResult.model.addDiagnostic(diagnostic);
+    }
+  }
+  return analysis;
+}
+
+/**
  * Type-check all modules in a compilation result in dependency order.
  *
  * Uses export signature comparison for precise incremental invalidation:
@@ -2205,8 +2284,11 @@ function checkFiles(
       cr.model.packageName = file.packageName;
     }
   }
-  let openAnalysis = checkPurityObligations(result.files, allResults);
+  let purityAnalysis = checkPurityObligations(result.files, allResults);
   performance.add("check-purity", nowMs() - tPurity);
+  let tWorkerReach = nowMs();
+  let openAnalysis = checkWorkerReach(result.files, allResults, localPaths, purityAnalysis);
+  performance.add("check-worker-reach", nowMs() - tWorkerReach);
 
   // The entry module's result is always the last in topo order. A check
   // of libraries reports its first library's.

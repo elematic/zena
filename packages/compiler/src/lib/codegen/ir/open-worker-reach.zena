@@ -1,0 +1,712 @@
+/**
+ * The check of what code that runs in a worker does with module state
+ * (`docs/design/sendable-functions.md`, "Reach").
+ *
+ * A worker is another instance of the program's module, and every
+ * instance has its own module variables. So a function that crosses to
+ * a worker may not read or assign ordinary module state, and nothing it
+ * leads to may either: state declared `local` is the state each
+ * instance is meant to have for itself.
+ *
+ * `workerStateUses` walks the program twice, on pre-reachability Open
+ * ZIR (`OpenProgram`), with zero `wasm.zena`/`wasm-module.zena`
+ * imports:
+ *
+ * 1. From every function of the libraries being checked, to find the
+ *    crossing points: a closure or a function's name written as the
+ *    argument for a `SendableFunction<F>` parameter, and a function's
+ *    name written for a `FunctionId<F>` parameter.
+ * 2. From the functions that cross, to collect the reach, which is all
+ *    the code that can run in a worker. Each use of ordinary module
+ *    state in it is reported at a crossing point, with the calls that
+ *    lead from the function that crosses to the use.
+ *
+ * Both walks are `OpenReach`. It follows the bodies a body names and
+ * the closures it creates (`OpenProgram.forEachEdge`). A call through
+ * an interface, or of a method that a subclass overrides, leads to the
+ * method of a class only when an object of the class can exist where
+ * the walk's code runs: a body of the walk constructs one, or one can
+ * arrive in a message.
+ */
+import { HashMap, HashSet } from 'zena:collections';
+import { growable } from 'zena:core';
+import {
+  Expression, FieldDefinition, FunctionExpression, Node, VariableDeclaration,
+} from '../../ast.zena';
+import { SymbolId } from '../../scope/symbol.zena';
+import { SemanticModel } from '../../semantic-model.zena';
+import {
+  ArrayType, ClassType, FieldInfo, FunctionType, InlineTupleType, InterfaceType,
+  RecordType, TupleType, Type, TypeAliasType, UnionType, unwrapAliases,
+} from '../../types.zena';
+import { protocolMemberKeys } from '../../well-known.zena';
+import { getClassKey } from '../codegen-utils.zena';
+import { OpenRefFuncValue, OpenRefSendableFunction } from './open-ir.zena';
+import { lowerPurityExprToOpenIr } from './open-lower.zena';
+import {
+  OpenEdgeKind, OpenFunction, OpenFunctionKind, OpenProgram,
+} from './open-program.zena';
+import { OpenBodySummary } from './open-summary.zena';
+import {
+  isOpenConstGlobalInit, moduleVariableCanChange, openModuleGlobalKey,
+  staticFieldCanChange,
+} from './open-writes.zena';
+import { IrOp } from './opcodes.zena';
+
+/** A place in the source where a function gets a type that lets another instance run it. */
+export final class WorkerCrossing {
+  /** The function that crosses. */
+  target: OpenFunction;
+  /** The expression at the crossing point: the closure, or the function's name. */
+  site: Node;
+  /** The library the crossing point is in. */
+  unitPath: String;
+  /** The function's type, whose parameters arrive in the worker as messages. */
+  functionType: FunctionType;
+  /** The type of the values a closure captured, which arrive in the same way. */
+  environment: Type | null;
+
+  new(this.target, this.site, this.unitPath, this.functionType, this.environment);
+}
+
+/** One use of ordinary module state by code that runs in a worker. */
+export final class WorkerStateUse {
+  /** The crossing point the use is reported at. */
+  crossing: WorkerCrossing;
+  /** The error's text. */
+  message: String;
+
+  new(this.crossing, this.message);
+}
+
+/** How an `OpenReach` came to a body. */
+enum ReachStepKind {
+  /** A body the walk started with. */
+  Root,
+  /** The body before names it: a call, a constructor, an accessor, a function used as a value. */
+  Call,
+  /** The body before creates it, a closure. */
+  Closure,
+  /** The method that `owner` has for a call through an interface or of a method it overrides. */
+  Dispatch,
+  /**
+   * A member of `owner` that generated code calls without the source
+   * naming it, such as the iterator of a `for`-in.
+   */
+  Implicit,
+  /** The initializer of the module variable or static field `variable`. */
+  Initializer,
+}
+
+/** A body in an `OpenReach`, and the body the walk came to it from. */
+final class ReachStep {
+  fn: OpenFunction;
+  from: ReachStep | null;
+  kind: ReachStepKind;
+  owner: ClassType | null;
+  variable: String;
+
+  new(this.fn, this.from, this.kind, this.owner = null, this.variable = '');
+
+  /** The body the walk started with on the way to this one. */
+  root(): ReachStep {
+    var step = this;
+    while (true) {
+      let from = step.from;
+      if (from == null) { return step; }
+      step = from;
+    }
+  }
+}
+
+/** A dispatch target that waits for an object of its class to exist. */
+final class WaitingEdge {
+  target: OpenFunction;
+  from: ReachStep;
+
+  new(this.target, this.from);
+}
+
+/**
+ * The members that generated code calls on an object without the source
+ * naming them: the protocol symbols, and `next`, `toString`, `hashCode`
+ * and `==`, which a `for`-in, a template literal and a hash table call.
+ */
+function implicitMemberKeys() {
+  let keys = protocolMemberKeys();
+  keys.push('next');
+  keys.push('toString');
+  keys.push('hashCode');
+  keys.push('==');
+  return keys;
+}
+
+function isWorkerLibraryPath(path: String) {
+  return path.startsWith('zena:worker/');
+}
+
+/**
+ * The bodies that a set of starting bodies leads to, where a call
+ * through an interface or of an overridden method counts only the
+ * classes that the walk has an object of.
+ */
+final class OpenReach {
+  #program: OpenProgram;
+  #steps = new HashMap<String, ReachStep>();
+  #queue = new Array<ReachStep>();
+  var #next = 0;
+  /** The classes an object of which can exist, by class key. */
+  #live = new HashSet<String>();
+  #waiting = new HashMap<String, GrowableArray<WaitingEdge>>();
+  #waitingSeen = new HashSet<String>();
+  #implicitDone = new HashSet<String>();
+  #arrivedTypes = new HashSet<Type>();
+  #arrivedClasses = new HashSet<String>();
+  #implicitKeys: GrowableArray<String>;
+
+  new(this.#program) : #implicitKeys = implicitMemberKeys();
+
+  /** Starts the walk at `fn` too. Returns its step, the existing one when `fn` was reached before. */
+  addRoot(fn: OpenFunction): ReachStep {
+    if (let (true, existing) = this.#steps.get(fn.key)) {
+      return existing;
+    }
+    let step = new ReachStep(fn, null, ReachStepKind.Root);
+    this.#steps[fn.key] = step;
+    this.#queue.push(step);
+    return step;
+  }
+
+  /**
+   * Walks until no new body is found, calling `onBody` with each body
+   * that has one, once.
+   */
+  run(onBody: (step: ReachStep, summary: OpenBodySummary) => void): void {
+    while (this.#next < this.#queue.length) {
+      let step = this.#queue[this.#next];
+      this.#next += 1;
+      // The clauses a build runs: `debug` ones, and no `spec` ones.
+      let summary = this.#program.summaryOf(step.fn, true, false);
+      if (summary == null) { continue; }
+      this.#follow(step, summary);
+      onBody(step, summary);
+    }
+  }
+
+  /**
+   * Counts every class that a value of `type` can hold as one the walk
+   * has an object of: the type's own classes, the classes of their
+   * fields, and for an interface the classes that implement it. `from`
+   * is the body that the value arrives for.
+   */
+  arrive(type: Type, from: ReachStep): void {
+    if (!this.#arrivedTypes.add(type)) { return; }
+    let bare = unwrapAliases(type);
+    match (bare) {
+      case ClassType as ct: this.#arriveClass(ct, from)
+      case InterfaceType as it: {
+        this.#arriveAll(it.typeArguments, from);
+        for (let ct in this.#program.hierarchy.allImplementors(it)) {
+          this.#arriveClass(ct, from);
+        }
+      }
+      case FunctionType as ft: {
+        this.#arriveAll(ft.parameters, from);
+        this.arrive(ft.returnType, from);
+      }
+      case UnionType {types}: this.#arriveAll(types, from)
+      case TupleType {elementTypes}: this.#arriveAll(elementTypes, from)
+      case InlineTupleType {elementTypes}: this.#arriveAll(elementTypes, from)
+      case ArrayType {elementType}: this.arrive(elementType, from)
+      case RecordType as record: {
+        for (let name in record.properties.keys()) {
+          this.arrive(record.properties[name], from);
+        }
+      }
+      case TypeAliasType as alias: {
+        this.#arriveAll(alias.typeArguments, from);
+        this.arrive(alias.target, from);
+      }
+      case _: {}
+    }
+  }
+
+  #arriveAll(types: Array<Type> | null, from: ReachStep): void {
+    if (types == null) { return; }
+    for (let type in types) {
+      this.arrive(type, from);
+    }
+  }
+
+  #arriveClass(ct: ClassType, from: ReachStep): void {
+    this.#arriveAll(ct.typeArguments, from);
+    let canon = ct.canonical();
+    if (!this.#arrivedClasses.add(getClassKey(canon) as String)) { return; }
+    this.#makeLive(canon, from);
+    for (let entry in canon.members) {
+      let member = entry.value;
+      if (member is FieldInfo) {
+        this.arrive(member.type, from);
+      }
+    }
+    let superType = canon.superType;
+    if (superType != null) {
+      this.#arriveClass(superType, from);
+    }
+    for (let sub in this.#program.hierarchy.allSubclasses(canon)) {
+      this.#arriveClass(sub, from);
+    }
+  }
+
+  #enqueue(
+    target: OpenFunction,
+    from: ReachStep,
+    kind: ReachStepKind,
+    owner: ClassType | null,
+    variable: String,
+  ): void {
+    if (this.#steps.has(target.key)) { return; }
+    let step = new ReachStep(target, from, kind, owner, variable);
+    this.#steps[target.key] = step;
+    this.#queue.push(step);
+  }
+
+  #makeLive(ct: ClassType, from: ReachStep): void {
+    let canon = ct.canonical();
+    let key = getClassKey(canon) as String;
+    if (!this.#live.add(key)) { return; }
+    if (let (true, edges) = this.#waiting.get(key)) {
+      for (let edge in edges) {
+        this.#enqueue(edge.target, edge.from, ReachStepKind.Dispatch, canon, '');
+      }
+      this.#waiting.delete(key);
+    }
+    this.#implicitMembers(canon, from);
+  }
+
+  /** Adds the members of `ct` that generated code calls without the source naming them. */
+  #implicitMembers(ct: ClassType, from: ReachStep): void {
+    let canon = ct.canonical();
+    if (!this.#implicitDone.add(getClassKey(canon) as String)) { return; }
+    for (let key in this.#implicitKeys) {
+      let target = this.#program.resolveClassMethod(canon, key, false);
+      if (target != null && target.kind == OpenFunctionKind.Method) {
+        this.#enqueue(target, from, ReachStepKind.Implicit, canon, '');
+      }
+    }
+  }
+
+  /**
+   * The same for each class that `type` names, the type of a value that
+   * a body iterates, drops, awaits or writes into a template. The value
+   * can be one that no body constructs with `new`, such as a `String`.
+   */
+  #implicitReceiver(type: Type, from: ReachStep): void {
+    let bare = unwrapAliases(type);
+    if (bare is ClassType) {
+      this.#implicitMembers(bare, from);
+    } else if (bare is UnionType) {
+      for (let member in bare.types) {
+        this.#implicitReceiver(member, from);
+      }
+    } else if (bare is TypeAliasType) {
+      this.#implicitReceiver(bare.target, from);
+    }
+  }
+
+  /**
+   * A type of the worker library names what its messages hold in its
+   * type arguments, as `Receiver<Item>` does: those arrive.
+   */
+  #arrivalsOf(type: Type, from: ReachStep): void {
+    let bare = unwrapAliases(type);
+    if (bare is ClassType) {
+      if (isWorkerLibraryPath(bare.canonical().sourcePath)) {
+        this.#arriveAll(bare.typeArguments, from);
+      }
+    } else if (bare is InterfaceType) {
+      if (isWorkerLibraryPath(bare.sourcePath)) {
+        this.#arriveAll(bare.typeArguments, from);
+      }
+    }
+  }
+
+  #follow(step: ReachStep, summary: OpenBodySummary): void {
+    for (let ct in summary.instantiatedClasses) {
+      this.#makeLive(ct, step);
+    }
+    // A value seen through an interface was a value of a class first.
+    for (let pack in summary.ifacePacks) {
+      this.#makeLive(pack.sourceClass, step);
+    }
+    for (let iteration in summary.iterInits) {
+      this.#implicitReceiver(iteration.sourceType, step);
+    }
+    for (let type in summary.dropTypes) {
+      this.#implicitReceiver(type, step);
+    }
+    for (let type in summary.templateArgTypes) {
+      this.#implicitReceiver(type, step);
+    }
+    for (let type in summary.awaitOperandTypes) {
+      this.#implicitReceiver(type, step);
+    }
+    for (let type in summary.referencedTypes) {
+      this.#arrivalsOf(type, step);
+    }
+    this.#program.forEachEdge(step.fn, summary, (target, kind, owner) => {
+      if (kind == OpenEdgeKind.Closure) {
+        this.#enqueue(target, step, ReachStepKind.Closure, null, '');
+      } else if (kind == OpenEdgeKind.Named || owner == null) {
+        this.#enqueue(target, step, ReachStepKind.Call, owner, '');
+      } else {
+        this.#dispatch(target, step, owner);
+      }
+    });
+    this.#initializers(step, summary);
+  }
+
+  #dispatch(target: OpenFunction, from: ReachStep, owner: ClassType): void {
+    if (this.#steps.has(target.key)) { return; }
+    let canon = owner.canonical();
+    let key = getClassKey(canon) as String;
+    if (this.#live.has(key)) {
+      this.#enqueue(target, from, ReachStepKind.Dispatch, canon, '');
+      return;
+    }
+    if (!this.#waitingSeen.add(`${key}|${target.key}`)) { return; }
+    let edge = new WaitingEdge(target, from);
+    if (let (true, edges) = this.#waiting.get(key)) {
+      edges.push(edge);
+    } else {
+      this.#waiting[key] = growable([edge]);
+    }
+  }
+
+  /**
+   * A body that reads a module variable or a static field can be the
+   * first to do so in its instance, and then the initializer runs
+   * there: it is a body of the walk too.
+   */
+  #initializers(step: ReachStep, summary: OpenBodySummary): void {
+    for (let global in summary.accessedGlobals) {
+      let key = `<initializer:${openModuleGlobalKey(global.unitPath, global.symbolId)}>`;
+      if (this.#steps.has(key)) { continue; }
+      let declaration = moduleVariableOf(this.#program, global.unitPath, global.symbolId);
+      if (declaration == null) { continue; }
+      let unit = this.#program.program.unitFor(global.unitPath);
+      if (unit == null) { continue; }
+      this.#initializer(
+        key, declaration.init, declaration as Node, unit.model, global.unitPath, null,
+        global.name, step,
+      );
+    }
+    for (let access in summary.memberAccesses) {
+      let ct = access.classType;
+      if (access.isMethod || !access.isStatic || ct == null) { continue; }
+      let found = this.#program.hierarchy.lookupMember(ct, access.key, true);
+      if (found == null) { continue; }
+      let field = found.node;
+      if (field is FieldDefinition) {
+        let value = field.value;
+        if (value == null) { continue; }
+        let owner = found.ownerClass.canonical();
+        let key = `<initializer:${getClassKey(owner) as String}.${access.key}>`;
+        if (this.#steps.has(key)) { continue; }
+        let deferred = found.unit.model.deferredBodies;
+        if (deferred != null) {
+          deferred.checkBodyOfNode(field.id as i32);
+        }
+        this.#initializer(
+          key, value, field as Node, found.unit.model, found.unit.ast.path, owner,
+          `${owner.name}.${access.key}`, step,
+        );
+      }
+    }
+  }
+
+  #initializer(
+    key: String,
+    init: Expression,
+    declaration: Node,
+    model: SemanticModel,
+    unitPath: String,
+    owner: ClassType | null,
+    variable: String,
+    from: ReachStep,
+  ): void {
+    if (isOpenConstGlobalInit(init, model.getNodeType(init as Node))) { return; }
+    let body = lowerPurityExprToOpenIr(init, model, key, owner, false, true);
+    if (body == null) { return; }
+    let fn = new OpenFunction(
+      key, variable, OpenFunctionKind.TopLevel, unitPath, model, declaration,
+    );
+    fn.body = body;
+    fn.lowered = true;
+    this.#enqueue(fn, from, ReachStepKind.Initializer, null, variable);
+  }
+}
+
+/**
+ * The declaration of the module variable, or null when the symbol is
+ * something else, such as a module getter. The variable's initializer
+ * is checked first when its library left that for later.
+ */
+function moduleVariableOf(
+  program: OpenProgram,
+  unitPath: String,
+  symbolId: SymbolId,
+): VariableDeclaration | null {
+  let unit = program.program.unitFor(unitPath);
+  if (unit == null) { return null; }
+  if (let (true, declaration) = unit.model.globalDeclarations.get(symbolId)) {
+    if (declaration is VariableDeclaration) {
+      let deferred = unit.model.deferredBodies;
+      if (deferred != null) {
+        deferred.checkGlobalBody(symbolId);
+      }
+      return declaration;
+    }
+  }
+  return null;
+}
+
+/** The crossing points in the body of `fn`, added to `found`. */
+function crossingsIn(
+  program: OpenProgram,
+  fn: OpenFunction,
+  summary: OpenBodySummary,
+  found: GrowableArray<WorkerCrossing>,
+) {
+  var crosses = summary.sendableFunctions.length > 0;
+  if (!crosses) {
+    for (let called in summary.calledFunctions) {
+      if (called.isFunctionId) { crosses = true; }
+    }
+  }
+  let body = fn.body;
+  if (!crosses || body == null) { return; }
+  let unit = program.program.unitFor(fn.unitPath);
+  let nodes = body.sources?.nodes ?? null;
+  for (var inst = 0; inst < body.instCount(); inst += 1) {
+    if (body.op(inst) != IrOp.call) { continue; }
+    let refIndex = body.b[inst];
+    if (refIndex < 0 || refIndex >= body.refTable.length) { continue; }
+    let ref = body.refTable[refIndex];
+    if (ref is OpenRefFuncValue) {
+      // The name of a function, for a `FunctionId<F>` parameter or a
+      // `SendableFunction<F>` one.
+      if (!ref.isFunctionId) { continue; }
+      let target = program.resolveTopLevel(ref.unitPath, ref.symbolId, ref.name);
+      let callNode: Node | null = if (nodes != null && inst < nodes.length) {
+        nodes[inst]
+      } else {
+        null
+      };
+      let site = callNode ?? fn.node;
+      if (target != null && site != null) {
+        found.push(new WorkerCrossing(target, site, fn.unitPath, ref.fnType, null));
+      }
+    } else if (ref is OpenRefSendableFunction) {
+      let node = ref.node;
+      if (node is FunctionExpression && unit != null) {
+        let target = program.registerClosure(unit, node, fn.classType ?? fn.lexicalClass);
+        found.push(new WorkerCrossing(
+          target, node as Node, fn.unitPath, ref.functionType, ref.environment,
+        ));
+      }
+    }
+  }
+}
+
+/**
+ * Every use of ordinary module state by code that runs in a worker, in
+ * a program whose libraries `localPaths` are the ones being checked.
+ * A variable is reported once for each crossing point that leads to it.
+ */
+export function workerStateUses(
+  program: OpenProgram,
+  localPaths: GrowableArray<String>,
+): GrowableArray<WorkerStateUse> {
+  let local = new HashSet<String>();
+  for (let path in localPaths) {
+    local.add(path);
+  }
+
+  // The crossing points that the checked libraries lead to.
+  let crossings = new Array<WorkerCrossing>();
+  let forward = new OpenReach(program);
+  // `functions` grows while the walk lowers bodies, so the roots are
+  // taken from a copy.
+  let roots = new Array<OpenFunction>();
+  for (let fn in program.functions) {
+    if (local.has(fn.unitPath)) {
+      roots.push(fn);
+    }
+  }
+  for (let fn in roots) {
+    forward.addRoot(fn);
+  }
+  forward.run((step, summary) => {
+    crossingsIn(program, step.fn, summary, crossings);
+  });
+
+  let uses = new Array<WorkerStateUse>();
+  if (crossings.length == 0) {
+    return uses;
+  }
+
+  // The reach: what the functions that cross lead to.
+  let reach = new OpenReach(program);
+  let crossingOf = new HashMap<String, WorkerCrossing>();
+  for (let crossing in crossings) {
+    if (crossingOf.has(crossing.target.key)) { continue; }
+    crossingOf[crossing.target.key] = crossing;
+    let root = reach.addRoot(crossing.target);
+    reach.arrive(crossing.functionType, root);
+    let environment = crossing.environment;
+    if (environment != null) {
+      reach.arrive(environment, root);
+    }
+  }
+  let reported = new HashSet<String>();
+  let usesOf = new HashMap<String, GrowableArray<WorkerStateUse>>();
+  reach.run((step, summary) => {
+    if (let (true, crossing) = crossingOf.get(step.root().fn.key)) {
+      stateUsesIn(program, summary, (variableKey, clause, advice) => {
+        if (!reported.add(`${crossing.target.key}|${variableKey}`)) { return; }
+        let use = new WorkerStateUse(crossing, `${describeChain(step)} ${clause}. ${advice}`);
+        if (let (true, found) = usesOf.get(crossing.target.key)) {
+          found.push(use);
+        } else {
+          usesOf[crossing.target.key] = growable([use]);
+        }
+      });
+    }
+  });
+  // In the order of the crossing points, not the order the walk came
+  // to the uses in.
+  for (let crossing in crossings) {
+    if (let (true, found) = usesOf.get(crossing.target.key)) {
+      for (let use in found) {
+        uses.push(use);
+      }
+      usesOf.delete(crossing.target.key);
+    }
+  }
+  return uses;
+}
+
+/**
+ * Calls `report` for each use of ordinary module state in a body: with
+ * a key of the variable, what the body does with it, and what to do
+ * about it.
+ */
+function stateUsesIn(
+  program: OpenProgram,
+  summary: OpenBodySummary,
+  report: (variableKey: String, clause: String, advice: String) => void,
+): void {
+  for (let global in summary.accessedGlobals) {
+    let declaration = moduleVariableOf(program, global.unitPath, global.symbolId);
+    if (declaration == null || declaration.isLocal) { continue; }
+    let assigns = global.isWritten;
+    if (!assigns && !moduleVariableCanChange(program, global.unitPath, global.symbolId)) {
+      continue;
+    }
+    let verb = if (assigns) 'assigns' else 'reads';
+    report(
+      openModuleGlobalKey(global.unitPath, global.symbolId),
+      `${verb} the module variable '${global.name}'`,
+      `Each instance has its own '${global.name}'. Declare it 'local ${declaration.kind}' if that is meant.`,
+    );
+  }
+  for (let access in summary.memberAccesses) {
+    let ct = access.classType;
+    if (access.isMethod || !access.isStatic || ct == null) { continue; }
+    let found = program.hierarchy.lookupMember(ct, access.key, true);
+    if (found == null) { continue; }
+    let field = found.node;
+    if (field is FieldDefinition) {
+      if (field.isLocal) { continue; }
+      if (!access.isWrite && !staticFieldCanChange(program, ct, access.key)) { continue; }
+      let owner = found.ownerClass.canonical();
+      let name = `${owner.name}.${access.key}`;
+      let verb = if (access.isWrite) 'assigns' else 'reads';
+      report(
+        `${getClassKey(owner) as String}.${access.key}`,
+        `${verb} the static field '${name}'`,
+        `Each instance has its own '${name}'. Declare it 'static local' if that is meant.`,
+      );
+    }
+  }
+}
+
+/** The name an error gives a member: a symbol's member key starts with `:`. */
+function memberName(fn: OpenFunction) {
+  let raw = fn.memberKey ?? fn.name;
+  if (raw.startsWith('get#') || raw.startsWith('set#')) {
+    return raw.sliceBytes(4, raw.length);
+  }
+  if (raw.startsWith(':')) {
+    return raw.sliceBytes(1, raw.length);
+  }
+  return raw;
+}
+
+/** The name an error gives a function. */
+function displayName(fn: OpenFunction): String {
+  let ct = fn.classType;
+  return if (ct != null) `${ct.name}.${memberName(fn)}` else memberName(fn);
+}
+
+/**
+ * The start of an error for a use in the body of `last`: the function
+ * that crosses, and what leads from it to that body. The caller adds
+ * what the body does.
+ */
+function describeChain(last: ReachStep): String {
+  let steps = new Array<ReachStep>();
+  var cursor: ReachStep | null = last;
+  while (cursor != null) {
+    steps.push(cursor);
+    cursor = cursor.from;
+  }
+  let root = steps[steps.length - 1];
+  var text = if (root.fn.kind == OpenFunctionKind.Closure) {
+    'This closure crosses to another instance, and it'
+  } else {
+    `'${displayName(root.fn)}' crosses to another instance, and it`
+  };
+  // After "whose 'next'" the next words follow directly. After a call
+  // they follow ", which".
+  var open = true;
+  for (var i = steps.length - 2; i >= 0; i -= 1) {
+    let step = steps[i];
+    let fn = step.fn;
+    let joiner = if (open) ' ' else ', which ';
+    let owner = step.owner;
+    open = false;
+    let phrase = match (step.kind) {
+      case ReachStepKind.Closure: 'creates a closure'
+      case ReachStepKind.Initializer: {
+        open = true;
+        `reads '${step.variable}', whose initializer`
+      }
+      case ReachStepKind.Implicit: {
+        open = true;
+        `uses a '${owner?.name ?? ''}', whose '${memberName(fn)}'`
+      }
+      case ReachStepKind.Dispatch:
+        `calls '${memberName(fn)}' of '${owner?.name ?? ''}'`
+      case _:
+        if (fn.kind == OpenFunctionKind.Constructor) {
+          `creates a '${fn.classType?.name ?? fn.name}'`
+        } else {
+          `calls '${displayName(fn)}'`
+        }
+    };
+    text = `${text}${joiner}${phrase}`;
+  }
+  return if (open) text else `${text}, which`;
+}
