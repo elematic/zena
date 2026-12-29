@@ -35,7 +35,7 @@ import {
 } from '../../checker/template-literals.zena';
 import { canonicalIntSliceHelperName } from '../ir/template-types.zena';
 import {
-  Node, Parameter, decoratorStringArg, hasTransparentDecorator, AsExpression, IsExpression, MatchExpression, RecordLiteral, ClassPattern, MatchCase, LetPatternCondition, AsPattern, AssignmentPattern, BindingPattern, LogicalPattern, TuplePattern, ArrayPattern, RestPattern, RecordPattern, AccessorDeclaration, AccessorSignature, FieldDefinition, MethodSignature, SetterInfo, BinaryExpression, LiteralPattern, NewExpression, MethodDefinition, SymbolPropertyName, RangeExpression, ArrayLiteral, MapLiteral, TupleLiteral, Expression, TemplateElement, TaggedTemplateExpression, NodeLiteral, DecoratedExpression, ForInStatement, MemberExpression, AwaitExpression, IndexExpression, AssignmentExpression, Identifier, CallExpression, VariableDeclaration, FunctionDeclaration, ModuleAccessorDeclaration, Pattern, ImportDeclaration, DeclareFunction, ImportSpecifier, IdentifierPattern, FunctionExpression, MixinDeclaration, ClassDeclaration, Module, NumberLiteral, ThrowExpression, TryExpression, ContractClause, contractFailureMessage, ShieldedStatement, SpecStatement, StringLiteral, SuperInitializer, TemplateLiteral, TemplateLiteralTypeAnnotation, UnaryExpression,
+  Node, Parameter, QuantifierExpression, decoratorStringArg, hasTransparentDecorator, AsExpression, IsExpression, MatchExpression, RecordLiteral, ClassPattern, MatchCase, LetPatternCondition, AsPattern, AssignmentPattern, BindingPattern, LogicalPattern, TuplePattern, ArrayPattern, RestPattern, RecordPattern, AccessorDeclaration, AccessorSignature, FieldDefinition, MethodSignature, SetterInfo, BinaryExpression, LiteralPattern, NewExpression, MethodDefinition, SymbolPropertyName, RangeExpression, ArrayLiteral, MapLiteral, TupleLiteral, Expression, TemplateElement, TaggedTemplateExpression, NodeLiteral, DecoratedExpression, ForInStatement, MemberExpression, AwaitExpression, IndexExpression, AssignmentExpression, Identifier, CallExpression, VariableDeclaration, FunctionDeclaration, ModuleAccessorDeclaration, Pattern, ImportDeclaration, DeclareFunction, ImportSpecifier, IdentifierPattern, FunctionExpression, MixinDeclaration, ClassDeclaration, Module, NumberLiteral, ThrowExpression, TryExpression, ContractClause, contractFailureMessage, ShieldedStatement, SpecStatement, StringLiteral, SuperInitializer, TemplateLiteral, TemplateLiteralTypeAnnotation, UnaryExpression,
 } from '../../ast.zena';
 import {
   WasmStruct, WasmField, WasmGlobal, WasmFunction, WasmSignature, RecordDispatchInfo, TypeTestSite, isWasmConstGlobalInit, singletonClassOfConstNew, MessageOpenUse, MessageRole, asWasmSignature,
@@ -2916,6 +2916,18 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
         this.#demandPreludeMember(WellKnown.AsyncIterableInterface, ":asyncIterator");
         this.#demandPreludeMember(WellKnown.AsyncIteratorInterface, "next");
       }
+    } else if (n is QuantifierExpression) {
+      let t = model.getNodeType(n.domain);
+      if (t == null) {
+        return;
+      }
+      let iterable = resolveType(t);
+      if (iterable is ArrayType ||
+          (iterable is ClassType && forInLowersToIndexLoop(iterable))) {
+        return;
+      }
+      this.#demandPreludeMember(WellKnown.IterableInterface, ":iterator");
+      this.#demandPreludeMember(WellKnown.IteratorInterface, "next");
     }
   }
 
@@ -5211,6 +5223,37 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
           }
         }
       }
+      if (n is QuantifierExpression) {
+        let domainType = model.getNodeType(n.domain);
+        if (domainType != null) {
+          var resolvedDomain = resolveType(domainType);
+          resolvedDomain = ownershipHandleInner(resolvedDomain) ?? resolvedDomain;
+          if (!(resolvedDomain is ClassType) && isStringLikeType(resolvedDomain)) {
+            let sc = this.pass.wasm.stringClass;
+            if (sc != null) { resolvedDomain = sc; }
+          }
+          let protocolClasses = new Array<ClassType>();
+          if (resolvedDomain is ArrayType) {
+            this.pass.typeLowerer.discoverType(resolvedDomain, model);
+          } else if (resolvedDomain is ClassType) {
+            if (!forInLowersToIndexLoop(resolvedDomain)) {
+              protocolClasses.push(resolvedDomain);
+            } else if (!(n.domain is RangeExpression && isForInRangeLiteral(model, n.domain))) {
+              this.pass.typeLowerer.discoverType(resolvedDomain, model);
+            }
+          }
+          let usesIteratorProtocol = if (resolvedDomain is ArrayType) {
+            false
+          } else if (resolvedDomain is ClassType) {
+            protocolClasses.length > 0
+          } else {
+            true
+          };
+          if (usesIteratorProtocol) {
+            this.rootIterationProtocol(WellKnown.IterableInterface, ":iterator", protocolClasses, model);
+          }
+        }
+      }
       if (n is MemberExpression) {
         this.#noteMemberStaticTarget(n, model, resolveType);
         this.#discoverStaticMethodAsValue(n, model, resolveType);
@@ -6928,10 +6971,15 @@ function interfaceReceiver(object: Expression, model: SemanticModel,
 function isForInRangeLiteral(model: SemanticModel,
     range: RangeExpression): boolean {
   let parent = model.getParent(range);
-  if (!(parent is ForInStatement)) {
-    return false;
-  }
-  if ((parent.iterable as Node).id != (range as Node).id) {
+  if (parent is ForInStatement) {
+    if ((parent.iterable as Node).id != (range as Node).id) {
+      return false;
+    }
+  } else if (parent is QuantifierExpression) {
+    if ((parent.domain as Node).id != (range as Node).id) {
+      return false;
+    }
+  } else {
     return false;
   }
   let t = model.getNodeType(range);

@@ -1575,10 +1575,13 @@ function midpoint(lo: i32, hi: i32): i32
 }
 ```
 
-### Lemmas
+### Lemmas and `spec` functions
 
-A lemma is a function that exists for its clauses. Calling it gives
-the caller its `ensures`, having proved its `requires`:
+A `spec` function (or `spec` method) exists only for verification. It is
+type-checked like any function, verified by the verifier, and erased from
+run-time WebAssembly output. A `spec` function whose body establishes a
+postcondition acts as a lemma: calling it from proof-only code gives the
+caller its `ensures`, having proved its `requires`:
 
 ```zena
 /** How many of the first `n` items are negative. */
@@ -1591,7 +1594,7 @@ function negatives(items: ImmutableArray<i32>, n: i32): i32
   return if (items[n - 1] < 0) rest + 1 else rest;
 }
 
-lemma negativesIsBounded(items: ImmutableArray<i32>, n: i32)
+spec function negativesIsBounded(items: ImmutableArray<i32>, n: i32): void
   requires (0 <= n && n <= items.length)
   ensures (0 <= negatives(items, n) && negatives(items, n) <= n)
   decreases (n)
@@ -1608,34 +1611,35 @@ of `negatives(items, n)` that is enough for the `ensures`. A recursive
 call of a lemma is an argument by induction, and the `decreases` clause
 is what makes it valid.
 
-- `lemma` is a declaration kind, as `decorator` is. It says what the
-  thing is and what its body may do: change nothing, terminate, and
-  return nothing.
-- A lemma's clauses are written without a modifier and are all proved.
-  Nothing in a lemma runs, so there is no check for an unmarked clause
-  to mean.
-- A lemma may be called only from proof-only code: another lemma, or a
-  `static` statement.
-- A lemma is a declaration, so it can be written next to the code it
-  is about or in a library of its own. Keeping proofs in a separate
-  library leaves the code readable without them.
+- `spec` modifies `function`, `export function`, and class/interface
+  methods. Inside `spec` code, bare `requires`, `ensures`, `invariant`,
+  and `assert` clauses are implicitly `spec` clauses; `debug` clauses
+  are rejected.
+- A `spec` function or method may be called only from `spec` clauses,
+  other `spec` functions/methods, or `spec` statements.
+- A recursive `spec` function or method must declare a `decreases` clause.
+- A `spec` function or method may not mutate non-`spec` state or throw.
 
 ### Proof-only statements
 
-`static` in front of a statement makes it proof-only:
+`spec` in front of a statement makes it proof-only and erases it from
+run-time code:
 
 ```zena
-static negativesIsBounded(items, items.length);
-static let before = total;
-static {
-  …
+spec negativesIsBounded(items, items.length);
+spec let before = total;
+spec var steps = 0;
+spec {
+  steps += 1;
+  assert (steps > 0);
 }
 ```
 
-A proof-only statement may call lemmas, declare variables that only
-conditions and other proof-only statements can name, and assign to
-those variables. It may not change anything the program can observe.
-`spec assert (c);` is one such statement.
+A proof-only statement may call `spec` functions/methods, declare `spec`
+variables that only `spec` clauses and proof-only statements can name,
+and assign to those `spec` variables. It may not mutate non-`spec` state,
+throw, or jump out via `return`, `break`, or `continue`. `spec assert (c);`
+is one such statement.
 
 ### Model fields
 
@@ -1778,17 +1782,19 @@ definition that can run.
 
 ### Termination
 
-`decreases (e)` is a clause on a function or a loop. `e` is an integer
-expression. The verifier proves that `e` is at least zero where the
-clause applies, and smaller at each recursive call or at the end of
-each iteration.
+`decreases (e1, e2, ...)` is a proof-only clause on a function, method,
+or loop. Each `e_i` is a pure integer expression; a multi-element tuple
+is ordered lexicographically. The verifier computes strongly connected
+components of the call graph and proves that every component is
+non-negative at entry and strictly decreases (lexicographically) at each
+recursive call in the same SCC or at each loop back-edge.
 
 The clause is required in two places, and optional elsewhere:
 
-- on a recursive lemma, since a lemma that calls itself forever proves
-  anything;
-- on a recursive pure function the verifier is to unfold, for the same
-  reason.
+- on a recursive `spec` function or method, since a lemma that calls
+  itself forever proves anything;
+- on a recursive pure function the verifier is to unfold in contract
+  clauses, for the same reason.
 
 Ordinary code does not have to terminate. A proof of an `ensures` says
 what is true if the function returns.
@@ -1796,28 +1802,30 @@ what is true if the function returns.
 ### Quantifiers
 
 A condition such as "every item is at most `max`" ranges over a
-collection. The verifier needs it as a quantified formula, and an
-unmarked or `debug` clause needs to run it. Both are possible when the
-quantifier is bounded:
+collection. Bounded `forall` and `exists` expressions are valid inside
+contract clauses (`requires`, `ensures`, `invariant`, `assert`, `where`)
+and `spec` code:
 
 ```zena
-spec ensures (forall (i in 0..items.length) (items[i] <= result))
+spec ensures (forall (let k in 0..items.length) (items[k] <= result))
+spec ensures (exists (let x in items) (x == result))
 ```
 
-A quantifier ranges over an integer range or a collection, so in a
-clause that runs it is a loop. Its syntax is not settled; see
-[Open questions](#open-questions).
+A quantifier ranges over a bounded `i32` range (`lo..hi`), an array
+(`FixedArray<T>`, `ImmutableArray<T>`, `Array<T>`), or (at run time) an
+`Iterable<T>`, and may be nested arbitrarily. Unbounded ranges (`0..`,
+`..n`, `..`) are rejected.
 
-Quantifiers are the last part to build. A quantifier whose bound
-variable only indexes arrays, as above, can be decided by trying it at
-each index the formula mentions, which the solver can do without
-search over patterns. Quantifiers over everything are not planned for
-the built-in solver: solvers instantiate them by matching patterns,
-and a small edit to a program can change what matches, so a proof that
-passed can fail after an unrelated change. Lemmas and assertions cover
-many of those cases. A condition that needs one is of the second kind
-in [Two kinds of condition](#two-kinds-of-condition): it cannot be
-run, and its proof is for a proof assistant.
+- **Run time**: In unmarked and `debug` clauses, a quantifier lowers to
+  a short-circuiting loop.
+- **Verification**: For integer-range and array domains, the verifier
+  skips the lowered loop and translates the quantifier body once over a
+  placeholder index, emitting sound equivalence axioms via Skolem
+  witnesses and candidate-index instantiation (array access indices,
+  parameters, loop variables, bounds, and Skolem neighbors `k ± 1`),
+  including post-edge cloning for inductive loop invariants. Unbounded
+  quantifiers over arbitrary types are not planned for the built-in
+  solver.
 
 ## Provers
 

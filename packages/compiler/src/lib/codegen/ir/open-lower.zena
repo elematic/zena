@@ -45,7 +45,7 @@ import {
   MatchExpression, MemberExpression, MethodDefinition, MethodSignature,
   MixinDeclaration, Module, ModuleAccessorDeclaration, NewExpression, Node, NodeLiteral,
   NullLiteral, NumberLiteral, Parameter, Pattern, PipePlaceholder,
-  PipelineExpression, PropertyAssignment,
+  PipelineExpression, PropertyAssignment, QuantifierExpression,
   RangeExpression, RecordLiteral, RecordPattern, RestPattern, ReturnStatement, SetterInfo,
   ShieldedStatement, SourceLocation, SpecStatement, SpreadElement, Statement, StringLiteral, SuperExpression, SuperInitializer,
   TaggedTemplateExpression, TemplateLiteral, TemplateLiteralTypeAnnotation,
@@ -93,7 +93,7 @@ import { promoteOpenVars } from './open-promote-vars.zena';
 import {
   OpenBody, OpenBuilder, OpenCell, OpenClauseCheck, OpenClosureEnv, OpenDecreasesMeasure,
   OpenExceptionPayload, OpenFinallyRouting, OpenInlineSlots, OpenIter,
-  OpenMoveEvent, OpenMoveKind, OpenOldValue, OpenRef,
+  OpenMoveEvent, OpenMoveKind, OpenOldValue, OpenQuantifier, OpenRef,
   OpenRefArrayMethod, OpenRefArrayPatOp, OpenRefAwait, OpenRefBoolTupleAdapt, OpenRefBoxAdapt,
   OpenRefCellEmpty, OpenRefCellGet, OpenRefCellNew, OpenRefCellSet,
   OpenRefClass, OpenRefClosureCall, OpenRefClosureCtxGet, OpenRefClosureNew,
@@ -5884,6 +5884,7 @@ final class OpenFunctionLowerer {
       case TaggedTemplateExpression as tt: this.#lowerTaggedTemplate(tt)
       case NodeLiteral as nl: this.#lowerNodeLiteral(nl)
       case DecoratedExpression as de: this.#lowerDecoratedExpression(de)
+      case QuantifierExpression as qe: this.#lowerQuantifier(qe)
       case _: this.#bail('unsupported expression')
     };
     let adapted = if (this.reachable && result >= 0) {
@@ -5896,6 +5897,230 @@ final class OpenFunctionLowerer {
     }
     this.b.sourceNode = prevNode;
     return adapted;
+  }
+
+  #lowerQuantifier(qe: QuantifierExpression): i32 {
+    let rawDomainT = canonicalType(this.#nodeType(qe.domain as Node));
+    let i32t = new I32Type();
+    let i32Open = this.#openTypeOf(i32t);
+    let bt = new BooleanType();
+    let bOpen = this.#openTypeOf(bt);
+
+    if (rawDomainT is ClassType) {
+      var canonCls = rawDomainT;
+      while (canonCls.genericSource != null) {
+        canonCls = canonCls.genericSource as ClassType;
+      }
+      if (isWellKnown(WellKnown.BoundedRangeClass, canonCls.name, canonCls.sourcePath)) {
+        var loVal = -1;
+        var hiVal = -1;
+        let domainExpr = qe.domain;
+        if (domainExpr is RangeExpression) {
+          let startExpr = domainExpr.start;
+          let endExpr = domainExpr.end;
+          if (startExpr == null || endExpr == null) {
+            this.#bail('quantifier range literal shape');
+          }
+          loVal = this.#lowerExpr(startExpr, i32t);
+          if (!this.reachable) { return -1; }
+          hiVal = this.#lowerExpr(endExpr, i32t);
+          if (!this.reachable) { return -1; }
+        } else {
+          let rangeVal = this.#lowerExpr(domainExpr, null, true);
+          if (!this.reachable) { return -1; }
+          let startRef = this.b.addRef(new OpenRefMember(rawDomainT, 'start', false));
+          let endRef = this.b.addRef(new OpenRefMember(rawDomainT, 'end', false));
+          loVal = this.#recordValType(this.b.openMemberGet(rangeVal, startRef, i32Open), i32t);
+          hiVal = this.#recordValType(this.b.openMemberGet(rangeVal, endRef, i32Open), i32t);
+        }
+        return this.#lowerIndexedQuantifier(qe, loVal, hiVal, -1, null);
+      }
+      if (isWellKnown(WellKnown.GrowableArrayClass, canonCls.name, canonCls.sourcePath)) {
+        let targs = rawDomainT.typeArguments;
+        if (targs == null || targs.length == 0 || !isSupportedArrayElement(targs[0])) {
+          this.#bail('quantifier GrowableArray unsupported element');
+        }
+        let gaSrc = this.#lowerExpr(qe.domain, null, true);
+        if (!this.reachable) { return -1; }
+        let elemC = canonicalType(targs[0]);
+        let lenRef = this.b.addRef(new OpenRefMember(rawDomainT, '#length', false));
+        let bufRef = this.b.addRef(new OpenRefMember(rawDomainT, '#buffer', false));
+        let len = this.#recordValType(this.b.openMemberGet(gaSrc, lenRef, i32Open), i32t);
+        let buf = this.b.openMemberGet(gaSrc, bufRef, new OpenIter(rawDomainT));
+        let loVal = this.#recordValType(this.b.constI32(0, i32Open), i32t);
+        return this.#lowerIndexedQuantifier(qe, loVal, len, buf, elemC);
+      }
+    }
+
+    let skipAdapt = rawDomainT is ClassType || underlyingArrayInfo(rawDomainT)[0] != null;
+    let src = this.#lowerExpr(qe.domain, null, skipAdapt);
+    if (!this.reachable) { return -1; }
+    let srcT = this.#typeOfVal(src);
+    let (arrElemT, _) = underlyingArrayInfo(srcT);
+    if (arrElemT != null) {
+      if (!isSupportedArrayElement(arrElemT)) {
+        this.#bail('quantifier unsupported array element');
+      }
+      let elemC = canonicalType(arrElemT);
+      let len = this.#recordValType(this.b.emit(IrOp.array_len, i32Open, src, -1), i32t);
+      let loVal = this.#recordValType(this.b.constI32(0, i32Open), i32t);
+      return this.#lowerIndexedQuantifier(qe, loVal, len, src, elemC);
+    }
+
+    // Synchronous Iterable / Iterator protocol quantifier loop (runtime-evaluated).
+    var rawIterElem = findIterableElementType(srcT, false);
+    if (rawIterElem == null && isStringClassType(srcT)) {
+      let pSym = this.model.resolveDeclaration(qe.variable as Node);
+      if (pSym != null) {
+        rawIterElem = this.model.getBindingType(pSym);
+      }
+      rawIterElem = rawIterElem ?? this.model.getNodeType(qe.variable as Node) ?? srcT;
+    }
+    if (rawIterElem == null || !isSupportedValueType(rawIterElem)) {
+      this.#bail('quantifier on unsupported iterable');
+    }
+    let elemC = canonicalType(rawIterElem);
+    let zeroWidthElem = isVoidOrNeverType(elemC);
+    let elemOpen = if (zeroWidthElem) new OpenVoid() as OpenType else this.#openTypeOf(elemC);
+
+    let initRef = this.b.addRef(new OpenRefIterInit(srcT, false));
+    let iter = this.b.callFunc(initRef, oneArg(src), new OpenIter(srcT));
+    let resVar = this.b.newVar(bOpen);
+    this.b.varSet(resVar, this.b.constI32(if (qe.isForall) 1 else 0, bOpen));
+
+    this.#lowerFinallyRegion(
+      true,
+      new VoidType(),
+      (scope, _) => {
+        let headB = this.b.newBlock();
+        let bodyB = this.b.newBlock();
+        let shortB = this.b.newBlock();
+        let exitB = this.b.newBlock();
+        this.b.br(headB, emptyArgs());
+
+        this.b.switchTo(headB);
+        this.reachable = true;
+        let nextRef = this.b.addRef(new OpenRefIterNext(srcT, elemC));
+        let step = this.b.callFunc(nextRef, oneArg(iter), new OpenIter(srcT));
+        let ok = this.#recordValType(this.b.emit(IrOp.mv_get, bOpen, step, 0), bt);
+        this.b.brIf(ok, bodyB, emptyArgs(), exitB, emptyArgs());
+
+        this.b.switchTo(bodyB);
+        this.reachable = true;
+        if (!zeroWidthElem) {
+          let elemRef = this.b.addRef(new OpenRefIterElem(elemC));
+          let bodyElem = this.#recordValType(this.b.callFunc(elemRef, oneArg(step), elemOpen), elemC);
+          this.#bindIrrefutablePattern(qe.variable as Node, bodyElem, elemC);
+        }
+        let bodyCond = this.#lowerExpr(qe.body, bt);
+        if (this.reachable) {
+          if (qe.isForall) {
+            this.b.brIf(bodyCond, headB, emptyArgs(), shortB, emptyArgs());
+          } else {
+            this.b.brIf(bodyCond, shortB, emptyArgs(), headB, emptyArgs());
+          }
+        }
+
+        this.b.switchTo(shortB);
+        this.reachable = true;
+        this.b.varSet(resVar, this.b.constI32(if (qe.isForall) 0 else 1, bOpen));
+        this.b.br(exitB, emptyArgs());
+
+        this.b.switchTo(exitB);
+        this.reachable = true;
+        scope.exitsNormally = true;
+        this.#parkFinallyExit(scope, openFinallyExitNormal);
+      },
+      (_) => {
+        let dref = this.b.addRef(new OpenRefGenDispose());
+        this.b.callFunc(dref, oneArg(iter), null);
+      },
+      true,
+      new OpenTryGuardGeneratorDisposal(),
+    );
+
+    return this.#recordValType(this.b.varGet(resVar, bOpen), bt);
+  }
+
+  #lowerIndexedQuantifier(
+    qe: QuantifierExpression,
+    loVal: i32,
+    hiVal: i32,
+    arrVal: i32,
+    elemC: Type | null,
+  ): i32 {
+    let i32t = new I32Type();
+    let i32Open = this.#openTypeOf(i32t);
+    let bt = new BooleanType();
+    let bOpen = this.#openTypeOf(bt);
+
+    let headB = this.b.newBlock();
+    let bodyB = this.b.newBlock();
+    let stepB = this.b.newBlock();
+    let exitB = this.b.newBlock();
+    let curIdx = this.#recordValType(this.b.blockParam(headB, i32Open), i32t);
+    let resultVal = this.#recordValType(this.b.blockParam(exitB, bOpen), bt);
+
+    this.b.br(headB, oneArg(loVal));
+
+    this.b.switchTo(headB);
+    this.reachable = true;
+    let cond = this.#recordValType(this.b.binary(IrOp.i32_lt_s, bOpen, curIdx, hiVal), bt);
+    let defaultVal = this.#recordValType(
+      this.b.constI32(if (qe.isForall) 1 else 0, bOpen),
+      bt,
+    );
+    this.b.brIf(cond, bodyB, emptyArgs(), exitB, oneArg(defaultVal));
+
+    this.b.switchTo(bodyB);
+    this.reachable = true;
+    if (arrVal >= 0 && elemC != null) {
+      let elem = this.#recordValType(
+        this.b.emit(IrOp.array_get, this.#openTypeOf(elemC), arrVal, curIdx),
+        elemC,
+      );
+      this.#bindIrrefutablePattern(qe.variable as Node, elem, elemC);
+    } else {
+      this.#bindIrrefutablePattern(qe.variable as Node, curIdx, i32t);
+    }
+    let bodyCond = this.#lowerExpr(qe.body, bt);
+    var bodyEndB = -1;
+    if (this.reachable) {
+      bodyEndB = this.b.currentBlock();
+      let shortVal = this.#recordValType(
+        this.b.constI32(if (qe.isForall) 0 else 1, bOpen),
+        bt,
+      );
+      if (qe.isForall) {
+        this.b.brIf(bodyCond, stepB, emptyArgs(), exitB, oneArg(shortVal));
+      } else {
+        this.b.brIf(bodyCond, exitB, oneArg(shortVal), stepB, emptyArgs());
+      }
+    }
+
+    this.b.switchTo(stepB);
+    this.reachable = true;
+    let nextIdx = this.#recordValType(
+      this.b.binary(IrOp.i32_add, i32Open, curIdx, this.b.constI32(1, i32Open)),
+      i32t,
+    );
+    this.b.br(headB, oneArg(nextIdx));
+
+    if (this.recordSources && !this.forFlowOnly && bodyEndB >= 0) {
+      var sources = this.body.sources;
+      if (sources == null) {
+        sources = new OpenSources(false);
+        this.body.sources = sources;
+      }
+      sources.quantifiers.push(new OpenQuantifier(
+        qe, qe.isForall, loVal, hiVal, headB, bodyB, bodyEndB, stepB, exitB,
+        curIdx, bodyCond, resultVal,
+      ));
+    }
+
+    this.b.switchTo(exitB);
+    this.reachable = true;
+    return resultVal;
   }
 
   #lowerRangeExpr(re: RangeExpression): i32 {

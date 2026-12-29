@@ -50,6 +50,7 @@ import {
   OpenBody,
   OpenClauseCheck,
   OpenDecreasesMeasure,
+  OpenQuantifier,
   OpenRefClass,
   OpenRefCtorAlloc,
   OpenRefGenericAs,
@@ -135,7 +136,7 @@ export enum Stage {
 export final class Question {
   stage: Stage;
   /** True for values with which the clause fails at this stage. */
-  fails: Term;
+  var fails: Term;
   /**
    * With `AfterTurn`: the loop's variables as the turn began, which the
    * example of a failure shows. Empty otherwise.
@@ -150,7 +151,7 @@ export final class Question {
    * unknowns avoid it: those values have to be ones a run could have
    * (`Translator.#grant`).
    */
-  granted: Term;
+  var granted: Term;
 
   new(this.stage, this.fails, this.turnStart, this.granted);
 }
@@ -615,6 +616,31 @@ function sameTerms(a: GrowableArray<Term>, b: GrowableArray<Term>): boolean {
   return true;
 }
 
+/**
+ * A translated bounded quantifier `qVar <=> (forall/exists k in [lo, hi). body)`
+ * where `paramVar` is the placeholder 32-bit variable standing for `k` in `body`.
+ */
+final class QuantifierRecord {
+  isForall: boolean;
+  qVar: Term;
+  paramVar: Term;
+  lo: Term;
+  hi: Term;
+  body: Term;
+  /** Inner quantifiers appearing inside `body` (may reference `paramVar`). */
+  children: GrowableArray<QuantifierRecord>;
+
+  new(
+    this.isForall,
+    this.qVar,
+    this.paramVar,
+    this.lo,
+    this.hi,
+    this.body,
+    this.children,
+  );
+}
+
 final class CalleeView {
   terms: Terms;
   bound: HashMap<i32, Term>;
@@ -636,6 +662,8 @@ final class CalleeView {
   sameResults: SameResults;
   stringConstant: (text: String) => Term;
   typeSubst: HashMap<TypeParameterType, Type> | null;
+  recordQuantifier: ((rec: QuantifierRecord) => void) | null;
+  noteQuantifierIndex: ((term: Term) => void) | null;
 
   new(
     this.terms,
@@ -658,6 +686,8 @@ final class CalleeView {
     this.sameResults,
     this.stringConstant,
     this.typeSubst = null,
+    this.recordQuantifier = null,
+    this.noteQuantifierIndex = null,
   );
 }
 
@@ -1280,6 +1310,22 @@ final class Translator {
   #loops = new HashMap<i32, Loop>();
   /** The invariant checks found, to turn into questions when every edge is known. */
   #invariants = new GrowableArray<InvariantCheck>();
+  /** Bounded quantifiers recorded in `OpenSources.quantifiers`, keyed by `headerBlock`. */
+  #quantifierByHeader = new HashMap<i32, OpenQuantifier>();
+  /** Synthetic exit result bindings for translated quantifiers: `exitBlock -> (resultVal, qVar)`. */
+  #quantifierExitResults = new HashMap<i32, (i32, Term)>();
+  /** While sub-translating a quantifier body, the `bodyEndBlock` whose terminator is skipped. */
+  var #quantifierBodyEnd = -1;
+  /** Top-level translated quantifiers (including post-edge loop clones) for axiom emission. */
+  #quantifiers = new GrowableArray<QuantifierRecord>();
+  /** Lookup of top-level `QuantifierRecord` by `qVar` term id (for `#afterEdge` cloning). */
+  #quantifierByVar = new HashMap<i32, QuantifierRecord>();
+  /** Stack of child quantifier lists while sub-translating nested quantifier bodies. */
+  #quantifierChildStack = new GrowableArray<GrowableArray<QuantifierRecord>>();
+  /** Candidate 32-bit index terms collected across the body for quantifier instantiation. */
+  #quantifierIndices = new GrowableArray<Term>();
+  #quantifierIndexSet = new HashSet<i32>();
+  var #nextQuantifierId = 0;
   /** The block being translated. */
   var #block = 0;
   /** What has been granted so far in the walk (`#grant`). */
@@ -1897,6 +1943,7 @@ final class Translator {
     }
     this.#askAboutInvariants();
     this.#askAboutDecreases();
+    this.#emitQuantifierAxioms();
     this.#collectNames();
     this.#keepReadable();
     return this.#result;
@@ -1949,7 +1996,13 @@ final class Translator {
    * Adds to `order` the blocks reachable from `root` that `state` has
    * not seen, each after every block with a forward edge to it.
    */
-  #orderFrom(root: i32, state: FixedArray<i32>, order: GrowableArray<i32>): void {
+  #orderFrom(
+    root: i32,
+    state: FixedArray<i32>,
+    order: GrowableArray<i32>,
+    stopA: i32 = -1,
+    stopB: i32 = -1,
+  ): void {
     let body = this.#body;
     let postOrder = new GrowableArray<i32>();
     // The blocks being walked, and how many successors of each have been taken.
@@ -1964,11 +2017,21 @@ final class Translator {
       let successors = body.successors(this.#terminatorOf(block));
       if (next < successors.length) {
         taken[taken.length - 1] = next + 1;
-        let target = successors[next].target;
-        this.#predecessors[target].push(block);
+        var target = successors[next].target;
+        if (target == stopA || target == stopB) {
+          continue;
+        }
+        if (let (true, q) = this.#quantifierByHeader.get(target)) {
+          target = q.exitBlock;
+        }
+        if (stopA < 0 && stopB < 0) {
+          this.#predecessors[target].push(block);
+        }
         if (state[target] == 1) {
-          this.#isLoopHeader[target] = true;
-          this.#backEdgeSources[target].push(block);
+          if (stopA < 0 && stopB < 0) {
+            this.#isLoopHeader[target] = true;
+            this.#backEdgeSources[target].push(block);
+          }
         } else if (state[target] == 0) {
           state[target] = 1;
           walking.push(target);
@@ -2050,6 +2113,9 @@ final class Translator {
     let unset = this.#terms.booleanConstant(true);
     for (let dec in sources.decreases) {
       this.#decreasesByFirst[dec.first] = dec;
+    }
+    for (let q in sources.quantifiers) {
+      this.#quantifierByHeader[q.headerBlock] = q;
     }
     for (let record in sources.olds) {
       // An `e` that made no instruction has a value from before
@@ -2143,6 +2209,9 @@ final class Translator {
         old.began = reached;
         this.#supposedInClause = terms.booleanConstant(true);
       }
+      if (block == this.#quantifierBodyEnd && isIrTerminator(op)) {
+        break;
+      }
       if (op == IrOp.br) {
         let successor = body.successors(inst)[0];
         this.#addEdge(successor.target, reached, successor.argStart);
@@ -2234,6 +2303,15 @@ final class Translator {
     let parameters = body.blocks[block].params;
     let conditions = this.#edgeConditions[block];
     let starts = this.#edgeArguments[block];
+    if (let (true, (resultVal, qVar)) = this.#quantifierExitResults.get(block)) {
+      this.#truths[resultVal] = qVar;
+      this.#bits[resultVal] = terms.ifThenElse(
+        qVar,
+        terms.bitVectorConstant(1, 32),
+        terms.bitVectorConstant(0, 32),
+      );
+      return;
+    }
     if (this.#isLoopHeader[block]) {
       this.#loopOf(block).entryEdgeCount = conditions.length;
     }
@@ -2264,11 +2342,17 @@ final class Translator {
             this.#result.callState.push(variable);
           } else {
             this.#result.arguments.push(variable);
+            if (width == 32) {
+              this.#noteQuantifierIndex(variable);
+            }
           }
         } else if (this.#isLoopHeader[block]) {
           let loop = this.#loopOf(block);
           loop.variables.push(variable);
           loop.parameterIndexes.push(index);
+          if (width == 32 && !isOpenReferenceType(type)) {
+            this.#noteQuantifierIndex(variable);
+          }
         }
         continue;
       }
@@ -2300,6 +2384,10 @@ final class Translator {
     forgets: boolean = false,
     reassumesInvariant: boolean = false,
   ): void {
+    if (let (true, q) = this.#quantifierByHeader.get(target)) {
+      this.#translateQuantifier(q, condition, forgets, reassumesInvariant);
+      return;
+    }
     let heap = if (forgets) this.#forgottenHeap() else this.#heap;
     var cond = condition;
     if (reassumesInvariant && this.#mutableInvClass != null) {
@@ -4068,7 +4156,6 @@ final class Translator {
    */
   #afterEdge(formula: Term, loop: Loop, edge: i32): Term {
     let body = this.#body;
-    let terms = this.#terms;
     let argumentStart = this.#edgeArguments[loop.header][edge];
     let arriving = this.#edgeHeaps[loop.header][edge];
     // The arguments first, since reading one can make a variable.
@@ -4076,14 +4163,38 @@ final class Translator {
     for (let index in loop.parameterIndexes) {
       arguments.push(this.#termOf(body.extra[argumentStart + index]));
     }
+    let memo = new HashMap<i32, Term>();
+    let cloned = new GrowableArray<QuantifierRecord>();
+    let result = this.#afterEdgeSubst(formula, loop, arguments, arriving, memo, cloned);
+    for (let rec in cloned) {
+      this.#recordQuantifier(rec);
+    }
+    return result;
+  }
+
+  #afterEdgeSubst(
+    term: Term,
+    loop: Loop,
+    arguments: GrowableArray<Term>,
+    arriving: FixedArray<Term>,
+    memo: HashMap<i32, Term>,
+    cloned: GrowableArray<QuantifierRecord>,
+  ): Term {
+    let terms = this.#terms;
     let variables = new GrowableArray<Term>();
     let replacements = new GrowableArray<Term>();
-    for (let variable in terms.variablesIn(formula)) {
+    let newQOrig = new GrowableArray<QuantifierRecord>();
+    let newQTarget = new GrowableArray<Term>();
+    for (let variable in terms.variablesIn(term)) {
       let block = this.#variableBlocks[terms.variableNumber(variable)];
       if (block < 0 || !loop.isMember[block]) {
         continue;
       }
       variables.push(variable);
+      if (let (true, cached) = memo.get(variable as i32)) {
+        replacements.push(cached);
+        continue;
+      }
       var place = -1;
       for (var index = 0; index < loop.variables.length; index += 1) {
         if (loop.variables[index] == variable) {
@@ -4096,17 +4207,345 @@ final class Translator {
           heapPlace = index;
         }
       }
-      if (place >= 0) {
-        replacements.push(arguments[place]);
+      let repl = if (place >= 0) {
+        arguments[place]
       } else if (heapPlace >= 0) {
-        replacements.push(arriving[loop.heapSlots[heapPlace]]);
+        arriving[loop.heapSlots[heapPlace]]
       } else {
-        replacements.push(
-          this.#unknown(`${terms.variableName(variable)}'`, terms.sort(variable), -1)
+        this.#unknown(`${terms.variableName(variable)}'`, terms.sort(variable), -1)
+      };
+      memo[variable as i32] = repl;
+      replacements.push(repl);
+      if (let (true, origRec) = this.#quantifierByVar.get(variable as i32)) {
+        newQOrig.push(origRec);
+        newQTarget.push(repl);
+      }
+    }
+    for (var qi = 0; qi < newQOrig.length; qi += 1) {
+      cloned.push(this.#cloneQuantifierAfterEdge(
+        newQOrig[qi], newQTarget[qi], loop, arguments, arriving, memo, cloned,
+      ));
+    }
+    return terms.substitute(term, variables, replacements);
+  }
+
+  #cloneQuantifierAfterEdge(
+    orig: QuantifierRecord,
+    newQVar: Term,
+    loop: Loop,
+    arguments: GrowableArray<Term>,
+    arriving: FixedArray<Term>,
+    memo: HashMap<i32, Term>,
+    cloned: GrowableArray<QuantifierRecord>,
+  ): QuantifierRecord {
+    let newLo = this.#afterEdgeSubst(orig.lo, loop, arguments, arriving, memo, cloned);
+    let newHi = this.#afterEdgeSubst(orig.hi, loop, arguments, arriving, memo, cloned);
+    let newChildren = new GrowableArray<QuantifierRecord>();
+    for (let child in orig.children) {
+      let childVar = this.#unknown(`${this.#terms.variableName(child.qVar)}'`, Sort.boolean(), -1);
+      memo[child.qVar as i32] = childVar;
+      newChildren.push(this.#cloneQuantifierAfterEdge(
+        child, childVar, loop, arguments, arriving, memo, cloned,
+      ));
+    }
+    let newBody = this.#afterEdgeSubst(orig.body, loop, arguments, arriving, memo, cloned);
+    return new QuantifierRecord(
+      orig.isForall, newQVar, orig.paramVar, newLo, newHi, newBody, newChildren,
+    );
+  }
+
+  // ---------------------------------------------------------------------
+  // Bounded quantifiers (`forall` / `exists`)
+  // ---------------------------------------------------------------------
+
+  #recordQuantifier(rec: QuantifierRecord): void {
+    if (this.#quantifierChildStack.length > 0) {
+      this.#quantifierChildStack[this.#quantifierChildStack.length - 1].push(rec);
+      return;
+    }
+    let view = this.#view;
+    if (view != null) {
+      let cb = view.recordQuantifier;
+      if (cb != null) {
+        cb(rec);
+        return;
+      }
+    }
+    this.#quantifiers.push(rec);
+    this.#quantifierByVar[rec.qVar as i32] = rec;
+  }
+
+  #noteQuantifierIndex(term: Term): void {
+    if (this.#quantifierChildStack.length > 0) {
+      return;
+    }
+    let view = this.#view;
+    if (view != null) {
+      let cb = view.noteQuantifierIndex;
+      if (cb != null) {
+        cb(term);
+        return;
+      }
+    }
+    if (!this.#quantifierIndexSet.has(term as i32)) {
+      this.#quantifierIndexSet.add(term as i32);
+      this.#quantifierIndices.push(term);
+    }
+  }
+
+  #translateQuantifier(
+    q: OpenQuantifier,
+    reached: Term,
+    forgets: boolean,
+    reassumesInvariant: boolean,
+  ): void {
+    let terms = this.#terms;
+    let body = this.#body;
+    let entryHeap = if (forgets) this.#forgottenHeap() else this.#heap;
+    var entryReached = reached;
+    let savedBlock = this.#block;
+    let savedHeap = this.#heap;
+    this.#heap = entryHeap;
+    if (reassumesInvariant && this.#mutableInvClass != null) {
+      entryReached = this.#assumeMutableInvariant(entryReached);
+    }
+
+    let loTerm = this.#bitsOf(q.loVal);
+    let hiTerm = this.#bitsOf(q.hiVal);
+    this.#noteQuantifierIndex(loTerm);
+    this.#noteQuantifierIndex(terms.subtract(hiTerm, terms.bitVectorConstant(1, 32)));
+
+    let qid = this.#nextQuantifierId;
+    this.#nextQuantifierId += 1;
+    let qVar = this.#unknown(`q_${q.headerBlock}_${qid}`, Sort.boolean(), savedBlock);
+    let paramVar = this.#unknown(`k_${q.headerBlock}_${qid}`, Sort.bitVector(32), -1);
+
+    let subState = new FixedArray<i32>(body.blocks.length, 0);
+    let subOrder = new GrowableArray<i32>();
+    this.#orderFrom(q.bodyBlock, subState, subOrder, q.stepBlock, q.exitBlock);
+
+    for (let b in subOrder) {
+      this.#edgeConditions[b].clear();
+      this.#edgeArguments[b].clear();
+      this.#edgeHeaps[b].clear();
+      for (let inst in body.blocks[b].insts) {
+        this.#definingBlock[inst] = savedBlock;
+      }
+      for (let param in body.blocks[b].params) {
+        this.#definingBlock[param] = savedBlock;
+      }
+    }
+
+    let inBounds = terms.and(
+      terms.signedLessOrEqual(loTerm, paramVar),
+      terms.signedLess(paramVar, hiTerm),
+    );
+    this.#bits[q.indexVal] = paramVar;
+    this.#edgeConditions[q.bodyBlock].push(terms.and(entryReached, inBounds));
+    this.#edgeArguments[q.bodyBlock].push(-1);
+    this.#edgeHeaps[q.bodyBlock].push(entryHeap);
+
+    let children = new GrowableArray<QuantifierRecord>();
+    this.#quantifierChildStack.push(children);
+    let savedBodyEnd = this.#quantifierBodyEnd;
+    let savedGranted = this.#granted;
+    let savedSupposed = this.#supposed;
+    let savedSupposedInClause = this.#supposedInClause;
+    this.#quantifierBodyEnd = q.bodyEndBlock;
+    for (let b in subOrder) {
+      // Keep `this.#block = savedBlock` so any unknown created inside the
+      // quantifier body inherits the enclosing CFG block's loop membership.
+      this.#translateBlock(b);
+    }
+    this.#quantifierBodyEnd = savedBodyEnd;
+    this.#granted = savedGranted;
+    this.#supposed = savedSupposed;
+    this.#supposedInClause = savedSupposedInClause;
+    this.#quantifierChildStack.pop();
+
+    let bodyTemplate = this.#truthOf(q.bodyCondVal);
+    this.#block = savedBlock;
+    this.#heap = savedHeap;
+
+    this.#recordQuantifier(new QuantifierRecord(
+      q.isForall, qVar, paramVar, loTerm, hiTerm, bodyTemplate, children,
+    ));
+
+    this.#quantifierExitResults[q.exitBlock] = (q.resultVal, qVar);
+    this.#edgeConditions[q.exitBlock].push(entryReached);
+    this.#edgeArguments[q.exitBlock].push(-1);
+    this.#edgeHeaps[q.exitBlock].push(entryHeap);
+  }
+
+  #addCandidateIndex(
+    indices: GrowableArray<Term>,
+    seen: HashSet<i32>,
+    term: Term,
+  ): void {
+    if (!seen.has(term as i32)) {
+      seen.add(term as i32);
+      indices.push(term);
+    }
+  }
+
+  #emitQuantifierAxioms(): void {
+    if (this.#quantifiers.length == 0) {
+      return;
+    }
+    let terms = this.#terms;
+    let zero32 = terms.bitVectorConstant(0, 32);
+    let one32 = terms.bitVectorConstant(1, 32);
+
+    // Phase 1: build the candidate index pool (collected indices, bounds, and
+    // Skolem witnesses with +-1 neighbors for adjacent-element predicates).
+    let indices = new GrowableArray<Term>();
+    let seen = new HashSet<i32>();
+    this.#addCandidateIndex(indices, seen, zero32);
+    for (let idx in this.#quantifierIndices) {
+      this.#addCandidateIndex(indices, seen, idx);
+    }
+
+    let skolems = new GrowableArray<Term>();
+    for (var qi = 0; qi < this.#quantifiers.length; qi += 1) {
+      let rec = this.#quantifiers[qi];
+      this.#addCandidateIndex(indices, seen, rec.lo);
+      this.#addCandidateIndex(indices, seen, terms.subtract(rec.hi, one32));
+      let sk = this.#unknown(`sk_${qi}`, Sort.bitVector(32), -1);
+      skolems.push(sk);
+      this.#addCandidateIndex(indices, seen, sk);
+      this.#addCandidateIndex(indices, seen, terms.subtract(sk, one32));
+      this.#addCandidateIndex(indices, seen, terms.add(sk, one32));
+    }
+
+    // For nested quantifiers, pre-allocate one Skolem witness per child at the
+    // outer Skolem so sibling nested quantifiers (e.g. requires & ensures)
+    // share each other's inner Skolem witnesses in `indices`.
+    let childSkolemsByOuter = new GrowableArray<GrowableArray<Term>>();
+    for (var qi = 0; qi < this.#quantifiers.length; qi += 1) {
+      let rec = this.#quantifiers[qi];
+      let csk = new GrowableArray<Term>();
+      for (var ci = 0; ci < rec.children.length; ci += 1) {
+        let sk = this.#unknown(`sk_${qi}_${ci}`, Sort.bitVector(32), -1);
+        csk.push(sk);
+        this.#addCandidateIndex(indices, seen, sk);
+        this.#addCandidateIndex(indices, seen, terms.subtract(sk, one32));
+        this.#addCandidateIndex(indices, seen, terms.add(sk, one32));
+      }
+      childSkolemsByOuter.push(csk);
+    }
+
+    // Phase 2: emit Skolem + instantiation equivalence axioms for every record.
+    let axioms = new GrowableArray<Term>();
+    for (var qi = 0; qi < this.#quantifiers.length; qi += 1) {
+      this.#emitQuantifierRecordAxioms(
+        this.#quantifiers[qi], skolems[qi], childSkolemsByOuter[qi], indices, axioms, 0,
+      );
+    }
+
+    // Also instantiate any `FixedArray(n, fillVal)` fill facts at every candidate
+    // index so quantifiers over freshly filled arrays prove immediately.
+    for (let fill in this.#fills) {
+      for (let idx in indices) {
+        axioms.push(
+          terms.equal(terms.select(fill.elements, this.#elementKey(fill.array, idx)), fill.value)
         );
       }
     }
-    return terms.substitute(formula, variables, replacements);
+
+    if (axioms.length == 0) {
+      return;
+    }
+    var combined = axioms[0];
+    for (var i = 1; i < axioms.length; i += 1) {
+      combined = terms.and(combined, axioms[i]);
+    }
+    for (let check in this.#result.checks) {
+      for (let question in check.questions) {
+        question.fails = terms.and(question.fails, combined);
+        question.granted = terms.and(question.granted, combined);
+      }
+    }
+    for (let fact in this.#result.loopFacts) {
+      for (let question in fact.questions) {
+        question.fails = terms.and(question.fails, combined);
+        question.granted = terms.and(question.granted, combined);
+      }
+    }
+  }
+
+  #emitQuantifierRecordAxioms(
+    rec: QuantifierRecord,
+    skolem: Term,
+    childSkolems: GrowableArray<Term> | null,
+    indices: GrowableArray<Term>,
+    axioms: GrowableArray<Term>,
+    depth: i32,
+  ): void {
+    let terms = this.#terms;
+    let skInRange = terms.and(
+      terms.signedLessOrEqual(rec.lo, skolem),
+      terms.signedLess(skolem, rec.hi),
+    );
+    let pSk = this.#instantiateQuantifierBody(rec, skolem, childSkolems, indices, axioms, depth);
+    if (rec.isForall) {
+      axioms.push(terms.implies(terms.not(rec.qVar), terms.and(skInRange, terms.not(pSk))));
+    } else {
+      axioms.push(terms.implies(rec.qVar, terms.and(skInRange, pSk)));
+    }
+    for (let idx in indices) {
+      let inRange = terms.and(
+        terms.signedLessOrEqual(rec.lo, idx),
+        terms.signedLess(idx, rec.hi),
+      );
+      let pIdx = this.#instantiateQuantifierBody(rec, idx, null, indices, axioms, depth);
+      if (rec.isForall) {
+        axioms.push(terms.implies(rec.qVar, terms.implies(inRange, pIdx)));
+      } else {
+        axioms.push(terms.implies(terms.and(inRange, pIdx), rec.qVar));
+      }
+    }
+  }
+
+  #instantiateQuantifierBody(
+    rec: QuantifierRecord,
+    argTerm: Term,
+    childSkolems: GrowableArray<Term> | null,
+    indices: GrowableArray<Term>,
+    axioms: GrowableArray<Term>,
+    depth: i32,
+  ): Term {
+    let terms = this.#terms;
+    let vars = new GrowableArray<Term>();
+    let repls = new GrowableArray<Term>();
+    vars.push(rec.paramVar);
+    repls.push(argTerm);
+    if (rec.children.length > 0 && depth < 2) {
+      let outerVars = new GrowableArray<Term>();
+      let outerRepls = new GrowableArray<Term>();
+      outerVars.push(rec.paramVar);
+      outerRepls.push(argTerm);
+      for (var ci = 0; ci < rec.children.length; ci += 1) {
+        let child = rec.children[ci];
+        let qid = this.#nextQuantifierId;
+        this.#nextQuantifierId += 1;
+        let childQVar = this.#unknown(`nq_${qid}`, Sort.boolean(), -1);
+        vars.push(child.qVar);
+        repls.push(childQVar);
+        let childLo = terms.substitute(child.lo, outerVars, outerRepls);
+        let childHi = terms.substitute(child.hi, outerVars, outerRepls);
+        let childBody = terms.substitute(child.body, outerVars, outerRepls);
+        let childRec = new QuantifierRecord(
+          child.isForall, childQVar, child.paramVar, childLo, childHi, childBody, child.children,
+        );
+        let childSk = if (childSkolems != null && ci < childSkolems.length) {
+          childSkolems[ci]
+        } else {
+          this.#unknown(`nsk_${qid}`, Sort.bitVector(32), -1)
+        };
+        this.#emitQuantifierRecordAxioms(childRec, childSk, null, indices, axioms, depth + 1);
+      }
+    }
+    return terms.substitute(rec.body, vars, repls);
   }
 
   // ---------------------------------------------------------------------
@@ -4473,6 +4912,8 @@ final class Translator {
       this.#sameResults,
       (text) => this.#stringConstant(text),
       typeSubst,
+      (rec) => this.#recordQuantifier(rec),
+      (t) => this.#noteQuantifierIndex(t),
     );
     let seen = new Translator(
       calleeBody,
@@ -4671,6 +5112,8 @@ final class Translator {
       this.#sameResults,
       (text) => this.#stringConstant(text),
       typeSubst,
+      (rec) => this.#recordQuantifier(rec),
+      (t) => this.#noteQuantifierIndex(t),
     );
     let seen = new Translator(
       calleeBody,
@@ -5464,6 +5907,7 @@ final class Translator {
     }
     let reference = this.#referenceOf(array);
     let position = this.#bitsOf(index);
+    this.#noteQuantifierIndex(position);
     let type = openArrayKeyOfValue(body, array);
     let resultType = body.resultType(inst);
     let width = openTermWidth(resultType);
@@ -5492,6 +5936,7 @@ final class Translator {
     }
     let reference = this.#referenceOf(array);
     let position = this.#bitsOf(index);
+    this.#noteQuantifierIndex(position);
     if (let (true, number) = this.#arrayNumbers.get(type.key)) {
       let slot = this.#elementSlotOf(number);
       this.#heap[slot] = if (
@@ -5773,6 +6218,9 @@ final class Translator {
         new GrowableArray<Term>(),
         this.#sameResults,
         (text) => this.#stringConstant(text),
+        null,
+        (rec) => this.#recordQuantifier(rec),
+        (t) => this.#noteQuantifierIndex(t),
       );
       let seen = new Translator(
         invBody,
@@ -5900,6 +6348,8 @@ final class Translator {
       this.#sameResults,
       (text) => this.#stringConstant(text),
       null,
+      (rec) => this.#recordQuantifier(rec),
+      (t) => this.#noteQuantifierIndex(t),
     );
     let seen = new Translator(
       maker.body,
@@ -6295,6 +6745,8 @@ final class Translator {
       this.#sameResults,
       (text) => this.#stringConstant(text),
       null,
+      (rec) => this.#recordQuantifier(rec),
+      (t) => this.#noteQuantifierIndex(t),
     );
     let seen = new Translator(
       superBody,
@@ -6427,6 +6879,9 @@ final class Translator {
           new GrowableArray<Term>(),
           this.#sameResults,
           (text) => this.#stringConstant(text),
+          null,
+          (rec) => this.#recordQuantifier(rec),
+          (t) => this.#noteQuantifierIndex(t),
         );
         let seen = new Translator(
           invBody,

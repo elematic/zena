@@ -1,0 +1,114 @@
+// @mode: run
+// @result: 15
+// Runtime evaluation of bounded `forall` and `exists` quantifiers over ranges,
+// FixedArray, ImmutableArray, Array, and custom Iterable, plus short-circuiting.
+
+import {Iterable, IterableUtils, Iterator} from 'zena:core';
+
+class Countdown with IterableUtils<i32> implements Iterable<i32> {
+  #n: i32;
+  new(this.#n);
+  gen [Iterable.iterator](): Iterator<i32> {
+    var i = this.#n;
+    while (i > 0) {
+      yield i;
+      i -= 1;
+    }
+  }
+}
+
+function checkRange(n: i32): i32
+  requires (forall (let k in 0..n) (k >= 0))
+  requires (exists (let k in 0..n) (k == n - 1))
+{
+  return n;
+}
+
+function checkShortCircuitForall(a: FixedArray<i32>): void
+  requires (forall (let k in 0..a.length) (a[k] > 0))
+{}
+
+function checkShortCircuitExists(a: FixedArray<i32>): void
+  requires (exists (let k in 0..a.length) (a[k] == 2))
+{}
+
+function checkEmptyRanges(): i32
+  requires (forall (let k in 5..5) (false))
+  requires (!(exists (let k in 5..2) (true)))
+{
+  return 1;
+}
+
+function checkFailEmptyExists(): void
+  requires (exists (let k in 3..3) (true))
+{}
+
+function checkArrayElements(
+  fa: FixedArray<i32>,
+  ia: ImmutableArray<i32>,
+  ga: Array<i32>,
+): i32
+  requires (forall (let x in fa) (x > 0))
+  requires (exists (let y in ia) (y == 20))
+  requires (forall (let z in ga) (z >= 10))
+{
+  return 2;
+}
+
+function checkIterable(c: Countdown): i32
+  requires (forall (let x in c) (x > 0))
+  requires (exists (let x in c) (x == 3))
+{
+  return 3;
+}
+
+function checkNested(n: i32): i32
+  requires (forall (let i in 0..n) (exists (let j in 0..n) (i == j)))
+{
+  return 4;
+}
+
+export function main(): i32 {
+  // Contextual identifiers still work.
+  let forall = 1;
+  let exists = 1;
+  var score = forall + exists;
+
+  score += checkRange(3); // +3 -> 5
+  score += checkEmptyRanges(); // +1 -> 6
+
+  let fa = new FixedArray<i32>(3, 5);
+  let ia: ImmutableArray<i32> = [10, 20, 30];
+  let ga = new Array<i32>();
+  ga.push(10);
+  ga.push(20);
+  score += checkArrayElements(fa, ia, ga); // +2 -> 8
+
+  score += checkIterable(new Countdown(4)); // +3 -> 11
+  score += checkNested(3); // +4 -> 15
+
+  // Verify runtime failures throw ContractError (caught).
+  var caught = 0;
+  let bad = new FixedArray<i32>(3, 1);
+  bad[1] = -1;
+  try {
+    checkShortCircuitForall(bad);
+  } catch (e) {
+    caught += 1;
+  }
+  let noTwo = new FixedArray<i32>(3, 1);
+  try {
+    checkShortCircuitExists(noTwo);
+  } catch (e) {
+    caught += 1;
+  }
+  try {
+    checkFailEmptyExists();
+  } catch (e) {
+    caught += 1;
+  }
+  if (caught != 3) {
+    return -1;
+  }
+  return score;
+}
