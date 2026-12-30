@@ -7,7 +7,7 @@ import {
   MixinDeclaration, Node, NumberLiteral, PropertySignature, RecordPattern,
   BooleanLiteral, StringLiteral, TemplateLiteral, PropertyAssignment, LiteralPattern,
   SourceLocation, SymbolDeclaration, SymbolPropertyName, ThisExpression,
-  isSymbolFieldDeclaration, samePostfixChain, syntacticMemberName
+  hasOptionalChainStep, isSymbolFieldDeclaration, samePostfixChain, syntacticMemberName
 } from '../ast.zena';
 import {
   ArrayType, BoolLiteralType, ClassType, EnumType, ErrorType, FieldInfo, I32Type, NumLiteralType, StringLiteralType, TemplateLiteralType, sameNumericLiteralRaw, FunctionType, InlineTupleType as InlineTupleT, InterfaceType, MemberInfo, MemberTable, MethodInfo, MixinType, NeverType, NullType, OwnershipHandle, RecordType as RecordT, SymbolType, ThisType, TupleType as TupleT, Type, TypeAliasType, TypeParameterType, UnionType as UnionT, UnknownType, VoidType, baseType, instantiateClassType, isAffineValue, isIntegerType, ownershipHandleInner, ownershipHandleOf, parseTupleIndexLiteral, typeCarriesOwner, typeToString, unwrapAliases
@@ -482,18 +482,13 @@ function namesDeclaredType(ctx: CheckerContext, object: Expression) {
   return isStaticReceiver(ctx, object);
 }
 
-/** Whether the instance member `key` of a value of type `t` is a method. */
-function isMethodOf(t: Type, key: String): boolean {
-  let handleInner = ownershipHandleInner(t);
-  if (handleInner != null) {
-    return isMethodOf(handleInner, key);
-  }
-  return match (unwrapAliases(t)) {
-    case ClassType {members}: members.has(key) && members[key] is MethodInfo
-    case InterfaceType {members}: members.has(key) && members[key] is MethodInfo
-    case TypeParameterType {constraint}: constraint != null && isMethodOf(constraint, key)
-    case _: false
-  };
+/**
+ * Whether `call` calls the method that `callee` names. `x.m?()` tests a
+ * value for null, and `(x?.m)()` ends the optional chain at a value.
+ */
+function callsMethod(call: CallExpression, callee: MemberExpression) {
+  return call.callee === callee && !call.optional &&
+      (samePostfixChain(call, callee) || !hasOptionalChainStep(callee));
 }
 
 export function checkMemberExpression(
@@ -667,13 +662,14 @@ export function checkMemberExpression(
   }
 
   let ownerRead = ctx.owningReceiver && object is ThisExpression;
-  let resultType = resolveMemberType(ctx, receiverType, propName, loc, ownerRead, isStatic);
+  let (resultType, isMethod) =
+      resolveMemberType(ctx, receiverType, propName, loc, ownerRead, isStatic);
 
   // An instance method is called and not read: no closure is made that
   // would hold its receiver.
-  if (!isStatic && resultType is FunctionType && isMethodOf(receiverType, propName)) {
+  if (!isStatic && isMethod) {
     let parent = ctx.model.getParent(expr);
-    if (parent != null && !(parent is CallExpression && parent.callee === expr)) {
+    if (parent != null && !(parent is CallExpression && callsMethod(parent, expr))) {
       let name = displayMemberName(propName);
       ctx.error(
         `Method '${name}' cannot be used as a value: call it, or wrap the call in a closure.`,
@@ -1147,7 +1143,8 @@ export function staticAccessMismatch(
 }
 
 /**
- * Look up a member (field or method) on a type.
+ * Look up a member (field or method) on a type: the type of its value, and
+ * whether it is a method.
  */
 function resolveMemberType(
   ctx: CheckerContext,
@@ -1156,8 +1153,8 @@ function resolveMemberType(
   loc: SourceLocation | null,
   ownerRead: boolean,
   isStaticAccess: boolean = false
-): Type {
-  if (propName == "") { return new ErrorType(); }
+): inline (Type, boolean) {
+  if (propName == "") { return (new ErrorType(), false); }
   // Member access forwards through the ownership handles. `Own<R>`,
   // `Borrow<R>` and `Unmanaged<R>` carry no members of their own — they
   // differ in permissions, not data — so `d.read()` on an `Own<Descriptor>`
@@ -1220,13 +1217,13 @@ function resolveMemberType(
         // like a local (ownership.md §Affine fields). Everywhere else
         // an affine field reads as a borrow.
         if (ownerRead && typeCarriesOwner(resolved)) {
-          return resolved;
+          return (resolved, false);
         }
         // A field in the class's `scoped T` is taken, not borrowed.
         if (fieldReadsAsTake(fieldType)) {
-          return resolved;
+          return (resolved, false);
         }
-        return borrowWrapFieldRead(ctx, resolved);
+        return (borrowWrapFieldRead(ctx, resolved), false);
       }
       // Check methods.
       if (members.has(propName) && members[propName] is MethodInfo) {
@@ -1238,7 +1235,7 @@ function resolveMemberType(
               DiagnosticCode.PropertyNotFound,
               loc
             );
-            return new ErrorType();
+            return (new ErrorType(), false);
           }
         }
         let methodInfo = members[propName] as MethodInfo;
@@ -1250,7 +1247,7 @@ function resolveMemberType(
           );
         }
         let subMethod = substituteTypeParams(ct.typeParameters, ct.typeArguments, methodInfo.type);
-        return substituteThisType(ct as Type, subMethod);
+        return (substituteThisType(ct as Type, subMethod), true);
       }
       // Check for getter method (get#propName)
       if (members.has(getterName)) {
@@ -1262,7 +1259,7 @@ function resolveMemberType(
               DiagnosticCode.PropertyNotFound,
               loc
             );
-            return new ErrorType();
+            return (new ErrorType(), false);
           }
         }
         // The getter of a `var(#x) x` field has the field's type, which
@@ -1283,21 +1280,21 @@ function resolveMemberType(
         if (getterMember is MethodInfo) {
           // Return the return type of the getter
           let subGetter = substituteTypeParams(ct.typeParameters, ct.typeArguments, (getterMember.type as FunctionType).returnType);
-          return substituteThisType(ct as Type, subGetter);
+          return (substituteThisType(ct as Type, subGetter), false);
         }
       }
       // If not found in the receiver's namespace, check the other namespace to report a static/instance mismatch.
       if (otherMembers.has(propName) || otherMembers.has(getterName)) {
         staticAccessMismatch(ctx, isStaticAccess, propName, ct.name,
             DiagnosticCode.PropertyNotFound, loc);
-        return new ErrorType();
+        return (new ErrorType(), false);
       }
       ctx.error(
         `Property '${displayMemberName(propName)}' does not exist on type '${ct.name}'.`,
         DiagnosticCode.PropertyNotFound,
         loc
       );
-      return new ErrorType();
+      return (new ErrorType(), false);
     }
     case InterfaceType as it: {
       let deps = ctx.currentDependencies();
@@ -1319,9 +1316,9 @@ function resolveMemberType(
         let subField = substituteTypeParams(it.typeParameters, it.typeArguments, fieldType);
         let resolved = substituteThisType(it as Type, subField);
         if (fieldReadsAsTake(fieldType)) {
-          return resolved;
+          return (resolved, false);
         }
-        return borrowWrapFieldRead(ctx, resolved);
+        return (borrowWrapFieldRead(ctx, resolved), false);
       }
       if (it.members.has(propName) && it.members[propName] is MethodInfo) {
         let methodInfo = it.members[propName] as MethodInfo;
@@ -1333,21 +1330,21 @@ function resolveMemberType(
           );
         }
         let subMethod = substituteTypeParams(it.typeParameters, it.typeArguments, methodInfo.type);
-        return substituteThisType(it as Type, subMethod);
+        return (substituteThisType(it as Type, subMethod), true);
       }
       // Check for getter method
       let getterName = "get#" + propName;
       if (it.members.has(getterName)) {
         let getterInfo = it.members[getterName];
         let subGetter = substituteTypeParams(it.typeParameters, it.typeArguments, (getterInfo.type as FunctionType).returnType);
-        return substituteThisType(it as Type, subGetter);
+        return (substituteThisType(it as Type, subGetter), false);
       }
       ctx.error(
         `Property '${displayMemberName(propName)}' does not exist on interface '${it.name}'.`,
         DiagnosticCode.PropertyNotFound,
         loc
       );
-      return new ErrorType();
+      return (new ErrorType(), false);
     }
     case RecordT as rec: {
       let {properties} = rec;
@@ -1362,16 +1359,16 @@ function resolveMemberType(
             DiagnosticCode.PropertyNotFound,
             loc
           );
-          return new ErrorType();
+          return (new ErrorType(), false);
         }
-        return properties[propName];
+        return (properties[propName], false);
       }
       ctx.error(
         `Property '${displayMemberName(propName)}' does not exist on record type.`,
         DiagnosticCode.PropertyNotFound,
         loc
       );
-      return new ErrorType();
+      return (new ErrorType(), false);
     }
     case UnionT as ut: {
       if (isStringLikeType(ut)) {
@@ -1387,14 +1384,14 @@ function resolveMemberType(
       // anything else has no member to read.
       let shared = resolveRecordUnionMemberType(ctx, ut, propName, loc);
       if (shared != null) {
-        return shared;
+        return (shared, false);
       }
       ctx.error(
         `Property access not supported on type '${typeToString(objectType)}'.`,
         DiagnosticCode.PropertyNotFound,
         loc
       );
-      return new ErrorType();
+      return (new ErrorType(), false);
     }
     case ArrayType {elementType, elementsMutable}: {
       // Delegate to the backing extension class — FixedArray<T> for
@@ -1425,11 +1422,11 @@ function resolveMemberType(
           let getterName = "get#" + propName;
           if (faCt.members.has(getterName)) {
             let getterInfo = faCt.members[getterName];
-            return substituteTypeParams(faCt.typeParameters, typeArgs, (getterInfo.type as FunctionType).returnType);
+            return (substituteTypeParams(faCt.typeParameters, typeArgs, (getterInfo.type as FunctionType).returnType), false);
           }
           if (faCt.members.has(propName)) {
             let memberInfo = faCt.members[propName];
-            return substituteTypeParams(faCt.typeParameters, typeArgs, memberInfo.type);
+            return (substituteTypeParams(faCt.typeParameters, typeArgs, memberInfo.type), memberInfo is MethodInfo);
           }
         }
       }
@@ -1438,7 +1435,7 @@ function resolveMemberType(
         DiagnosticCode.PropertyNotFound,
         loc
       );
-      return new ErrorType();
+      return (new ErrorType(), false);
     }
     case TypeParameterType as tp: {
       let {name as tname, constraint} = tp;
@@ -1471,7 +1468,7 @@ function resolveMemberType(
         DiagnosticCode.PropertyNotFound,
         loc
       );
-      return new ErrorType();
+      return (new ErrorType(), false);
     }
     case TypeAliasType as tat: {
       return resolveMemberType(ctx, tat.target, propName, loc, ownerRead, isStaticAccess);
@@ -1481,37 +1478,37 @@ function resolveMemberType(
       if (stringType != null) {
         return resolveMemberType(ctx, stringType, propName, loc, ownerRead, isStaticAccess);
       }
-      return new ErrorType();
+      return (new ErrorType(), false);
     }
     case EnumType as et: {
       // `Color.Red`: a member read off the enum's name. A value of the
       // enum has no members of its own.
       if (isStaticAccess) {
         if (let (true, member) = et.members.get(propName)) {
-          return member.type;
+          return (member.type, false);
         }
         ctx.error(
           `Enum '${et.name}' has no member '${displayMemberName(propName)}'.`,
           DiagnosticCode.PropertyNotFound,
           loc
         );
-        return new ErrorType();
+        return (new ErrorType(), false);
       }
       ctx.error(
         `Property '${displayMemberName(propName)}' does not exist on type '${et.name}'.`,
         DiagnosticCode.PropertyNotFound,
         loc
       );
-      return new ErrorType();
+      return (new ErrorType(), false);
     }
-    case ErrorType: { return new ErrorType(); }
+    case ErrorType: { return (new ErrorType(), false); }
     case _: {
       ctx.error(
         `Property access not supported on type '${typeToString(objectType)}'.`,
         DiagnosticCode.PropertyNotFound,
         loc
       );
-      return new ErrorType();
+      return (new ErrorType(), false);
     }
   }
 }
