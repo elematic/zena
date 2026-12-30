@@ -1,0 +1,155 @@
+// @mode: run
+// @result: 777
+// A `??` or a pipeline whose value is packed or repacked into an interface,
+// or whose function is wrapped, is adapted once, as a whole, in each of the
+// forms its left side can have; a null stays a null.
+interface Named {
+  name(): i32;
+}
+
+interface Titled extends Named {
+  title(): i32;
+}
+
+final class Person implements Titled {
+  name(): i32 {
+    return 1;
+  }
+
+  title(): i32 {
+    return 2;
+  }
+}
+
+final class Other {}
+
+final class Holder(who: Titled | null)
+
+final class Maker(make: (() => Titled) | null)
+
+final class List(items: FixedArray<i32>)
+
+type NamedOr = String | Other | Named | null;
+
+function titled(on: boolean): Titled | null {
+  return if (on) new Person() else null;
+}
+
+function person(on: boolean): Person | null {
+  return if (on) new Person() else null;
+}
+
+function holder(on: boolean): Holder | null {
+  return if (on) new Holder(new Person()) else null;
+}
+
+function find(on: boolean): inline (true, Titled) | (false, _) {
+  if (on) {
+    return (true, new Person());
+  }
+  return (false, _);
+}
+
+function kind(value: NamedOr): i32 {
+  if (value == null) {
+    return 0;
+  }
+  return match (value) {
+    case String: 10
+    case Other: 20
+    case Named as held: held.name()
+  };
+}
+
+function toInterface(on: boolean): Named {
+  return titled(on) ?? new Person();
+}
+
+function toNullable(on: boolean): Named | null {
+  return titled(on) ?? titled(false);
+}
+
+function toUnion(on: boolean): NamedOr {
+  return titled(on) ?? titled(false);
+}
+
+function packedToUnion(on: boolean): NamedOr {
+  return person(on) ?? person(false);
+}
+
+function ofChain(on: boolean): NamedOr {
+  return holder(on)?.who ?? titled(false);
+}
+
+function ofTuple(on: boolean): NamedOr {
+  return find(on) ?? titled(false);
+}
+
+function ofOptionalField(options: {who?: Titled}): NamedOr {
+  return options.who ?? titled(false);
+}
+
+function made(): Titled {
+  return new Person();
+}
+
+function ofFunctions(maker: Maker): () => Named {
+  return maker.make ?? made;
+}
+
+function ofTuples(pair: (Titled, i32) | null, other: (Titled, i32)): (Named, i32) {
+  return pair ?? other;
+}
+
+/** Two arrays of other classes than the interface that both become. */
+function ofArrays(list: List | null): i32 {
+  return length(list?.items ?? []);
+}
+
+function length(items: Array<i32>): i32 {
+  return items.length;
+}
+
+function piped(on: boolean): NamedOr {
+  return on |> titled($);
+}
+
+function pipedCoalesce(on: boolean): NamedOr {
+  return on |> (titled($) ?? titled(false));
+}
+
+function pipedFunction(on: boolean): () => Named {
+  return on |> (if ($) () => new Person() else () => new Person());
+}
+
+export function main(): i32 {
+  for (let on in [true, false]) {
+    let want = if (on) 1 else 0;
+    if (toInterface(on).name() != 1 || (toNullable(on)?.name() ?? 0) != want) {
+      return -1;
+    }
+    if (kind(toUnion(on)) != want || kind(packedToUnion(on)) != want) {
+      return -2;
+    }
+    if (kind(ofChain(on)) != want || kind(ofTuple(on)) != want) {
+      return -3;
+    }
+    if (ofFunctions(new Maker(if (on) made else null))().name() != 1 || pipedFunction(on)().name() != 1) {
+      return -4;
+    }
+    let (held, count) = ofTuples(if (on) (new Person(), 1) else null, (new Person(), 0));
+    if (held.name() != 1 || count != want) {
+      return -7;
+    }
+    if (kind(piped(on)) != want || kind(pipedCoalesce(on)) != want) {
+      return -5;
+    }
+  }
+  if (kind(ofOptionalField({who: new Person()})) != 1 || kind(ofOptionalField({})) != 0) {
+    return -6;
+  }
+  if (ofArrays(new List(new FixedArray<i32>(2, 0))) != 2 || ofArrays(null) != 0) {
+    return -8;
+  }
+  return 777;
+}

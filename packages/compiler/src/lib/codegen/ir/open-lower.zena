@@ -2135,8 +2135,6 @@ final class OpenFunctionLowerer {
 
   /** Pre-evaluated `old(e)` values for `ensures` clauses (node id -> SSA value id). */
   oldValues = new HashMap<i32, i32>();
-  /** `??` nodes whose interface adaptation was already applied on the non-null arm. */
-  coalesceArmsAdapted = new HashSet<i32>();
   /** Unified return block when `ensures` clauses exist; -1 otherwise. */
   var ensuresBlock: i32 = -1;
   var ensuresResultParam: i32 = -1;
@@ -4531,7 +4529,7 @@ final class OpenFunctionLowerer {
   }
   #applyInterfaceAdaptation(expr: Expression, val: i32): i32 {
     let ia = this.model.getInterfaceAdaptation(expr);
-    if (ia == null || this.coalesceArmsAdapted.has((expr as Node).id as i32)) {
+    if (ia == null) {
       return val;
     }
     if (val >= 0) {
@@ -6277,9 +6275,16 @@ final class OpenFunctionLowerer {
   #lowerPipeline(pipe: PipelineExpression, expected: Type | null): i32 {
     let left = this.#lowerExpr(pipe.left, null);
     if (!this.reachable) { return -1; }
+    // As with the arms of an `if` (`#joinedType`): the right side keeps
+    // the pipeline's own type where that is adapted as a whole.
+    let rightT = if (this.#hasExprAdaptations(pipe as Expression)) {
+      canonicalType(this.#nodeType(pipe as Node))
+    } else {
+      expected
+    };
     this.pipelineValues.push(left);
     let result = try {
-      this.#lowerExpr(pipe.right, expected)
+      this.#lowerExpr(pipe.right, rightT)
     } catch (e) {
       this.pipelineValues.pop();
       throw e
@@ -7168,6 +7173,23 @@ final class OpenFunctionLowerer {
     return eqVal;
   }
 
+  /**
+   * The adaptation recorded on the `??` `be` when it is that of its present
+   * arm (`adaptCoalescedArm`): one to the interface the arms meet at, `resT`.
+   * The default has its own. Any other one is for the whole expression, and
+   * `#lowerExpr` applies it.
+   */
+  #presentArmAdaptation(be: BinaryExpression, resT: Type): InterfaceAdaptation | null {
+    let adaptation = this.model.getInterfaceAdaptation(be as Expression);
+    let base = nullableInner(resT) ?? resT;
+    return if (adaptation != null && isConcreteInterface(base) &&
+        getInterfaceKey(base as InterfaceType) == getInterfaceKey(adaptation.target)) {
+      adaptation
+    } else {
+      null
+    };
+  }
+
   #lowerNullishCoalesce(be: BinaryExpression, expected: Type | null): i32 {
     if (hasOptionalChainStep(be.left)) {
       return this.#lowerOptionalChainCoalesce(be, expected);
@@ -7190,12 +7212,7 @@ final class OpenFunctionLowerer {
           if (optRec != null && optRec.isOptional(pname)) {
             let recVal = this.#lowerExpr(mem.object, null);
             if (!this.reachable) { return -1; }
-            let rawRes = this.#nodeType(be as Node);
-            let resT = if (expected != null && isSupportedValueType(expected)) {
-              canonicalType(expected)
-            } else {
-              canonicalType(rawRes)
-            };
+            let resT = this.#joinedType(be as Expression, expected);
             if (!isSupportedValueType(resT)) {
               this.#bail('unsupported presence coalesce result type');
             }
@@ -7220,12 +7237,6 @@ final class OpenFunctionLowerer {
               let rref = this.b.addRef(new OpenRefRecordField(optRec, pname));
               this.#recordValType(this.b.callFunc(rref, oneArg(recVal), this.#openTypeOf(fieldT)), fieldT)
             };
-            let optIa = this.model.getInterfaceAdaptation(be as Expression);
-            let optResBase = nullableInner(resT) ?? resT;
-            if (optIa != null && isConcreteInterface(optResBase) &&
-                getInterfaceKey(optResBase as InterfaceType) == getInterfaceKey(optIa.target)) {
-              this.coalesceArmsAdapted.add((be as Node).id as i32);
-            }
             this.b.br(mergeB, oneArg(this.#coerceValue(readVal, resT)));
 
             this.b.switchTo(rhsB);
@@ -7255,12 +7266,7 @@ final class OpenFunctionLowerer {
         let lvRaw = this.#lowerExpr(be.left, null);
         if (!this.reachable) { return -1; }
         let lv = this.#coerceValue(lvRaw, protoInlineT);
-        let rawRes = this.#nodeType(be as Node);
-        let resT = if (expected != null && isSupportedValueType(expected)) {
-          canonicalType(expected)
-        } else {
-          canonicalType(rawRes)
-        };
+        let resT = this.#joinedType(be as Expression, expected);
         if (!isSupportedValueType(resT)) {
           this.#bail('unsupported protocol coalesce result type');
         }
@@ -7283,12 +7289,6 @@ final class OpenFunctionLowerer {
         this.reachable = true;
         let payRef = this.b.addRef(new OpenRefInlineGet(protoInlineT, '1', payloadT, trueMem));
         let payVal = this.#recordValType(this.b.callFunc(payRef, oneArg(lv), this.#openTypeOf(payloadT)), payloadT);
-        let protoIa = this.model.getInterfaceAdaptation(be as Expression);
-        let protoResBase = nullableInner(resT) ?? resT;
-        if (protoIa != null && isConcreteInterface(protoResBase) &&
-            getInterfaceKey(protoResBase as InterfaceType) == getInterfaceKey(protoIa.target)) {
-          this.coalesceArmsAdapted.add((be as Node).id as i32);
-        }
         this.b.br(mergeB, oneArg(this.#coerceValue(payVal, resT)));
 
         this.b.switchTo(rhsB);
@@ -7307,12 +7307,7 @@ final class OpenFunctionLowerer {
       return -1;
     }
     let lt = this.#typeOfVal(left);
-    let rawRes = this.#nodeType(be as Node);
-    let resT = if (expected != null && isSupportedValueType(expected)) {
-      canonicalType(expected)
-    } else {
-      canonicalType(rawRes)
-    };
+    let resT = this.#joinedType(be as Expression, expected);
     if (!isSupportedValueType(resT)) {
       this.#bail('unsupported nullish coalesce result type');
     }
@@ -7353,18 +7348,14 @@ final class OpenFunctionLowerer {
 
     this.b.switchTo(nonNullB);
     this.reachable = true;
-    let ia = this.model.getInterfaceAdaptation(be as Expression);
-    let resBase = nullableInner(resT) ?? resT;
-    let adaptArm = ia != null && isConcreteInterface(resBase) &&
-        getInterfaceKey(resBase as InterfaceType) == getInterfaceKey(ia.target);
-    var present = if (inner != null && (!isNullableRefType(resT) || adaptArm) && !isAnyLike) {
+    let armAdaptation = this.#presentArmAdaptation(be, resT);
+    var present = if (inner != null && (!isNullableRefType(resT) || armAdaptation != null) && !isAnyLike) {
       this.#recordValType(this.b.refAsNonNull(left, this.#openTypeOf(inner)), inner)
     } else {
       left
     };
-    if (adaptArm) {
-      present = this.#emitInterfaceAdaptation(ia as InterfaceAdaptation, present, true);
-      this.coalesceArmsAdapted.add((be as Node).id as i32);
+    if (armAdaptation != null) {
+      present = this.#emitInterfaceAdaptation(armAdaptation, present, true);
     }
     present = this.#coerceValue(present, resT);
     this.b.br(mergeB, oneArg(present));
@@ -9480,13 +9471,14 @@ final class OpenFunctionLowerer {
   }
 
   /**
-   * The type the arms of an `if`, `match` or `try` meet at: the one its use
-   * expects, or its own where an adaptation is recorded for the whole
-   * expression. `#lowerExpr` applies that to the value afterwards and reads
-   * it as the source type; arms at the expected type would be adapted twice.
+   * The type the arms of an `if`, `match`, `try` or `??` meet at: the one
+   * its use expects, or its own where an adaptation is recorded for the
+   * whole expression. `#lowerExpr` applies that to the value afterwards and
+   * reads it as the source type; arms at the expected type would be adapted
+   * twice.
    */
   #joinedType(expr: Expression, expected: Type | null): Type {
-    return if (expected != null && !isVoidOrNeverType(expected) && !this.#hasExprAdaptations(expr)) {
+    return if (expected != null && isSupportedValueType(expected) && !this.#hasExprAdaptations(expr)) {
       canonicalType(expected)
     } else {
       canonicalType(this.#nodeType(expr as Node))
@@ -11395,12 +11387,7 @@ final class OpenFunctionLowerer {
   }
 
   #lowerOptionalChainCoalesce(be: BinaryExpression, expected: Type | null): i32 {
-    let rawRes = this.#nodeType(be as Node);
-    let resT = if (expected != null && isSupportedValueType(expected)) {
-      canonicalType(expected)
-    } else {
-      canonicalType(rawRes)
-    };
+    let resT = this.#joinedType(be as Expression, expected);
     if (!isSupportedValueType(resT)) {
       this.#bail('unsupported optional coalesce result type');
     }
@@ -11432,13 +11419,9 @@ final class OpenFunctionLowerer {
           );
         }
       }
-      let ia = this.model.getInterfaceAdaptation(be as Expression);
-      let resBase = nullableInner(resT) ?? resT;
-      let adaptArm = ia != null && isConcreteInterface(resBase) &&
-          getInterfaceKey(resBase as InterfaceType) == getInterfaceKey(ia.target);
-      if (adaptArm) {
-        hitVal = this.#emitInterfaceAdaptation(ia as InterfaceAdaptation, hitVal, true);
-        this.coalesceArmsAdapted.add((be as Node).id as i32);
+      let armAdaptation = this.#presentArmAdaptation(be, resT);
+      if (armAdaptation != null) {
+        hitVal = this.#emitInterfaceAdaptation(armAdaptation, hitVal, true);
       }
       this.b.br(mergeB, oneArg(this.#coerceValue(hitVal, resT)));
     }
