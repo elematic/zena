@@ -68,3 +68,43 @@ function badFullRange(): void
 function badNonIterable(): void
   requires (forall (let k in 42) (k == 0)) // @error: is not iterable
 {}
+
+// Type-domain quantifiers are allowed in `spec` clauses and `spec` code.
+function validTypeQuantifiers(n: i32): i32
+  spec requires (forall (let k: i32) (k != n || k >= 0))
+  spec ensures (exists (let x: i64) (x == 0))
+  spec ensures (forall (let b: boolean) (b || !b))
+{
+  var i = 0;
+  while (i < n)
+    spec invariant (forall (let k: i32) (k >= i || k < n))
+  {
+    i += 1;
+  }
+  spec {
+    let ok = forall (let k: i32) (k == k);
+    assert (ok);
+  }
+  return i;
+}
+
+spec function specWithTypeQuantifier(): boolean {
+  return forall (let x: i32) (exists (let y: i32) (x == y));
+}
+
+// Reject type-domain quantifiers outside `spec` context.
+function badRuntimeTypeForall(): void
+  requires (forall (let k: i32) (k == k)) // @error: Type-domain 'forall' quantifiers can only appear in 'spec' clauses or 'spec' code
+{}
+
+function badDebugTypeExists(): void
+  debug ensures (exists (let k: i32) (k == 0)) // @error: Type-domain 'exists' quantifiers can only appear in 'spec' clauses or 'spec' code
+{}
+
+function badTypeQuantifierOutsideClause(): boolean {
+  return forall (let k: i32) (k == k); // @error: can only appear inside contract clauses or 'spec' code
+}
+
+function badTypeQuantifierNonBool(): void
+  spec requires (forall (let k: i32) (k + 1)) // @error: Condition must be a boolean
+{}

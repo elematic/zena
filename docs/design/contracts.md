@@ -98,12 +98,14 @@ Functions, methods, and loops may declare a proof-only `decreases (e1, e2, ...)`
 clause specifying a lexicographic tuple of pure integer measures that must stay
 non-negative and strictly decrease on recursive calls or loop back-edges.
 
-Inside contract clauses and `spec` code, bounded quantifiers range over a
-bounded `i32` range (`lo..hi`), array, or `Iterable`:
+Inside contract clauses and `spec` code, quantifiers range either over a
+bounded `i32` range (`lo..hi`), array, collection, or `Iterable`, or (in
+`spec` contexts only) over all values of a type:
 
 ```zena
 spec ensures (forall (let k in 0..items.length) (items[k] <= result))
 spec ensures (exists (let x in items) (x == result))
+spec ensures (forall (let k: i32) (result.has(k) == (oldMap.has(k) || k == key)))
 ```
 
 ### `result` and `old`
@@ -135,7 +137,7 @@ where its construct can stand:
   another loop clause. A call statement is followed by `;`, so the two
   never overlap. This is why a loop with clauses takes a block.
 - `forall` and `exists` start a quantifier expression only when followed
-  by `(let <ident> in <domain>) (<body>)`.
+  by `(let <ident> in <domain>) (<body>)` or `(let <ident>: <Type>) (<body>)`.
 - `spec` starts a proof-only function, method, model/ghost field, clause, or
   statement (`spec function`, `spec name = expr;`, `spec var name = init;`,
   `spec { ... }`, `spec let`/`spec var`, or `spec call(...);`) when followed

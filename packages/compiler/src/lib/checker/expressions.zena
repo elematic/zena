@@ -2337,91 +2337,107 @@ function checkExpressionInner(
   case DecoratedExpression as dec: {
     checkDecoratedExpression(ctx, dec, expectedType)
   }
-  case QuantifierExpression {isForall, variable, domain, body, loc}: {
+  case QuantifierExpression {isForall, variable, domain, domainType, body, loc}: {
     let kw = if (isForall) 'forall' else 'exists';
     if (!ctx.inContractClause && !ctx.inSpecContext) {
       ctx.error(
         `'${kw}' expressions can only appear inside contract clauses or 'spec' code.`,
         DiagnosticCode.TypeMismatch, loc
       );
+    } else if (domainType != null && !ctx.inSpecContext) {
+      ctx.error(
+        `Type-domain '${kw}' quantifiers can only appear in 'spec' clauses or 'spec' code.`,
+        DiagnosticCode.TypeMismatch, loc
+      );
     }
-    var domainType = checkOperand(ctx, domain, null);
-    let held = ownershipHandleInner(domainType);
-    if (held != null) {
-      domainType = held;
-    }
-    let baseT = unwrapAliases(domainType);
     var elemType: Type = new ErrorType();
-    if (domain is RangeExpression) {
-      if (domain.start == null || domain.end == null) {
-        ctx.error(
-          `A '${kw}' range domain must be bounded (both start and end required).`,
-          DiagnosticCode.TypeMismatch, domain.loc
-        );
-        elemType = new I32Type();
-      } else if (baseT is ClassType &&
-          isWellKnown(WellKnown.BoundedRangeClass, baseT.canonical().name, baseT.canonical().sourcePath)) {
-        let targs = baseT.typeArguments;
-        if (targs == null || targs.length == 0 || (targs.length == 1 && (unwrapAliases(targs[0]) is I32Type))) {
-          elemType = new I32Type();
-        } else {
-          ctx.error(
-            `A '${kw}' range domain must have 'i32' bounds.`,
-            DiagnosticCode.TypeMismatch, domain.loc
-          );
-          elemType = new I32Type();
-        }
-      } else if (!(baseT is ErrorType)) {
-        ctx.error(
-          `A '${kw}' range domain must be bounded (both start and end required).`,
-          DiagnosticCode.TypeMismatch, domain.loc
-        );
-        elemType = new I32Type();
+    if (domainType != null) {
+      elemType = resolveTypeAnnotation(ctx, domainType);
+      ctx.setNodeType(domainType as Node, elemType);
+    } else if (domain != null) {
+      var domainT = checkOperand(ctx, domain, null);
+      let held = ownershipHandleInner(domainT);
+      if (held != null) {
+        domainT = held;
       }
-    } else if (!(baseT is ErrorType)) {
-      if (baseT is ClassType) {
-        let canon = baseT.canonical();
-        if (isWellKnown(WellKnown.FromRangeClass, canon.name, canon.sourcePath) ||
-            isWellKnown(WellKnown.ToRangeClass, canon.name, canon.sourcePath) ||
-            isWellKnown(WellKnown.FullRangeClass, canon.name, canon.sourcePath)) {
+      let baseT = unwrapAliases(domainT);
+      if (domain is RangeExpression) {
+        if (domain.start == null || domain.end == null) {
           ctx.error(
             `A '${kw}' range domain must be bounded (both start and end required).`,
             DiagnosticCode.TypeMismatch, domain.loc
           );
           elemType = new I32Type();
+        } else if (baseT is ClassType &&
+            isWellKnown(WellKnown.BoundedRangeClass, baseT.canonical().name, baseT.canonical().sourcePath)) {
+          let targs = baseT.typeArguments;
+          if (targs == null || targs.length == 0 || (targs.length == 1 && (unwrapAliases(targs[0]) is I32Type))) {
+            elemType = new I32Type();
+          } else {
+            ctx.error(
+              `A '${kw}' range domain must have 'i32' bounds.`,
+              DiagnosticCode.TypeMismatch, domain.loc
+            );
+            elemType = new I32Type();
+          }
+        } else if (!(baseT is ErrorType)) {
+          ctx.error(
+            `A '${kw}' range domain must be bounded (both start and end required).`,
+            DiagnosticCode.TypeMismatch, domain.loc
+          );
+          elemType = new I32Type();
+        }
+      } else if (!(baseT is ErrorType)) {
+        if (baseT is ClassType) {
+          let canon = baseT.canonical();
+          if (isWellKnown(WellKnown.FromRangeClass, canon.name, canon.sourcePath) ||
+              isWellKnown(WellKnown.ToRangeClass, canon.name, canon.sourcePath) ||
+              isWellKnown(WellKnown.FullRangeClass, canon.name, canon.sourcePath)) {
+            ctx.error(
+              `A '${kw}' range domain must be bounded (both start and end required).`,
+              DiagnosticCode.TypeMismatch, domain.loc
+            );
+            elemType = new I32Type();
+          } else {
+            let protocol = getIterationProtocol(ctx, domainT, domain, false);
+            elemType = protocol.elementType;
+            let lowersIndexed = forInLowersToIndexLoop(baseT) ||
+              isWellKnown(WellKnown.ImmutableListClass, canon.name, canon.sourcePath);
+            if (!lowersIndexed) {
+              let feDeps = ctx.currentDependencies();
+              if (feDeps != null) {
+                feDeps.hasIteratorForIn = true;
+              }
+              let iterableProtocol = ctx.tryResolveWellKnownType(WellKnown.IterableInterface);
+              if (iterableProtocol is InterfaceType) {
+                let iterableIface = findImplementedInterfaceTransitiveInChecker(ctx, baseT, iterableProtocol);
+                if (iterableIface != null) {
+                  checkAndRegisterInterfaceAdaptation(ctx, domain, baseT, iterableIface);
+                }
+              }
+              let iteratorProtocol = ctx.tryResolveWellKnownType(WellKnown.IteratorInterface);
+              if (iteratorProtocol is InterfaceType) {
+                let iteratorIface = findImplementedInterfaceTransitiveInChecker(ctx, baseT, iteratorProtocol);
+                if (iteratorIface != null) {
+                  checkAndRegisterInterfaceAdaptation(ctx, domain, baseT, iteratorIface);
+                }
+              }
+            }
+          }
         } else {
-          let protocol = getIterationProtocol(ctx, domainType, domain, false);
-          elemType = protocol.elementType;
-          if (!forInLowersToIndexLoop(baseT)) {
+          let isArrayIface = baseT is InterfaceType && (
+            isWellKnown(WellKnown.ArrayInterface, baseT.name, baseT.sourcePath) ||
+            isWellKnown(WellKnown.MutableArrayInterface, baseT.name, baseT.sourcePath)
+          );
+          if (!(baseT is ArrayType) && !isArrayIface) {
             let feDeps = ctx.currentDependencies();
             if (feDeps != null) {
               feDeps.hasIteratorForIn = true;
             }
-            let iterableProtocol = ctx.tryResolveWellKnownType(WellKnown.IterableInterface);
-            if (iterableProtocol is InterfaceType) {
-              let iterableIface = findImplementedInterfaceTransitiveInChecker(ctx, baseT, iterableProtocol);
-              if (iterableIface != null) {
-                checkAndRegisterInterfaceAdaptation(ctx, domain, baseT, iterableIface);
-              }
-            }
-            let iteratorProtocol = ctx.tryResolveWellKnownType(WellKnown.IteratorInterface);
-            if (iteratorProtocol is InterfaceType) {
-              let iteratorIface = findImplementedInterfaceTransitiveInChecker(ctx, baseT, iteratorProtocol);
-              if (iteratorIface != null) {
-                checkAndRegisterInterfaceAdaptation(ctx, domain, baseT, iteratorIface);
-              }
-            }
           }
+          let protocol = getIterationProtocol(ctx, domainT, domain, false);
+          elemType = protocol.elementType;
         }
-      } else {
-        if (!(baseT is ArrayType)) {
-          let feDeps = ctx.currentDependencies();
-          if (feDeps != null) {
-            feDeps.hasIteratorForIn = true;
-          }
-        }
-        let protocol = getIterationProtocol(ctx, domainType, domain, false);
-        elemType = protocol.elementType;
       }
     }
     ctx.enterScope();

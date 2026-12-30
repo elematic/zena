@@ -51,6 +51,7 @@ import {
   OpenClauseCheck,
   OpenDecreasesMeasure,
   OpenQuantifier,
+  OpenQuantifierKind,
   OpenRefClass,
   OpenRefCtorAlloc,
   OpenRefGenericAs,
@@ -92,11 +93,17 @@ import {
   isOpenNonNullReference,
   isOpenReferenceType,
   isOpenUnsignedInteger,
+  isSemanticBoolType,
+  isSemanticNonNullRef,
+  isSemanticReferenceType,
   isSemanticUnsignedInteger,
+  narrowIntegerBounds,
   openArrayAccessAt,
   openArrayAllocAt,
   openArrayCopyDestAt,
   openArrayElemKey,
+  openArrayIfaceAccessAt,
+  openArrayIfaceLengthAt,
   openArrayKeyFromType,
   openArrayKeyOfValue,
   openArrayLenAt,
@@ -112,6 +119,7 @@ import {
   openInterfaceSpecFieldAt,
   openRefAt,
   openReturnsAtOnce,
+  openSemanticTypeOf,
   openTermWidth,
   openWidthOfTerm,
   resolveOpenCall,
@@ -622,27 +630,68 @@ function sameTerms(a: GrowableArray<Term>, b: GrowableArray<Term>): boolean {
 }
 
 /**
- * A translated bounded quantifier `qVar <=> (forall/exists k in [lo, hi). body)`
- * where `paramVar` is the placeholder 32-bit variable standing for `k` in `body`.
+ * A translated quantifier `qVar <=> (forall/exists x in domain. body)` where
+ * `paramVar` is the placeholder variable standing for `x` (or the map key `k`)
+ * in `body`.
  */
 final class QuantifierRecord {
+  kind: OpenQuantifierKind;
   isForall: boolean;
   qVar: Term;
   paramVar: Term;
+  paramWidth: Width;
+  isBoolParam: boolean;
+  isRefParam: boolean;
+  isNonNullRef: boolean;
+  hasNarrowBounds: boolean;
+  narrowMin: i64;
+  narrowMax: i64;
   lo: Term;
   hi: Term;
+  /** For `Set` / `Map` quantifiers: the collection reference term (`0 as Term` otherwise). */
+  domainTerm: Term;
   body: Term;
   /** Inner quantifiers appearing inside `body` (may reference `paramVar`). */
   children: GrowableArray<QuantifierRecord>;
 
   new(
+    this.kind,
     this.isForall,
     this.qVar,
     this.paramVar,
+    this.paramWidth,
+    this.isBoolParam,
+    this.isRefParam,
+    this.isNonNullRef,
+    this.hasNarrowBounds,
+    this.narrowMin,
+    this.narrowMax,
     this.lo,
     this.hi,
+    this.domainTerm,
     this.body,
     this.children,
+  );
+}
+
+/** Synthetic `MapEntry<K, V>` binding for a `Map`-domain quantifier variable. */
+final class MapEntryBinding {
+  keyTerm: Term;
+  keyIsRef: boolean;
+  keyIsBool: boolean;
+  valTerm: Term;
+  valWidth: i32;
+  valIsRef: boolean;
+  valIsBool: boolean;
+
+  new(
+    this.keyTerm,
+    this.keyIsRef,
+    this.keyIsBool,
+    this.valTerm,
+    this.valWidth,
+    this.valIsRef,
+    this.valIsBool,
   );
 }
 
@@ -720,6 +769,13 @@ final class CollectionState {
   var hasEmptyMap = false;
   var emptySet = 0 as Term;
   var hasEmptySet = false;
+  mapEntryBindings = new HashMap<i32, MapEntryBinding>();
+  terms64 = new GrowableArray<Term>();
+  term64Set = new HashSet<i32>();
+  refs = new GrowableArray<Term>();
+  refSet = new HashSet<i32>();
+  consts32 = new GrowableArray<Term>();
+  const32Set = new HashSet<i32>();
   var nextId = 0;
 
   listElemsOf(width: Width): Term {
@@ -817,6 +873,27 @@ final class CollectionState {
     if (!this.setKeySet.has(key as i32)) {
       this.setKeySet.add(key as i32);
       this.setKeys.push(key);
+    }
+  }
+
+  noteTerm64(term: Term): void {
+    if (!this.term64Set.has(term as i32) && this.terms64.length < 64) {
+      this.term64Set.add(term as i32);
+      this.terms64.push(term);
+    }
+  }
+
+  noteRef(term: Term): void {
+    if (!this.refSet.has(term as i32) && this.refs.length < 64) {
+      this.refSet.add(term as i32);
+      this.refs.push(term);
+    }
+  }
+
+  noteConst32(term: Term): void {
+    if (!this.const32Set.has(term as i32) && this.consts32.length < 32) {
+      this.const32Set.add(term as i32);
+      this.consts32.push(term);
     }
   }
 }
@@ -1496,6 +1573,8 @@ final class Translator {
   #quantifierByHeader = new HashMap<i32, OpenQuantifier>();
   /** Synthetic exit result bindings for translated quantifiers: `exitBlock -> (resultVal, qVar)`. */
   #quantifierExitResults = new HashMap<i32, (i32, Term)>();
+  /** While sub-translating a quantifier body, the `bodyBlock` whose block params are pre-bound. */
+  var #quantifierBodyBlock = -1;
   /** While sub-translating a quantifier body, the `bodyEndBlock` whose terminator is skipped. */
   var #quantifierBodyEnd = -1;
   /** Top-level translated quantifiers (including post-edge loop clones) for axiom emission. */
@@ -2198,6 +2277,7 @@ final class Translator {
     order: GrowableArray<i32>,
     stopA: i32 = -1,
     stopB: i32 = -1,
+    bodyEnd: i32 = -1,
   ): void {
     let body = this.#body;
     let postOrder = new GrowableArray<i32>();
@@ -2211,7 +2291,7 @@ final class Translator {
       let block = walking[walking.length - 1];
       let next = taken[taken.length - 1];
       let successors = body.successors(this.#terminatorOf(block));
-      if (next < successors.length) {
+      if (block != bodyEnd && next < successors.length) {
         taken[taken.length - 1] = next + 1;
         var target = successors[next].target;
         if (target == stopA || target == stopB) {
@@ -2499,6 +2579,9 @@ final class Translator {
     let parameters = body.blocks[block].params;
     let conditions = this.#edgeConditions[block];
     let starts = this.#edgeArguments[block];
+    if (block == this.#quantifierBodyBlock) {
+      return;
+    }
     if (let (true, (resultVal, qVar)) = this.#quantifierExitResults.get(block)) {
       this.#truths[resultVal] = qVar;
       this.#bits[resultVal] = terms.ifThenElse(
@@ -2536,18 +2619,25 @@ final class Translator {
           // reference it cannot: the objects are not its to choose.
           if (isOpenReferenceType(type)) {
             this.#result.callState.push(variable);
+            this.#collections.noteRef(variable);
           } else {
             this.#result.arguments.push(variable);
             if (width == 32) {
               this.#noteQuantifierIndex(variable);
+            } else if (width == 64) {
+              this.#collections.noteTerm64(variable);
             }
           }
         } else if (this.#isLoopHeader[block]) {
           let loop = this.#loopOf(block);
           loop.variables.push(variable);
           loop.parameterIndexes.push(index);
-          if (width == 32 && !isOpenReferenceType(type)) {
+          if (isOpenReferenceType(type)) {
+            this.#collections.noteRef(variable);
+          } else if (width == 32) {
             this.#noteQuantifierIndex(variable);
+          } else if (width == 64) {
+            this.#collections.noteTerm64(variable);
           }
         }
         continue;
@@ -2852,6 +2942,14 @@ final class Translator {
         let (ifaceSlot, _, _) = openInterfaceSpecFieldAt(body, inst);
         if (ifaceSlot != null) {
           this.#addField(ifaceSlot);
+        }
+        let (arrIfaceLenSlot, _) = openArrayIfaceLengthAt(body, inst);
+        if (arrIfaceLenSlot != null) {
+          this.#addField(arrIfaceLenSlot);
+        }
+        let (arrIfaceRecv, _, _, _, arrIfaceKey) = openArrayIfaceAccessAt(body, inst);
+        if (arrIfaceRecv >= 0 && arrIfaceKey != null) {
+          this.#addArray(arrIfaceKey);
         }
         let (derivedOwner, derivedKey, _) = openDerivedSpecFieldAt(body, inst);
         if (derivedOwner != null) {
@@ -4453,8 +4551,21 @@ final class Translator {
     memo: HashMap<i32, Term>,
     cloned: GrowableArray<QuantifierRecord>,
   ): QuantifierRecord {
-    let newLo = this.#afterEdgeSubst(orig.lo, loop, arguments, arriving, memo, cloned);
-    let newHi = this.#afterEdgeSubst(orig.hi, loop, arguments, arriving, memo, cloned);
+    let newLo = if (orig.kind == OpenQuantifierKind.Range) {
+      this.#afterEdgeSubst(orig.lo, loop, arguments, arriving, memo, cloned)
+    } else {
+      orig.lo
+    };
+    let newHi = if (orig.kind == OpenQuantifierKind.Range) {
+      this.#afterEdgeSubst(orig.hi, loop, arguments, arriving, memo, cloned)
+    } else {
+      orig.hi
+    };
+    let newDomain = if (orig.kind == OpenQuantifierKind.Set || orig.kind == OpenQuantifierKind.Map) {
+      this.#afterEdgeSubst(orig.domainTerm, loop, arguments, arriving, memo, cloned)
+    } else {
+      orig.domainTerm
+    };
     let newChildren = new GrowableArray<QuantifierRecord>();
     for (let child in orig.children) {
       let childVar = this.#unknown(`${this.#terms.variableName(child.qVar)}'`, Sort.boolean(), -1);
@@ -4465,12 +4576,27 @@ final class Translator {
     }
     let newBody = this.#afterEdgeSubst(orig.body, loop, arguments, arriving, memo, cloned);
     return new QuantifierRecord(
-      orig.isForall, newQVar, orig.paramVar, newLo, newHi, newBody, newChildren,
+      orig.kind,
+      orig.isForall,
+      newQVar,
+      orig.paramVar,
+      orig.paramWidth,
+      orig.isBoolParam,
+      orig.isRefParam,
+      orig.isNonNullRef,
+      orig.hasNarrowBounds,
+      orig.narrowMin,
+      orig.narrowMax,
+      newLo,
+      newHi,
+      newDomain,
+      newBody,
+      newChildren,
     );
   }
 
   // ---------------------------------------------------------------------
-  // Bounded quantifiers (`forall` / `exists`)
+  // Quantifiers (`forall` / `exists`: range, collection, and type domains)
   // ---------------------------------------------------------------------
 
   #recordQuantifier(rec: QuantifierRecord): void {
@@ -4508,6 +4634,34 @@ final class Translator {
     }
   }
 
+  #typeDomainGuard(
+    isBool: boolean,
+    isRef: boolean,
+    isNonNullRef: boolean,
+    hasNarrowBounds: boolean,
+    narrowMin: i64,
+    narrowMax: i64,
+    term: Term,
+  ): Term {
+    let terms = this.#terms;
+    if (isBool) {
+      return terms.or(
+        terms.equal(term, terms.bitVectorConstant(0, 32)),
+        terms.equal(term, terms.bitVectorConstant(1, 32)),
+      );
+    }
+    if (hasNarrowBounds) {
+      return terms.and(
+        terms.signedGreaterOrEqual(term, terms.bitVectorConstant(narrowMin, 32)),
+        terms.signedLessOrEqual(term, terms.bitVectorConstant(narrowMax, 32)),
+      );
+    }
+    if (isRef && isNonNullRef) {
+      return terms.distinct(term, this.#noObject());
+    }
+    return terms.booleanConstant(true);
+  }
+
   #translateQuantifier(
     q: OpenQuantifier,
     reached: Term,
@@ -4516,6 +4670,9 @@ final class Translator {
   ): void {
     let terms = this.#terms;
     let body = this.#body;
+    let cols = this.#collections;
+    let zero32 = terms.bitVectorConstant(0, 32);
+    let one1 = terms.bitVectorConstant(1, 1);
     let entryHeap = if (forgets) this.#forgottenHeap() else this.#heap;
     var entryReached = reached;
     let savedBlock = this.#block;
@@ -4525,19 +4682,171 @@ final class Translator {
       entryReached = this.#assumeMutableInvariant(entryReached);
     }
 
-    let loTerm = this.#bitsOf(q.loVal);
-    let hiTerm = this.#bitsOf(q.hiVal);
-    this.#noteQuantifierIndex(loTerm);
-    this.#noteQuantifierIndex(terms.subtract(hiTerm, terms.bitVectorConstant(1, 32)));
-
     let qid = this.#nextQuantifierId;
     this.#nextQuantifierId += 1;
     let qVar = this.#unknown(`q_${q.headerBlock}_${qid}`, Sort.boolean(), savedBlock);
-    let paramVar = this.#unknown(`k_${q.headerBlock}_${qid}`, Sort.bitVector(32), -1);
+
+    var loTerm = 0 as Term;
+    var hiTerm = 0 as Term;
+    var domainTerm = 0 as Term;
+    var paramVar = 0 as Term;
+    var paramWidth: Width = 32;
+    var isBoolParam = false;
+    var isRefParam = false;
+    var isNonNullRef = false;
+    var hasNarrowBounds = false;
+    var narrowMin = 0 as i64;
+    var narrowMax = 0 as i64;
+    var inBounds = terms.booleanConstant(true);
+    var supported = true;
+
+    match (q.kind) {
+      case OpenQuantifierKind.Range: {
+        loTerm = this.#bitsOf(q.loVal);
+        hiTerm = this.#bitsOf(q.hiVal);
+        this.#noteQuantifierIndex(loTerm);
+        this.#noteQuantifierIndex(terms.subtract(hiTerm, terms.bitVectorConstant(1, 32)));
+        paramVar = this.#unknown(`k_${q.headerBlock}_${qid}`, Sort.bitVector(32), -1);
+        inBounds = terms.and(
+          terms.signedLessOrEqual(loTerm, paramVar),
+          terms.signedLess(paramVar, hiTerm),
+        );
+        this.#bits[q.indexVal] = paramVar;
+      }
+      case OpenQuantifierKind.Set: {
+        if (!this.#isReference(q.domainVal)) {
+          supported = false;
+        } else {
+          let sRef = this.#referenceOf(q.domainVal);
+          domainTerm = sRef;
+          let elemType = this.#resolvedTypeOf(q.indexVal);
+          let elemW = openTermWidth(elemType);
+          entryReached = this.#pastNullCheck(entryReached, q.domainVal, sRef);
+          entryReached = this.#grant(
+            entryReached,
+            terms.signedGreaterOrEqual(terms.select(cols.setSizesArray(), sRef), zero32),
+          );
+          if (elemW != 32) {
+            supported = false;
+          } else {
+            isRefParam = isOpenReferenceType(elemType);
+            let semT = openSemanticTypeOf(elemType);
+            isBoolParam = isSemanticBoolType(semT);
+            isNonNullRef = isRefParam && semT != null && isSemanticNonNullRef(semT);
+            paramVar = this.#unknown(`skv_${q.headerBlock}_${qid}`, Sort.bitVector(32), -1);
+            inBounds = terms.equal(
+              terms.select(cols.setHasArray(), this.#elementKey(sRef, paramVar)),
+              one1,
+            );
+            if (isRefParam) {
+              this.#references[q.indexVal] = paramVar;
+            } else {
+              this.#bits[q.indexVal] = paramVar;
+              if (isBoolParam) {
+                this.#truths[q.indexVal] = terms.distinct(paramVar, zero32);
+              }
+            }
+          }
+        }
+      }
+      case OpenQuantifierKind.Map: {
+        if (!this.#isReference(q.domainVal)) {
+          supported = false;
+        } else {
+          let mRef = this.#referenceOf(q.domainVal);
+          domainTerm = mRef;
+          entryReached = this.#pastNullCheck(entryReached, q.domainVal, mRef);
+          entryReached = this.#grant(
+            entryReached,
+            terms.signedGreaterOrEqual(terms.select(cols.mapSizesArray(), mRef), zero32),
+          );
+          let domSem = openSemanticTypeOf(this.#resolvedTypeOf(q.domainVal));
+          let targs = if (domSem is ClassType) domSem.typeArguments else null;
+          if (targs == null || targs.length < 2) {
+            supported = false;
+          } else {
+            let keyType = targs[0];
+            let valType = targs[1];
+            let keyW = semanticTermWidth(keyType);
+            if (keyW != 32) {
+              supported = false;
+            } else {
+              isRefParam = isSemanticReferenceType(keyType);
+              isBoolParam = isSemanticBoolType(keyType);
+              isNonNullRef = isRefParam && isSemanticNonNullRef(keyType);
+              paramVar = this.#unknown(`mkv_${q.headerBlock}_${qid}`, Sort.bitVector(32), -1);
+              let entryRef = this.#unknown(
+                `me_${q.headerBlock}_${qid}`, Sort.bitVector(REFERENCE_WIDTH), -1,
+              );
+              this.#references[q.indexVal] = entryRef;
+              entryReached = this.#grant(entryReached, terms.distinct(entryRef, this.#noObject()));
+              let valW = semanticTermWidth(valType);
+              let valTerm = if (valW is Width) {
+                terms.select(cols.mapValsOf(valW), this.#elementKey(mRef, paramVar))
+              } else {
+                0 as Term
+              };
+              cols.mapEntryBindings[entryRef as i32] = new MapEntryBinding(
+                paramVar,
+                isRefParam,
+                isBoolParam,
+                valTerm,
+                valW,
+                isSemanticReferenceType(valType),
+                isSemanticBoolType(valType),
+              );
+              inBounds = terms.equal(
+                terms.select(cols.mapHasArray(), this.#elementKey(mRef, paramVar)),
+                one1,
+              );
+            }
+          }
+        }
+      }
+      case OpenQuantifierKind.Type: {
+        let elemType = this.#resolvedTypeOf(q.indexVal);
+        let elemW = openTermWidth(elemType);
+        if (!(elemW is Width)) {
+          supported = false;
+        } else {
+          paramWidth = elemW;
+          isRefParam = isOpenReferenceType(elemType);
+          let semT = openSemanticTypeOf(elemType);
+          isBoolParam = isSemanticBoolType(semT);
+          isNonNullRef = isRefParam && semT != null && isSemanticNonNullRef(semT);
+          let (nb, nMin, nMax) = narrowIntegerBounds(semT);
+          hasNarrowBounds = nb;
+          narrowMin = nMin;
+          narrowMax = nMax;
+          paramVar = this.#unknown(`tv_${q.headerBlock}_${qid}`, Sort.bitVector(elemW), -1);
+          inBounds = this.#typeDomainGuard(
+            isBoolParam, isRefParam, isNonNullRef, hasNarrowBounds, narrowMin, narrowMax, paramVar,
+          );
+          if (isRefParam) {
+            this.#references[q.indexVal] = paramVar;
+          } else {
+            this.#bits[q.indexVal] = paramVar;
+            if (isBoolParam) {
+              this.#truths[q.indexVal] = terms.distinct(paramVar, zero32);
+            }
+          }
+        }
+      }
+    }
+
+    if (!supported) {
+      this.#block = savedBlock;
+      this.#heap = savedHeap;
+      this.#quantifierExitResults[q.exitBlock] = (q.resultVal, qVar);
+      this.#edgeConditions[q.exitBlock].push(entryReached);
+      this.#edgeArguments[q.exitBlock].push(-1);
+      this.#edgeHeaps[q.exitBlock].push(entryHeap);
+      return;
+    }
 
     let subState = new FixedArray<i32>(body.blocks.length, 0);
     let subOrder = new GrowableArray<i32>();
-    this.#orderFrom(q.bodyBlock, subState, subOrder, q.stepBlock, q.exitBlock);
+    this.#orderFrom(q.bodyBlock, subState, subOrder, q.stepBlock, q.exitBlock, q.bodyEndBlock);
 
     for (let b in subOrder) {
       this.#edgeConditions[b].clear();
@@ -4551,27 +4860,25 @@ final class Translator {
       }
     }
 
-    let inBounds = terms.and(
-      terms.signedLessOrEqual(loTerm, paramVar),
-      terms.signedLess(paramVar, hiTerm),
-    );
-    this.#bits[q.indexVal] = paramVar;
     this.#edgeConditions[q.bodyBlock].push(terms.and(entryReached, inBounds));
     this.#edgeArguments[q.bodyBlock].push(-1);
     this.#edgeHeaps[q.bodyBlock].push(entryHeap);
 
     let children = new GrowableArray<QuantifierRecord>();
     this.#quantifierChildStack.push(children);
+    let savedBodyBlock = this.#quantifierBodyBlock;
     let savedBodyEnd = this.#quantifierBodyEnd;
     let savedGranted = this.#granted;
     let savedSupposed = this.#supposed;
     let savedSupposedInClause = this.#supposedInClause;
+    this.#quantifierBodyBlock = q.bodyBlock;
     this.#quantifierBodyEnd = q.bodyEndBlock;
     for (let b in subOrder) {
       // Keep `this.#block = savedBlock` so any unknown created inside the
       // quantifier body inherits the enclosing CFG block's loop membership.
       this.#translateBlock(b);
     }
+    this.#quantifierBodyBlock = savedBodyBlock;
     this.#quantifierBodyEnd = savedBodyEnd;
     this.#granted = savedGranted;
     this.#supposed = savedSupposed;
@@ -4583,7 +4890,22 @@ final class Translator {
     this.#heap = savedHeap;
 
     this.#recordQuantifier(new QuantifierRecord(
-      q.isForall, qVar, paramVar, loTerm, hiTerm, bodyTemplate, children,
+      q.kind,
+      q.isForall,
+      qVar,
+      paramVar,
+      paramWidth,
+      isBoolParam,
+      isRefParam,
+      isNonNullRef,
+      hasNarrowBounds,
+      narrowMin,
+      narrowMax,
+      loTerm,
+      hiTerm,
+      domainTerm,
+      bodyTemplate,
+      children,
     ));
 
     this.#quantifierExitResults[q.exitBlock] = (q.resultVal, qVar);
@@ -4611,10 +4933,18 @@ final class Translator {
     let terms = this.#terms;
     let zero32 = terms.bitVectorConstant(0, 32);
     let one32 = terms.bitVectorConstant(1, 32);
+    let minusOne32 = terms.bitVectorConstant(-1, 32);
+    let zero64 = terms.bitVectorConstant(0, 64);
+    let one64 = terms.bitVectorConstant(1, 64);
+    let minusOne64 = terms.bitVectorConstant(-1, 64);
     let one1 = terms.bitVectorConstant(1, 1);
 
-    // Phase 1: build the candidate index pool (collected indices, bounds, and
-    // Skolem witnesses with +-1 neighbors for adjacent-element predicates).
+    let boolTerms = new GrowableArray<Term>(2);
+    boolTerms.push(zero32);
+    boolTerms.push(one32);
+
+    // Phase 1: build candidate pools (32-bit indices, map keys, set keys,
+    // plus 32-bit/64-bit/reference pools for `Type`-domain quantifiers).
     let indices = new GrowableArray<Term>();
     let seen = new HashSet<i32>();
     this.#addCandidateIndex(indices, seen, zero32);
@@ -4622,20 +4952,6 @@ final class Translator {
       this.#addCandidateIndex(indices, seen, idx);
     }
 
-    let skolems = new GrowableArray<Term>();
-    for (var qi = 0; qi < this.#quantifiers.length; qi += 1) {
-      let rec = this.#quantifiers[qi];
-      this.#addCandidateIndex(indices, seen, rec.lo);
-      this.#addCandidateIndex(indices, seen, terms.subtract(rec.hi, one32));
-      let sk = this.#unknown(`sk_${qi}`, Sort.bitVector(32), -1);
-      skolems.push(sk);
-      this.#addCandidateIndex(indices, seen, sk);
-      this.#addCandidateIndex(indices, seen, terms.subtract(sk, one32));
-      this.#addCandidateIndex(indices, seen, terms.add(sk, one32));
-    }
-
-    // Pre-allocate Skolem witnesses for collection equality / subset axioms and
-    // gather collection key pools so copy/update axioms instantiate at every witness.
     let mapKeys = new GrowableArray<Term>();
     let mapKeySeen = new HashSet<i32>();
     let setKeys = new GrowableArray<Term>();
@@ -4649,6 +4965,110 @@ final class Translator {
       this.#addCandidateIndex(setKeys, setKeySeen, sk);
     }
 
+    let terms32 = new GrowableArray<Term>();
+    let terms32Seen = new HashSet<i32>();
+    let terms64 = new GrowableArray<Term>();
+    let terms64Seen = new HashSet<i32>();
+    let refTerms = new GrowableArray<Term>();
+    let refTermsSeen = new HashSet<i32>();
+
+    var hasTypeQuantifier = false;
+    for (let rec in this.#quantifiers) {
+      if (rec.kind == OpenQuantifierKind.Type) {
+        hasTypeQuantifier = true;
+      }
+      for (let child in rec.children) {
+        if (child.kind == OpenQuantifierKind.Type) {
+          hasTypeQuantifier = true;
+        }
+      }
+    }
+
+    if (hasTypeQuantifier) {
+      this.#addCandidateIndex(terms32, terms32Seen, zero32);
+      this.#addCandidateIndex(terms32, terms32Seen, one32);
+      this.#addCandidateIndex(terms32, terms32Seen, minusOne32);
+      for (let c in this.#collections.consts32) {
+        this.#addCandidateIndex(terms32, terms32Seen, c);
+        this.#addCandidateIndex(terms32, terms32Seen, terms.subtract(c, one32));
+        this.#addCandidateIndex(terms32, terms32Seen, terms.add(c, one32));
+      }
+      this.#addCandidateIndex(terms64, terms64Seen, zero64);
+      this.#addCandidateIndex(terms64, terms64Seen, one64);
+      this.#addCandidateIndex(terms64, terms64Seen, minusOne64);
+      for (let t64 in this.#collections.terms64) {
+        this.#addCandidateIndex(terms64, terms64Seen, t64);
+        this.#addCandidateIndex(terms64, terms64Seen, terms.subtract(t64, one64));
+        this.#addCandidateIndex(terms64, terms64Seen, terms.add(t64, one64));
+      }
+      this.#addCandidateIndex(refTerms, refTermsSeen, this.#noObject());
+      for (let r in this.#collections.refs) {
+        this.#addCandidateIndex(refTerms, refTermsSeen, r);
+      }
+    }
+
+    let noteRecordSkolem = (rec: QuantifierRecord, sk: Term) => {
+      match (rec.kind) {
+        case OpenQuantifierKind.Range: {
+          this.#addCandidateIndex(indices, seen, rec.lo);
+          this.#addCandidateIndex(indices, seen, terms.subtract(rec.hi, one32));
+          this.#addCandidateIndex(indices, seen, sk);
+          this.#addCandidateIndex(indices, seen, terms.subtract(sk, one32));
+          this.#addCandidateIndex(indices, seen, terms.add(sk, one32));
+        }
+        case OpenQuantifierKind.Set: {
+          this.#addCandidateIndex(setKeys, setKeySeen, sk);
+          if (rec.isRefParam) {
+            this.#addCandidateIndex(refTerms, refTermsSeen, sk);
+          } else {
+            this.#addCandidateIndex(terms32, terms32Seen, sk);
+          }
+        }
+        case OpenQuantifierKind.Map: {
+          this.#addCandidateIndex(mapKeys, mapKeySeen, sk);
+          if (rec.isRefParam) {
+            this.#addCandidateIndex(refTerms, refTermsSeen, sk);
+          } else {
+            this.#addCandidateIndex(terms32, terms32Seen, sk);
+          }
+        }
+        case OpenQuantifierKind.Type: {
+          if (rec.isBoolParam) {
+            // Domain is exact `{0, 1}`.
+          } else if (rec.isRefParam) {
+            this.#addCandidateIndex(refTerms, refTermsSeen, sk);
+            this.#addCandidateIndex(mapKeys, mapKeySeen, sk);
+            this.#addCandidateIndex(setKeys, setKeySeen, sk);
+          } else if (rec.paramWidth == 64) {
+            this.#addCandidateIndex(terms64, terms64Seen, sk);
+            this.#addCandidateIndex(terms64, terms64Seen, terms.subtract(sk, one64));
+            this.#addCandidateIndex(terms64, terms64Seen, terms.add(sk, one64));
+          } else {
+            this.#addCandidateIndex(terms32, terms32Seen, sk);
+            this.#addCandidateIndex(terms32, terms32Seen, terms.subtract(sk, one32));
+            this.#addCandidateIndex(terms32, terms32Seen, terms.add(sk, one32));
+            this.#addCandidateIndex(indices, seen, sk);
+            this.#addCandidateIndex(mapKeys, mapKeySeen, sk);
+            this.#addCandidateIndex(setKeys, setKeySeen, sk);
+            if (rec.hasNarrowBounds) {
+              this.#addCandidateIndex(terms32, terms32Seen, terms.bitVectorConstant(rec.narrowMin, 32));
+              this.#addCandidateIndex(terms32, terms32Seen, terms.bitVectorConstant(rec.narrowMax, 32));
+            }
+          }
+        }
+      }
+    };
+
+    let skolems = new GrowableArray<Term>();
+    for (var qi = 0; qi < this.#quantifiers.length; qi += 1) {
+      let rec = this.#quantifiers[qi];
+      let sk = this.#unknown(`sk_${qi}`, Sort.bitVector(rec.paramWidth), -1);
+      skolems.push(sk);
+      noteRecordSkolem(rec, sk);
+    }
+
+    // Pre-allocate Skolem witnesses for collection equality / subset axioms and
+    // gather collection key pools so copy/update axioms instantiate at every witness.
     let colSkolems = new GrowableArray<Term>();
     for (var ci = 0; ci < colAxioms.length; ci += 1) {
       let ax = colAxioms[ci];
@@ -4676,17 +5096,16 @@ final class Translator {
 
     // For nested quantifiers, pre-allocate one Skolem witness per child at the
     // outer Skolem so sibling nested quantifiers (e.g. requires & ensures)
-    // share each other's inner Skolem witnesses in `indices`.
+    // share each other's inner Skolem witnesses.
     let childSkolemsByOuter = new GrowableArray<GrowableArray<Term>>();
     for (var qi = 0; qi < this.#quantifiers.length; qi += 1) {
       let rec = this.#quantifiers[qi];
       let csk = new GrowableArray<Term>();
       for (var ci = 0; ci < rec.children.length; ci += 1) {
-        let sk = this.#unknown(`sk_${qi}_${ci}`, Sort.bitVector(32), -1);
+        let child = rec.children[ci];
+        let sk = this.#unknown(`sk_${qi}_${ci}`, Sort.bitVector(child.paramWidth), -1);
         csk.push(sk);
-        this.#addCandidateIndex(indices, seen, sk);
-        this.#addCandidateIndex(indices, seen, terms.subtract(sk, one32));
-        this.#addCandidateIndex(indices, seen, terms.add(sk, one32));
+        noteRecordSkolem(child, sk);
       }
       childSkolemsByOuter.push(csk);
     }
@@ -4706,12 +5125,24 @@ final class Translator {
       }
     }
 
-    // When quantifiers are present, share their 32-bit candidate indices with map/set
-    // key pools so `forall (k in 0..n) (m.has(k))` and `forall (x in 0..n) (s.has(x))` work.
+    // Share 32-bit candidate pools across quantifiers and map/set axioms.
     if (this.#quantifiers.length > 0) {
       for (let idx in indices) {
         this.#addCandidateIndex(mapKeys, mapKeySeen, idx);
         this.#addCandidateIndex(setKeys, setKeySeen, idx);
+        if (hasTypeQuantifier) {
+          this.#addCandidateIndex(terms32, terms32Seen, idx);
+        }
+      }
+      if (hasTypeQuantifier) {
+        for (let mk in mapKeys) {
+          this.#addCandidateIndex(terms32, terms32Seen, mk);
+          this.#addCandidateIndex(refTerms, refTermsSeen, mk);
+        }
+        for (let sk in setKeys) {
+          this.#addCandidateIndex(terms32, terms32Seen, sk);
+          this.#addCandidateIndex(refTerms, refTermsSeen, sk);
+        }
       }
     }
 
@@ -4719,7 +5150,18 @@ final class Translator {
     let axioms = new GrowableArray<Term>();
     for (var qi = 0; qi < this.#quantifiers.length; qi += 1) {
       this.#emitQuantifierRecordAxioms(
-        this.#quantifiers[qi], skolems[qi], childSkolemsByOuter[qi], indices, axioms, 0,
+        this.#quantifiers[qi],
+        skolems[qi],
+        childSkolemsByOuter[qi],
+        indices,
+        mapKeys,
+        setKeys,
+        terms32,
+        terms64,
+        refTerms,
+        boolTerms,
+        axioms,
+        0,
       );
     }
 
@@ -5061,35 +5503,97 @@ final class Translator {
     }
   }
 
+  #quantifierInDomain(rec: QuantifierRecord, term: Term): Term {
+    let terms = this.#terms;
+    let cols = this.#collections;
+    let one1 = terms.bitVectorConstant(1, 1);
+    return match (rec.kind) {
+      case OpenQuantifierKind.Range: terms.and(
+        terms.signedLessOrEqual(rec.lo, term),
+        terms.signedLess(term, rec.hi),
+      )
+      case OpenQuantifierKind.Set: terms.equal(
+        terms.select(cols.setHasArray(), this.#elementKey(rec.domainTerm, term)),
+        one1,
+      )
+      case OpenQuantifierKind.Map: terms.equal(
+        terms.select(cols.mapHasArray(), this.#elementKey(rec.domainTerm, term)),
+        one1,
+      )
+      case OpenQuantifierKind.Type: this.#typeDomainGuard(
+        rec.isBoolParam,
+        rec.isRefParam,
+        rec.isNonNullRef,
+        rec.hasNarrowBounds,
+        rec.narrowMin,
+        rec.narrowMax,
+        term,
+      )
+    };
+  }
+
   #emitQuantifierRecordAxioms(
     rec: QuantifierRecord,
     skolem: Term,
     childSkolems: GrowableArray<Term> | null,
     indices: GrowableArray<Term>,
+    mapKeys: GrowableArray<Term>,
+    setKeys: GrowableArray<Term>,
+    terms32: GrowableArray<Term>,
+    terms64: GrowableArray<Term>,
+    refTerms: GrowableArray<Term>,
+    boolTerms: GrowableArray<Term>,
     axioms: GrowableArray<Term>,
     depth: i32,
   ): void {
     let terms = this.#terms;
-    let skInRange = terms.and(
-      terms.signedLessOrEqual(rec.lo, skolem),
-      terms.signedLess(skolem, rec.hi),
-    );
-    let pSk = this.#instantiateQuantifierBody(rec, skolem, childSkolems, indices, axioms, depth);
-    if (rec.isForall) {
-      axioms.push(terms.implies(terms.not(rec.qVar), terms.and(skInRange, terms.not(pSk))));
-    } else {
-      axioms.push(terms.implies(rec.qVar, terms.and(skInRange, pSk)));
+    let cols = this.#collections;
+    let one32 = terms.bitVectorConstant(1, 32);
+    let skInDomain = this.#quantifierInDomain(rec, skolem);
+    if (rec.kind == OpenQuantifierKind.Set) {
+      axioms.push(terms.implies(
+        skInDomain,
+        terms.signedGreaterOrEqual(terms.select(cols.setSizesArray(), rec.domainTerm), one32),
+      ));
+    } else if (rec.kind == OpenQuantifierKind.Map) {
+      axioms.push(terms.implies(
+        skInDomain,
+        terms.signedGreaterOrEqual(terms.select(cols.mapSizesArray(), rec.domainTerm), one32),
+      ));
     }
-    for (let idx in indices) {
-      let inRange = terms.and(
-        terms.signedLessOrEqual(rec.lo, idx),
-        terms.signedLess(idx, rec.hi),
-      );
-      let pIdx = this.#instantiateQuantifierBody(rec, idx, null, indices, axioms, depth);
-      if (rec.isForall) {
-        axioms.push(terms.implies(rec.qVar, terms.implies(inRange, pIdx)));
+    let pSk = this.#instantiateQuantifierBody(
+      rec, skolem, childSkolems, indices, mapKeys, setKeys, terms32, terms64, refTerms, boolTerms,
+      axioms, depth,
+    );
+    if (rec.isForall) {
+      axioms.push(terms.implies(terms.not(rec.qVar), terms.and(skInDomain, terms.not(pSk))));
+    } else {
+      axioms.push(terms.implies(rec.qVar, terms.and(skInDomain, pSk)));
+    }
+    let candidates = match (rec.kind) {
+      case OpenQuantifierKind.Range: indices
+      case OpenQuantifierKind.Set: setKeys
+      case OpenQuantifierKind.Map: mapKeys
+      case OpenQuantifierKind.Type: if (rec.isBoolParam) {
+        boolTerms
+      } else if (rec.isRefParam) {
+        refTerms
+      } else if (rec.paramWidth == 64) {
+        terms64
       } else {
-        axioms.push(terms.implies(terms.and(inRange, pIdx), rec.qVar));
+        terms32
+      }
+    };
+    for (let cand in candidates) {
+      let inDomain = this.#quantifierInDomain(rec, cand);
+      let pCand = this.#instantiateQuantifierBody(
+        rec, cand, null, indices, mapKeys, setKeys, terms32, terms64, refTerms, boolTerms,
+        axioms, depth,
+      );
+      if (rec.isForall) {
+        axioms.push(terms.implies(rec.qVar, terms.implies(inDomain, pCand)));
+      } else {
+        axioms.push(terms.implies(terms.and(inDomain, pCand), rec.qVar));
       }
     }
   }
@@ -5099,6 +5603,12 @@ final class Translator {
     argTerm: Term,
     childSkolems: GrowableArray<Term> | null,
     indices: GrowableArray<Term>,
+    mapKeys: GrowableArray<Term>,
+    setKeys: GrowableArray<Term>,
+    terms32: GrowableArray<Term>,
+    terms64: GrowableArray<Term>,
+    refTerms: GrowableArray<Term>,
+    boolTerms: GrowableArray<Term>,
     axioms: GrowableArray<Term>,
     depth: i32,
   ): Term {
@@ -5119,18 +5629,61 @@ final class Translator {
         let childQVar = this.#unknown(`nq_${qid}`, Sort.boolean(), -1);
         vars.push(child.qVar);
         repls.push(childQVar);
-        let childLo = terms.substitute(child.lo, outerVars, outerRepls);
-        let childHi = terms.substitute(child.hi, outerVars, outerRepls);
+        let childLo = if (child.kind == OpenQuantifierKind.Range) {
+          terms.substitute(child.lo, outerVars, outerRepls)
+        } else {
+          child.lo
+        };
+        let childHi = if (child.kind == OpenQuantifierKind.Range) {
+          terms.substitute(child.hi, outerVars, outerRepls)
+        } else {
+          child.hi
+        };
+        let childDomain = if (
+          child.kind == OpenQuantifierKind.Set || child.kind == OpenQuantifierKind.Map
+        ) {
+          terms.substitute(child.domainTerm, outerVars, outerRepls)
+        } else {
+          child.domainTerm
+        };
         let childBody = terms.substitute(child.body, outerVars, outerRepls);
         let childRec = new QuantifierRecord(
-          child.isForall, childQVar, child.paramVar, childLo, childHi, childBody, child.children,
+          child.kind,
+          child.isForall,
+          childQVar,
+          child.paramVar,
+          child.paramWidth,
+          child.isBoolParam,
+          child.isRefParam,
+          child.isNonNullRef,
+          child.hasNarrowBounds,
+          child.narrowMin,
+          child.narrowMax,
+          childLo,
+          childHi,
+          childDomain,
+          childBody,
+          child.children,
         );
         let childSk = if (childSkolems != null && ci < childSkolems.length) {
           childSkolems[ci]
         } else {
-          this.#unknown(`nsk_${qid}`, Sort.bitVector(32), -1)
+          this.#unknown(`nsk_${qid}`, Sort.bitVector(child.paramWidth), -1)
         };
-        this.#emitQuantifierRecordAxioms(childRec, childSk, null, indices, axioms, depth + 1);
+        this.#emitQuantifierRecordAxioms(
+          childRec,
+          childSk,
+          null,
+          indices,
+          mapKeys,
+          setKeys,
+          terms32,
+          terms64,
+          refTerms,
+          boolTerms,
+          axioms,
+          depth + 1,
+        );
       }
     }
     return terms.substitute(rec.body, vars, repls);
@@ -5934,11 +6487,15 @@ final class Translator {
       return reached;
     }
     if (op == IrOp.const_i32) {
-      this.#bits[inst] = terms.bitVectorConstant(a as i64, 32);
+      let c = terms.bitVectorConstant(a as i64, 32);
+      this.#bits[inst] = c;
+      this.#collections.noteConst32(c);
       return reached;
     }
     if (op == IrOp.const_i64) {
-      this.#bits[inst] = terms.bitVectorConstant(body.constI64[a], 64);
+      let c = terms.bitVectorConstant(body.constI64[a], 64);
+      this.#bits[inst] = c;
+      this.#collections.noteTerm64(c);
       return reached;
     }
     if (op == IrOp.i32_wrap_i64) {
@@ -6010,6 +6567,18 @@ final class Translator {
     let (ifaceSlot, ifaceRecv, ifaceOwner) = openInterfaceSpecFieldAt(body, inst);
     if (ifaceSlot != null && ifaceRecv >= 0) {
       return this.#translateFieldRead(inst, ifaceSlot, ifaceRecv, ifaceOwner, reached);
+    }
+    let (arrIfaceLenSlot, arrIfaceLenRecv) = openArrayIfaceLengthAt(body, inst);
+    if (arrIfaceLenSlot != null && arrIfaceLenRecv >= 0) {
+      let after = this.#translateFieldRead(inst, arrIfaceLenSlot, arrIfaceLenRecv, null, reached);
+      return this.#grantLength(after, this.#bitsOf(inst));
+    }
+    let (arrIfaceRecv, arrIfaceIdx, arrIfaceVal, arrIfaceWrite, arrIfaceKey) =
+      openArrayIfaceAccessAt(body, inst);
+    if (arrIfaceRecv >= 0 && arrIfaceKey != null) {
+      return this.#translateArrayIfaceAccess(
+        inst, arrIfaceRecv, arrIfaceIdx, arrIfaceVal, arrIfaceWrite, arrIfaceKey, reached,
+      );
     }
     let (readSlot, readRecv, readOwner) = openFieldReadAt(openProg, openWorld, body, inst);
     if (readSlot != null && readRecv >= 0) {
@@ -6551,12 +7120,79 @@ final class Translator {
         this.#unknownElements(number, this.#block)
       };
     }
+    let sw = semanticStorageWidth(type.elementType);
+    if (sw is Width) {
+      if (let (true, ifaceNum) = this.#arrayNumbers.get(`iface:Array/${sw as i32}`)) {
+        this.#heap[this.#elementSlotOf(ifaceNum)] = this.#unknownElements(ifaceNum, this.#block);
+      }
+    }
     return this.#pastElementAccess(inst, reached, array, reference, position);
   }
 
+  #translateArrayIfaceAccess(
+    inst: i32,
+    array: i32,
+    index: i32,
+    value: i32,
+    isWrite: boolean,
+    key: OpenArrayKey,
+    reached: Term,
+  ): Term {
+    let body = this.#body;
+    if (!this.#isReference(array) || widthInOpen(body, index) != 32) {
+      if (isWrite) {
+        this.#forgetElements(null);
+      }
+      return reached;
+    }
+    let reference = this.#referenceOf(array);
+    let position = this.#bitsOf(index);
+    this.#noteQuantifierIndex(position);
+    if (isWrite) {
+      if (let (true, number) = this.#arrayNumbers.get(key.key)) {
+        let slot = this.#elementSlotOf(number);
+        this.#heap[slot] = if (
+          openTermWidth(body.resultType(value)) == semanticTermWidth(key.elementType)
+        ) {
+          this.#terms.store(
+            this.#heap[slot], this.#elementKey(reference, position), this.#termOf(value)
+          )
+        } else {
+          this.#unknownElements(number, this.#block)
+        };
+      }
+      // Soundness against aliasing: a write through `MutableArray<T>` may mutate
+      // a concrete mutable array (`FixedArray<T>`) of matching element width.
+      let sw = semanticStorageWidth(key.elementType);
+      for (var number = 0; number < this.#arrays.length; number += 1) {
+        let other = this.#arrays[number];
+        if (other.key != key.key && semanticStorageWidth(other.elementType) == sw) {
+          this.#heap[this.#elementSlotOf(number)] = this.#unknownElements(number, this.#block);
+        }
+      }
+      return this.#pastNullCheck(reached, array, reference);
+    }
+    let resultType = body.resultType(inst);
+    let width = openTermWidth(resultType);
+    if (width is Width && width == semanticTermWidth(key.elementType)) {
+      if (let (true, elements) = this.#elementsOf(key, width)) {
+        let elem = this.#terms.select(elements, this.#elementKey(reference, position));
+        if (isOpenReferenceType(resultType)) {
+          this.#references[inst] = elem;
+        } else {
+          this.#bits[inst] = elem;
+        }
+      }
+    }
+    return this.#pastNullCheck(reached, array, reference);
+  }
+
   #forgetElements(array: OpenArrayKey | null): void {
+    let targetSw = if (array != null) semanticStorageWidth(array.elementType) else -1;
+    let ifaceKey = if (targetSw is Width) `iface:Array/${targetSw as i32}` else '';
     for (var number = 0; number < this.#arrays.length; number += 1) {
-      if (array == null || this.#arrays[number].key == array.key) {
+      let curKey = this.#arrays[number].key;
+      if (array == null || curKey == array.key || (ifaceKey != '' && curKey == ifaceKey)) {
         this.#heap[this.#elementSlotOf(number)] = this.#unknownElements(number, this.#block);
       }
     }
@@ -7093,7 +7729,9 @@ final class Translator {
         if (keyW == 32) {
           let kTerm = this.#termOf(op.arg1);
           if (terms.width(kTerm) == 32) {
-            cols.noteMapKey(kTerm);
+            if (this.#quantifierChildStack.length == 0) {
+              cols.noteMapKey(kTerm);
+            }
             let hasTerm = terms.equal(
               terms.select(cols.mapHasArray(), this.#elementKey(mRef, kTerm)),
               one1,
@@ -7116,7 +7754,9 @@ final class Translator {
         if (keyW == 32) {
           let kTerm = this.#termOf(op.arg1);
           if (terms.width(kTerm) == 32) {
-            cols.noteMapKey(kTerm);
+            if (this.#quantifierChildStack.length == 0) {
+              cols.noteMapKey(kTerm);
+            }
             let hasTerm = terms.equal(
               terms.select(cols.mapHasArray(), this.#elementKey(mRef, kTerm)),
               one1,
@@ -7150,7 +7790,9 @@ final class Translator {
         if (keyW == 32) {
           let kTerm = this.#termOf(op.arg1);
           if (terms.width(kTerm) == 32) {
-            cols.noteMapKey(kTerm);
+            if (this.#quantifierChildStack.length == 0) {
+              cols.noteMapKey(kTerm);
+            }
             let valW = openTermWidth(this.#resolvedTypeOf(inst));
             if (valW is Width) {
               let val = terms.select(cols.mapValsOf(valW), this.#elementKey(mRef, kTerm));
@@ -7175,11 +7817,14 @@ final class Translator {
         if (keyW == 32) {
           let kTerm = this.#termOf(op.arg1);
           if (terms.width(kTerm) == 32) {
-            cols.noteMapKey(kTerm);
+            if (this.#quantifierChildStack.length == 0) {
+              cols.noteMapKey(kTerm);
+            }
             let mHas = cols.mapHasArray();
             let hadK = terms.equal(terms.select(mHas, this.#elementKey(mRef, kTerm)), one1);
             let newSz = terms.ifThenElse(hadK, oldSz, terms.add(oldSz, one32));
             after = this.#grant(after, terms.equal(terms.select(sizes, res), newSz));
+            after = this.#grant(after, terms.signedGreaterOrEqual(newSz, zero32));
             after = this.#grant(
               after,
               terms.equal(terms.select(mHas, this.#elementKey(res, kTerm)), one1),
@@ -7305,7 +7950,9 @@ final class Translator {
         if (keyW == 32) {
           let kTerm = this.#termOf(op.arg1);
           if (terms.width(kTerm) == 32) {
-            cols.noteSetKey(kTerm);
+            if (this.#quantifierChildStack.length == 0) {
+              cols.noteSetKey(kTerm);
+            }
             let hasTerm = terms.equal(
               terms.select(cols.setHasArray(), this.#elementKey(sRef, kTerm)),
               one1,
@@ -7331,11 +7978,14 @@ final class Translator {
         if (keyW == 32) {
           let kTerm = this.#termOf(op.arg1);
           if (terms.width(kTerm) == 32) {
-            cols.noteSetKey(kTerm);
+            if (this.#quantifierChildStack.length == 0) {
+              cols.noteSetKey(kTerm);
+            }
             let sHas = cols.setHasArray();
             let hadK = terms.equal(terms.select(sHas, this.#elementKey(sRef, kTerm)), one1);
             let newSz = terms.ifThenElse(hadK, oldSz, terms.add(oldSz, one32));
             after = this.#grant(after, terms.equal(terms.select(sizes, res), newSz));
+            after = this.#grant(after, terms.signedGreaterOrEqual(newSz, zero32));
             after = this.#grant(
               after,
               terms.equal(terms.select(sHas, this.#elementKey(res, kTerm)), one1),
@@ -7515,6 +8165,32 @@ final class Translator {
       return reached;
     }
     let object = this.#referenceOf(receiver);
+    if (let (true, mb) = this.#collections.mapEntryBindings.get(object as i32)) {
+      if (field.name == 'key') {
+        if (mb.keyIsRef) {
+          this.#references[inst] = mb.keyTerm;
+        } else {
+          this.#bits[inst] = mb.keyTerm;
+          if (mb.keyIsBool) {
+            this.#truths[inst] = terms.distinct(mb.keyTerm, terms.bitVectorConstant(0, 32));
+          }
+        }
+        return this.#pastNullCheck(reached, receiver, object);
+      }
+      if (field.name == 'value') {
+        if (mb.valWidth is Width) {
+          if (mb.valIsRef) {
+            this.#references[inst] = mb.valTerm;
+          } else {
+            this.#bits[inst] = mb.valTerm;
+            if (mb.valIsBool) {
+              this.#truths[inst] = terms.distinct(mb.valTerm, terms.bitVectorConstant(0, 32));
+            }
+          }
+        }
+        return this.#pastNullCheck(reached, receiver, object);
+      }
+    }
     if (let (true, number) = this.#fieldNumbers.get(field.key)) {
       let type = body.resultType(inst);
       if (openTermWidth(type) == semanticTermWidth(field.type)) {
@@ -7939,6 +8615,32 @@ final class Translator {
       return reached;
     }
     let object = this.#referenceOf(receiver);
+    if (let (true, mb) = this.#collections.mapEntryBindings.get(object as i32)) {
+      if (field.name == 'key') {
+        if (mb.keyIsRef) {
+          this.#references[inst] = mb.keyTerm;
+        } else {
+          this.#bits[inst] = mb.keyTerm;
+          if (mb.keyIsBool) {
+            this.#truths[inst] = terms.distinct(mb.keyTerm, terms.bitVectorConstant(0, 32));
+          }
+        }
+        return this.#pastNullCheck(reached, receiver, object);
+      }
+      if (field.name == 'value') {
+        if (mb.valWidth is Width) {
+          if (mb.valIsRef) {
+            this.#references[inst] = mb.valTerm;
+          } else {
+            this.#bits[inst] = mb.valTerm;
+            if (mb.valIsBool) {
+              this.#truths[inst] = terms.distinct(mb.valTerm, terms.bitVectorConstant(0, 32));
+            }
+          }
+        }
+        return this.#pastNullCheck(reached, receiver, object);
+      }
+    }
     if (let (true, number) = this.#fieldNumbers.get(field.key)) {
       if (field.isMutable) {
         this.#heap[number] = if (openTermWidth(body.resultType(value)) == semanticTermWidth(field.type)) {
@@ -7946,6 +8648,11 @@ final class Translator {
         } else {
           this.#unknownArray(number, this.#block)
         };
+      }
+    }
+    if (field.name == '#length') {
+      if (let (true, ifaceLenNum) = this.#fieldNumbers.get('iface:Array::length')) {
+        this.#heap[ifaceLenNum] = this.#unknownArray(ifaceLenNum, this.#block);
       }
     }
     return this.#pastNullCheck(reached, receiver, object);

@@ -1809,30 +1809,36 @@ what is true if the function returns.
 ### Quantifiers
 
 A condition such as "every item is at most `max`" ranges over a
-collection. Bounded `forall` and `exists` expressions are valid inside
-contract clauses (`requires`, `ensures`, `invariant`, `assert`, `where`)
-and `spec` code:
+collection or over all values of a type. `forall` and `exists` expressions
+are valid inside contract clauses (`requires`, `ensures`, `invariant`,
+`assert`, `where`) and `spec` code:
 
 ```zena
 spec ensures (forall (let k in 0..items.length) (items[k] <= result))
 spec ensures (exists (let x in items) (x == result))
+spec ensures (forall (let e in map) (e.value > 0))
+spec ensures (forall (let k: i32) (result.has(k) == (m.has(k) || k == key)))
 ```
 
-A quantifier ranges over a bounded `i32` range (`lo..hi`), an array
-(`FixedArray<T>`, `ImmutableArray<T>`, `Array<T>`), or (at run time) an
+A bounded quantifier ranges over a bounded `i32` range (`lo..hi`), an array
+(`FixedArray<T>`, `ImmutableArray<T>`, `GrowableArray<T>`, `Array<T>`,
+`MutableArray<T>`), an immutable collection (`ImmutableList<T>`,
+`ImmutableSet<T>`, `ImmutableMap<K, V>`), or (at run time) any
 `Iterable<T>`, and may be nested arbitrarily. Unbounded ranges (`0..`,
-`..n`, `..`) are rejected.
+`..n`, `..`) are rejected. Type-domain quantifiers
+(`forall (let x: T) (body)` and `exists (let x: T) (body)`) are permitted
+only in `spec` clauses and `spec` code.
 
-- **Run time**: In unmarked and `debug` clauses, a quantifier lowers to
-  a short-circuiting loop.
-- **Verification**: For integer-range and array domains, the verifier
-  skips the lowered loop and translates the quantifier body once over a
-  placeholder index, emitting sound equivalence axioms via Skolem
-  witnesses and candidate-index instantiation (array access indices,
-  parameters, loop variables, bounds, and Skolem neighbors `k ± 1`),
-  including post-edge cloning for inductive loop invariants. Unbounded
-  quantifiers over arbitrary types are not planned for the built-in
-  solver.
+- **Run time**: In unmarked and `debug` clauses, a bounded quantifier
+  lowers to a short-circuiting loop.
+- **Verification**: For integer ranges, arrays, `ImmutableList`,
+  `ImmutableSet`, `ImmutableMap`, and `spec`-only type domains, the
+  verifier skips the lowered loop and translates the quantifier body once
+  over a placeholder variable (or synthetic `MapEntry` for `ImmutableMap`),
+  emitting sound equivalence axioms via Skolem witnesses and candidate-term
+  instantiation (array indices, map/set keys, parameters, loop variables,
+  bounds, constants, and Skolem neighbors `k ± 1`), including post-edge
+  cloning for inductive loop invariants.
 
 ## Provers
 

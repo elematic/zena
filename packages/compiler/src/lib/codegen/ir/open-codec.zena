@@ -47,7 +47,7 @@ import { IrBlock, IrOp } from './opcodes.zena';
 import {
   OpenBody, OpenBorrowEvent, OpenCell, OpenClauseCheck, OpenClosureEnv, OpenDecreasesMeasure,
   OpenExceptionPayload, OpenFinallyRouting, OpenInlineSlots, OpenIter,
-  OpenMoveEvent, OpenMoveKind, OpenOldValue, OpenQuantifier, OpenRef, OpenRefAdoptReturn,
+  OpenMoveEvent, OpenMoveKind, OpenOldValue, OpenQuantifier, OpenQuantifierKind, OpenRef, OpenRefAdoptReturn,
   OpenRefArrayMethod, OpenRefArrayPatOp, OpenRefAwait, OpenRefBigIntLit,
   OpenRefBoolTupleAdapt, OpenRefBoxAdapt, OpenRefCellEmpty, OpenRefCellGet,
   OpenRefCellNew, OpenRefCellSet, OpenRefCheckCancel, OpenRefClass,
@@ -90,7 +90,7 @@ import {
 import { OpenZirCache } from './open-cache.zena';
 
 /** Current binary `.zir` cache artifact format version. */
-export let OPEN_ZIR_FORMAT_VERSION: i32 = 7;
+export let OPEN_ZIR_FORMAT_VERSION: i32 = 8;
 
 /**
  * Computes a deterministic 64-bit FNV-1a hex cache key over
@@ -2517,13 +2517,15 @@ function writeOpenSources(w: BinaryWriter, sources: OpenSources) {
     }
   }
 
-  // Bounded quantifiers (`forall` / `exists`).
+  // Quantifiers (`forall` / `exists`).
   w.i32(sources.quantifiers.length);
   for (let q in sources.quantifiers) {
     w.optNodeId(q.node as Node);
+    w.u8(q.kind as i32);
     w.bool(q.isForall);
     w.i32(q.loVal);
     w.i32(q.hiVal);
+    w.i32(q.domainVal);
     w.i32(q.headerBlock);
     w.i32(q.bodyBlock);
     w.i32(q.bodyEndBlock);
@@ -2682,9 +2684,18 @@ function readOpenSources(
   if (qCount < 0) { r.ok = false; return null; }
   for (var i = 0; i < qCount; i += 1) {
     let qNode = r.optNode(nodeTable);
+    let qKindTag = r.u8();
+    let qKind = match (qKindTag) {
+      case 0: OpenQuantifierKind.Range
+      case 1: OpenQuantifierKind.Set
+      case 2: OpenQuantifierKind.Map
+      case 3: OpenQuantifierKind.Type
+      case _: { r.ok = false; return null; }
+    };
     let isForall = r.bool();
     let loVal = r.i32();
     let hiVal = r.i32();
+    let domainVal = r.i32();
     let headerBlock = r.i32();
     let bodyBlock = r.i32();
     let bodyEndBlock = r.i32();
@@ -2698,7 +2709,7 @@ function readOpenSources(
       return null;
     }
     sources.quantifiers.push(new OpenQuantifier(
-      qNode, isForall, loVal, hiVal, headerBlock, bodyBlock, bodyEndBlock,
+      qNode, qKind, isForall, loVal, hiVal, domainVal, headerBlock, bodyBlock, bodyEndBlock,
       stepBlock, exitBlock, indexVal, bodyCondVal, resultVal,
     ));
   }

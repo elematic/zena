@@ -2972,13 +2972,27 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
         this.#demandPreludeMember(WellKnown.AsyncIteratorInterface, "next");
       }
     } else if (n is QuantifierExpression) {
-      let t = model.getNodeType(n.domain);
+      let dom = n.domain;
+      if (dom == null) {
+        return;
+      }
+      let t = model.getNodeType(dom);
       if (t == null) {
         return;
       }
       let iterable = resolveType(t);
       if (iterable is ArrayType ||
-          (iterable is ClassType && forInLowersToIndexLoop(iterable))) {
+          (iterable is ClassType && (
+            forInLowersToIndexLoop(iterable) ||
+            isWellKnown(WellKnown.ImmutableListClass, iterable.canonical().name, iterable.canonical().sourcePath)
+          ))) {
+        return;
+      }
+      if (iterable is InterfaceType && (
+          isWellKnown(WellKnown.ArrayInterface, iterable.name, iterable.sourcePath) ||
+          isWellKnown(WellKnown.MutableArrayInterface, iterable.name, iterable.sourcePath))) {
+        this.pass.demandInterfaceMember(iterable, "get#length");
+        this.pass.demandInterfaceMember(iterable, "[]");
         return;
       }
       this.#demandPreludeMember(WellKnown.IterableInterface, ":iterator");
@@ -4299,7 +4313,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
         if (md.accessNode == null && isConcrete(resolvedBase) && !containsErasedType(resolvedBase as Type)) {
           if (md.key == '==') {
             this.#rootEqOperator(resolvedBase, model);
-          } else if (md.key == '[]=' || md.key == ':toString') {
+          } else if (md.key == '[]=' || md.key == '[]' || md.key == ':toString') {
             this.queuePrivateMethod(resolvedBase, md.key);
           }
         }
@@ -5472,33 +5486,45 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
         }
       }
       if (n is QuantifierExpression) {
-        let domainType = model.getNodeType(n.domain);
-        if (domainType != null) {
-          var resolvedDomain = resolveType(domainType);
-          resolvedDomain = ownershipHandleInner(resolvedDomain) ?? resolvedDomain;
-          if (!(resolvedDomain is ClassType) && isStringLikeType(resolvedDomain)) {
-            let sc = this.pass.wasm.stringClass;
-            if (sc != null) { resolvedDomain = sc; }
-          }
-          let protocolClasses = new Array<ClassType>();
-          if (resolvedDomain is ArrayType) {
-            this.pass.typeLowerer.discoverType(resolvedDomain, model);
-          } else if (resolvedDomain is ClassType) {
-            if (!forInLowersToIndexLoop(resolvedDomain)) {
-              protocolClasses.push(resolvedDomain);
-            } else if (!(n.domain is RangeExpression && isForInRangeLiteral(model, n.domain))) {
-              this.pass.typeLowerer.discoverType(resolvedDomain, model);
+        let dom = n.domain;
+        if (dom != null) {
+          let domainType = model.getNodeType(dom);
+          if (domainType != null) {
+            var resolvedDomain = resolveType(domainType);
+            resolvedDomain = ownershipHandleInner(resolvedDomain) ?? resolvedDomain;
+            if (!(resolvedDomain is ClassType) && isStringLikeType(resolvedDomain)) {
+              let sc = this.pass.wasm.stringClass;
+              if (sc != null) { resolvedDomain = sc; }
             }
-          }
-          let usesIteratorProtocol = if (resolvedDomain is ArrayType) {
-            false
-          } else if (resolvedDomain is ClassType) {
-            protocolClasses.length > 0
-          } else {
-            true
-          };
-          if (usesIteratorProtocol) {
-            this.rootIterationProtocol(WellKnown.IterableInterface, ":iterator", protocolClasses, model);
+            let protocolClasses = new Array<ClassType>();
+            let isIndexedIface = resolvedDomain is InterfaceType && (
+              isWellKnown(WellKnown.ArrayInterface, resolvedDomain.name, resolvedDomain.sourcePath) ||
+              isWellKnown(WellKnown.MutableArrayInterface, resolvedDomain.name, resolvedDomain.sourcePath)
+            );
+            if (resolvedDomain is ArrayType || isIndexedIface) {
+              this.pass.typeLowerer.discoverType(resolvedDomain, model);
+            } else if (resolvedDomain is ClassType) {
+              let isImmList = isWellKnown(
+                WellKnown.ImmutableListClass,
+                resolvedDomain.canonical().name,
+                resolvedDomain.canonical().sourcePath,
+              );
+              if (!forInLowersToIndexLoop(resolvedDomain) && !isImmList) {
+                protocolClasses.push(resolvedDomain);
+              } else if (!(dom is RangeExpression && isForInRangeLiteral(model, dom))) {
+                this.pass.typeLowerer.discoverType(resolvedDomain, model);
+              }
+            }
+            let usesIteratorProtocol = if (resolvedDomain is ArrayType || isIndexedIface) {
+              false
+            } else if (resolvedDomain is ClassType) {
+              protocolClasses.length > 0
+            } else {
+              true
+            };
+            if (usesIteratorProtocol) {
+              this.rootIterationProtocol(WellKnown.IterableInterface, ":iterator", protocolClasses, model);
+            }
           }
         }
       }
@@ -7280,7 +7306,7 @@ function isForInRangeLiteral(model: SemanticModel,
       return false;
     }
   } else if (parent is QuantifierExpression) {
-    if ((parent.domain as Node).id != (range as Node).id) {
+    if (parent.domain == null || (parent.domain as Node).id != (range as Node).id) {
       return false;
     }
   } else {

@@ -509,25 +509,40 @@ export final class OpenDecreasesMeasure {
   new(this.clause, this.header, this.isBackEdge, this.block, this.first, this.values);
 }
 
-/** A bounded `forall` / `exists` quantifier lowered as a short-circuiting loop. */
+/** Kind of `OpenQuantifier` domain recorded for verification. */
+export enum OpenQuantifierKind {
+  /** Indexed `i32` range `[loVal, hiVal)` (also covers arrays and `ImmutableList`). */
+  Range,
+  /** Membership over an `ImmutableSet<T>` (`domainVal`). */
+  Set,
+  /** Entry iteration over an `ImmutableMap<K, V>` (`domainVal`). */
+  Map,
+  /** Unbounded `spec`-only quantifier over all values of a type. */
+  Type,
+}
+
+/** A `forall` / `exists` quantifier lowered for runtime and/or verification. */
 export final class OpenQuantifier {
   node: QuantifierExpression;
+  kind: OpenQuantifierKind;
   isForall: boolean;
-  /** Lower bound `lo` (`i32` value id). */
+  /** Lower bound `lo` (`i32` value id, or `-1` for non-`Range` quantifiers). */
   var loVal: i32;
-  /** Upper bound `hi` (`i32` value id). */
+  /** Upper bound `hi` (`i32` value id, or `-1` for non-`Range` quantifiers). */
   var hiVal: i32;
-  /** The loop header block id (entry of the lowered quantifier loop). */
+  /** Domain collection value id for `Set` / `Map` quantifiers (`-1` otherwise). */
+  var domainVal: i32;
+  /** The entry block id of the lowered quantifier (intercepted by the verifier). */
   headerBlock: i32;
-  /** The body block id where the loop index is bound and the predicate begins. */
+  /** The body block id where the quantified variable is bound and the predicate begins. */
   bodyBlock: i32;
   /** The block where the predicate finishes evaluating `bodyCondVal`. */
   bodyEndBlock: i32;
-  /** The step block id (increments index and branches back to `headerBlock`). */
+  /** The step block id (`-1` for `Type` quantifiers). */
   stepBlock: i32;
   /** The exit block id where `resultVal` holds the quantifier's boolean result. */
   exitBlock: i32;
-  /** SSA value id of the loop index `i` (`headerBlock` param). */
+  /** SSA value id of the quantified index (`Range`) or element/entry/value parameter (`Set`/`Map`/`Type`). */
   var indexVal: i32;
   /** SSA value id of the boolean predicate value evaluated at the end of `bodyEndBlock`. */
   var bodyCondVal: i32;
@@ -536,9 +551,11 @@ export final class OpenQuantifier {
 
   new(
     this.node,
+    this.kind,
     this.isForall,
     this.loVal,
     this.hiVal,
+    this.domainVal,
     this.headerBlock,
     this.bodyBlock,
     this.bodyEndBlock,
