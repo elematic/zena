@@ -1,0 +1,173 @@
+// Immutable value-equality map behind 'zena:collections'.
+
+import { IterableUtils, KeyNotFoundError, NonNegative, Sendable, equals } from 'zena:core';
+import { MapEntry } from './map.zena';
+
+/**
+ * An immutable, value-equality mapping from keys to values.
+ *
+ * Update operations (`set`, `remove`) return a new `ImmutableMap` without
+ * modifying the receiver, and `==` compares key-value membership extensionally
+ * rather than object identity. Keys do not require a `Hashable` bound.
+ */
+export final class ImmutableMap<K, V> with IterableUtils<MapEntry<K, V>> implements Iterable<MapEntry<K, V>> {
+  #keys: FixedArray<K>;
+  #values: FixedArray<V>;
+
+  // An immutable map can be sent to a worker when its keys and values can.
+  when (K extends Sendable, V extends Sendable) implements Sendable {}
+
+  /**
+   * Creates an empty map, or adopts already-owned parallel key/value arrays.
+   *
+   * Prefer `ImmutableMap.empty<K, V>()` or `ImmutableMap.from(entries)`.
+   */
+  new(
+    adoptingKeys: FixedArray<K> | null = null,
+    adoptingValues: FixedArray<V> | null = null,
+  )
+    : #keys = adoptingKeys ?? (__array_new_empty<K>(0) as FixedArray<K>),
+      #values = adoptingValues ?? (__array_new_empty<V>(0) as FixedArray<V>);
+
+  /** An empty `ImmutableMap<K, V>`. */
+  static readonly empty<K, V>(): ImmutableMap<K, V> {
+    return new ImmutableMap<K, V>();
+  }
+
+  /** Builds an `ImmutableMap<K, V>` from an iterable or iterator of entries. */
+  static from<K, V>(entries: Iterable<MapEntry<K, V>> | Iterator<MapEntry<K, V>>): ImmutableMap<K, V> {
+    var result = ImmutableMap.empty<K, V>();
+    if (entries is Iterator<MapEntry<K, V>>) {
+      for (let entry in entries) {
+        result = result.set(entry.key, entry.value);
+      }
+      return result;
+    }
+    for (let entry in entries) {
+      result = result.set(entry.key, entry.value);
+    }
+    return result;
+  }
+
+  /** Number of entries in the map. */
+  size: NonNegative {
+    get {
+      return this.#keys.length as NonNegative;
+    }
+  }
+
+  readonly #indexOf(key: K): i32 {
+    let len = this.#keys.length;
+    var i = 0;
+    while (i < len) {
+      if (equals(this.#keys[i], key)) {
+        return i;
+      }
+      i += 1;
+    }
+    return -1;
+  }
+
+  /** Whether `key` is present in the map. */
+  readonly has(key: K): boolean {
+    return this.#indexOf(key) >= 0;
+  }
+
+  /** Returns `(true, value)` if `key` is present, or `(false, _)` otherwise. */
+  readonly get(key: K): inline (true, V) | inline (false, _) {
+    let idx = this.#indexOf(key);
+    if (idx >= 0) {
+      return (true, this.#values[idx]);
+    }
+    return (false, _);
+  }
+
+  /** Returns the value for `key`, or throws `KeyNotFoundError` if absent. */
+  readonly operator [](key: K): V {
+    let idx = this.#indexOf(key);
+    if (idx < 0) {
+      throw new KeyNotFoundError();
+    }
+    return this.#values[idx];
+  }
+
+  /** Returns a new map associating `key` with `value`. */
+  readonly set(key: K, value: V): ImmutableMap<K, V> {
+    let len = this.#keys.length;
+    let idx = this.#indexOf(key);
+    if (idx >= 0) {
+      let nextKeys = __array_new_empty<K>(len) as FixedArray<K>;
+      let nextVals = __array_new_empty<V>(len) as FixedArray<V>;
+      var i = 0;
+      while (i < len) {
+        nextKeys[i] = this.#keys[i];
+        nextVals[i] = if (i == idx) value else this.#values[i];
+        i += 1;
+      }
+      return new ImmutableMap<K, V>(nextKeys, nextVals);
+    }
+    let nextKeys = __array_new_empty<K>(len + 1) as FixedArray<K>;
+    let nextVals = __array_new_empty<V>(len + 1) as FixedArray<V>;
+    var i = 0;
+    while (i < len) {
+      nextKeys[i] = this.#keys[i];
+      nextVals[i] = this.#values[i];
+      i += 1;
+    }
+    nextKeys[len] = key;
+    nextVals[len] = value;
+    return new ImmutableMap<K, V>(nextKeys, nextVals);
+  }
+
+  /** Returns a new map with `key` removed (or `this` if `key` is absent). */
+  readonly remove(key: K): ImmutableMap<K, V> {
+    let idx = this.#indexOf(key);
+    if (idx < 0) {
+      return this;
+    }
+    let len = this.#keys.length;
+    let nextLen = len - 1;
+    let nextKeys = __array_new_empty<K>(nextLen) as FixedArray<K>;
+    let nextVals = __array_new_empty<V>(nextLen) as FixedArray<V>;
+    var src = 0;
+    var dst = 0;
+    while (src < len) {
+      if (src != idx) {
+        nextKeys[dst] = this.#keys[src];
+        nextVals[dst] = this.#values[src];
+        dst += 1;
+      }
+      src += 1;
+    }
+    return new ImmutableMap<K, V>(nextKeys, nextVals);
+  }
+
+  /** Extensional equality: same keys and equal values for every key. */
+  readonly operator ==(other: ImmutableMap<K, V>): boolean {
+    if (this === other) {
+      return true;
+    }
+    let len = this.#keys.length;
+    if (other.#keys.length != len) {
+      return false;
+    }
+    var i = 0;
+    while (i < len) {
+      let idx = other.#indexOf(this.#keys[i]);
+      if (idx < 0 || !equals(this.#values[i], other.#values[idx])) {
+        return false;
+      }
+      i += 1;
+    }
+    return true;
+  }
+
+  gen [Iterable.iterator](): Iterator<MapEntry<K, V>> {
+    let len = this.#keys.length;
+    var i = 0;
+    while (i < len) {
+      yield new MapEntry<K, V>(this.#keys[i], this.#values[i], null);
+      i += 1;
+    }
+  }
+}
