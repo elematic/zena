@@ -1061,13 +1061,41 @@ export function getTypeKey(type: Type): String {
     case BoolLiteralType: "bool"
     case NullType: "null"
     case VoidType: "void"
-    // Type arguments are part of the key: `of(b: Box<i32>)` and
-    // `of(b: Box<f64>)` are two overloads, and the key is what names
-    // each one's function.
-    case ClassType as ct: ct.name + typeArgumentsKey(ct.typeArguments)
-    case InterfaceType as it: it.name + typeArgumentsKey(it.typeArguments)
-    case TypeAliasType as ta: ta.name + typeArgumentsKey(ta.typeArguments)
-    case EnumType as et: et.name
+    // Type arguments and declaration ids are part of the key:
+    // `of(b: Box<i32>)` and `of(b: Box<f64>)` are two overloads, and so
+    // are `measure(item: first.Item)` and `measure(item: second.Item)`
+    // (#2084).
+    case ClassType as ct: {
+      let symId = (ct.genericSource ?? ct).symbolId;
+      let base = if (symId != noSymbolId) {
+        ct.name + symbolIdPart(symId as i32)
+      } else {
+        let baseId = if (ct.genericSource != null) (ct.genericSource as ClassType).id else ct.id;
+        ct.name + typeIdPart(baseId as i32)
+      };
+      base + typeArgumentsKey(ct.typeArguments)
+    }
+    case InterfaceType as it: {
+      let symId = (it.genericSource ?? it).symbolId;
+      let base = if (symId != noSymbolId) {
+        it.name + symbolIdPart(symId as i32)
+      } else {
+        let baseId = if (it.genericSource != null) (it.genericSource as InterfaceType).id else it.id;
+        it.name + typeIdPart(baseId as i32)
+      };
+      base + typeArgumentsKey(it.typeArguments)
+    }
+    case TypeAliasType as ta: {
+      let decl = ta.declaration ?? ta;
+      decl.name + typeIdPart(decl.uid) + typeArgumentsKey(ta.typeArguments)
+    }
+    case EnumType as et: {
+      if (et.symbolId != noSymbolId) {
+        et.name + symbolIdPart(et.symbolId as i32)
+      } else {
+        et.name
+      }
+    }
     case ArrayType {elementType, elementsMutable}:
       (if (elementsMutable) "arr_" else "arrimm_") + getTypeKey(elementType)
     // A structural type keys by its parts, for the same reason:

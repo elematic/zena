@@ -113,8 +113,9 @@ function readPair(reader: Reader, pair: Pair<i32, String>): String {
   return reader.read(pair);
 }
 
-// Two generic overloads that fit one call with the same parameter
-// types: neither is selected over the other.
+// Two generic overloads that fit one call with the same instantiated
+// parameter types: the one with the more specific declared shape
+// (`() => Future<R>`) wins over `() => R` (#2024).
 function wrap<R>(make: () => R): i32 {
   return 1;
 }
@@ -128,7 +129,21 @@ function wrapNow(): i32 {
 }
 
 function wrapLater(): i32 {
-  return wrap(makeLabelLater); // @error: Ambiguous overload call
+  return wrap(makeLabelLater);
+}
+
+// Two generic overloads where neither declared shape is more specific
+// than the other: the call is ambiguous.
+function choose<T>(a: T, b: i32): i32 {
+  return 1;
+}
+
+function choose<U>(a: i32, b: U): i32 {
+  return 2;
+}
+
+function chooseBoth(): i32 {
+  return choose(1, 2); // @error: Ambiguous overload call
 }
 
 // Written type arguments say which of the two is meant: only the second

@@ -313,6 +313,8 @@ export final class OpenZirTypeResolver {
   #globalSymObjByKey = new HashMap<String, Symbol>();
   #canonicalSymMemberByRaw = new HashMap<String, String>();
   #rawSymMemberByCanonical = new HashMap<String, String>();
+  #canonIdByRaw = new HashMap<String, String>();
+  #rawIdByCanon = new HashMap<String, String>();
   /** Cross-module contract/refinement clause nodes indexed from all module signatures. */
   sharedNodes = new OpenZirNodeTable();
 
@@ -339,55 +341,153 @@ export final class OpenZirTypeResolver {
   }
 
   /**
-   * Canonicalizes a member key that may carry a per-compilation symbol id
-   * (`:deps~t465` or `:foo~t465$i32`) into a portable `:sym:...` key.
-   * Returns `null` if a `~t<id>` symbol key is not registered in this resolver.
+   * Canonicalizes a member key that may carry per-compilation symbol/type ids
+   * (`:deps~t465`, `:foo~t465$i32`, or `measure$Item~s812`) into a portable key.
+   * Returns `null` if any embedded id is not registered in this resolver.
    */
   encodeMemberKey(s: String): String | null {
-    if (s.length < 4 || s.getByteAt(0) != 58) { return s; }
-    var ti = -1;
-    for (var i = 1; i + 1 < s.length; i += 1) {
-      if (s.getByteAt(i) == 126 && s.getByteAt(i + 1) == 116) {
-        ti = i;
-        break;
+    var prefix = '';
+    var rest = s;
+    if (s.length >= 4 && s.getByteAt(0) == 58) {
+      var ti = -1;
+      for (var i = 1; i + 1 < s.length; i += 1) {
+        let b = s.getByteAt(i);
+        if (b == 36) { break; } // '$' starts the overload signature suffix
+        if (b == 126 && s.getByteAt(i + 1) == 116) {
+          ti = i;
+          break;
+        }
+      }
+      if (ti >= 0) {
+        var end = ti + 2;
+        while (end < s.length) {
+          let b = s.getByteAt(end);
+          if (b < 48 || b > 57) { break; }
+          end += 1;
+        }
+        if (end > ti + 2) {
+          let rawKey = s.sliceBytes(0, end);
+          if (let (true, canon) = this.#canonicalSymMemberByRaw.get(rawKey)) {
+            prefix = `${canon}\0`;
+            rest = s.sliceBytes(end, s.length);
+          } else {
+            return null;
+          }
+        }
       }
     }
-    if (ti < 0) { return s; }
-    var end = ti + 2;
-    while (end < s.length) {
-      let b = s.getByteAt(end);
-      if (b < 48 || b > 57) { break; }
-      end += 1;
-    }
-    if (end == ti + 2) { return s; }
-    let rawKey = s.sliceBytes(0, end);
-    if (let (true, canon) = this.#canonicalSymMemberByRaw.get(rawKey)) {
-      let suffix = s.sliceBytes(end, s.length);
-      return `${canon}\0${suffix}`;
-    }
-    return null;
+    let encodedRest = this.#encodeSignatureIds(rest);
+    if (encodedRest == null) { return null; }
+    return if (prefix.length > 0) prefix + encodedRest else encodedRest;
   }
 
   /**
-   * Resolves a portable `:sym:...` member key back to the current build's
-   * `:<name>~t<id>` member key. Returns `null` if the symbol is unknown.
+   * Resolves a portable member key back to the current build's member key.
+   * Returns `null` if any referenced symbol or nominal type is unknown.
    */
   decodeMemberKey(s: String): String | null {
-    if (!s.startsWith(':sym:')) { return s; }
-    var sep = -1;
-    for (var i = 5; i < s.length; i += 1) {
-      if (s.getByteAt(i) == 0) {
-        sep = i;
+    var prefix = '';
+    var rest = s;
+    if (s.startsWith(':sym:')) {
+      var sep = -1;
+      for (var i = 5; i < s.length; i += 1) {
+        if (s.getByteAt(i) == 0) {
+          sep = i;
+          break;
+        }
+      }
+      if (sep < 0) { return null; }
+      let canon = s.sliceBytes(0, sep);
+      if (let (true, raw) = this.#rawSymMemberByCanonical.get(canon)) {
+        prefix = raw;
+        rest = s.sliceBytes(sep + 1, s.length);
+      } else {
+        return null;
+      }
+    }
+    let decodedRest = this.#decodeSignatureIds(rest);
+    if (decodedRest == null) { return null; }
+    return if (prefix.length > 0) prefix + decodedRest else decodedRest;
+  }
+
+  #encodeSignatureIds(s: String): String | null {
+    var firstTilde = -1;
+    for (var i = 0; i + 2 < s.length; i += 1) {
+      if (s.getByteAt(i) == 126 &&
+          (s.getByteAt(i + 1) == 115 || s.getByteAt(i + 1) == 116)) {
+        let d = s.getByteAt(i + 2);
+        if (d >= 48 && d <= 57) {
+          firstTilde = i;
+          break;
+        }
+      }
+    }
+    if (firstTilde < 0) { return s; }
+    let out = new StringBuilder();
+    var pos = 0;
+    var i = firstTilde;
+    while (i < s.length) {
+      if (i + 2 < s.length && s.getByteAt(i) == 126 &&
+          (s.getByteAt(i + 1) == 115 || s.getByteAt(i + 1) == 116)) {
+        var end = i + 2;
+        while (end < s.length) {
+          let b = s.getByteAt(end);
+          if (b < 48 || b > 57) { break; }
+          end += 1;
+        }
+        if (end > i + 2) {
+          let rawId = s.sliceBytes(i, end);
+          if (let (true, canon) = this.#canonIdByRaw.get(rawId)) {
+            if (i > pos) { out.append(s.sliceBytes(pos, i)); }
+            out.append('\x01');
+            out.append(canon);
+            out.append('\x01');
+            pos = end;
+            i = end;
+            continue;
+          }
+          return null;
+        }
+      }
+      i += 1;
+    }
+    if (pos < s.length) { out.append(s.sliceBytes(pos, s.length)); }
+    return out.toString();
+  }
+
+  #decodeSignatureIds(s: String): String | null {
+    var firstMark = -1;
+    for (var i = 0; i < s.length; i += 1) {
+      if (s.getByteAt(i) == 1) {
+        firstMark = i;
         break;
       }
     }
-    if (sep < 0) { return null; }
-    let canon = s.sliceBytes(0, sep);
-    if (let (true, raw) = this.#rawSymMemberByCanonical.get(canon)) {
-      let suffix = s.sliceBytes(sep + 1, s.length);
-      return `${raw}${suffix}`;
+    if (firstMark < 0) { return s; }
+    let out = new StringBuilder();
+    var pos = 0;
+    var i = firstMark;
+    while (i < s.length) {
+      if (s.getByteAt(i) == 1) {
+        var end = i + 1;
+        while (end < s.length && s.getByteAt(end) != 1) {
+          end += 1;
+        }
+        if (end >= s.length) { return null; }
+        let canon = s.sliceBytes(i + 1, end);
+        if (let (true, rawId) = this.#rawIdByCanon.get(canon)) {
+          if (i > pos) { out.append(s.sliceBytes(pos, i)); }
+          out.append(rawId);
+          pos = end + 1;
+          i = end + 1;
+          continue;
+        }
+        return null;
+      }
+      i += 1;
     }
-    return null;
+    if (pos < s.length) { out.append(s.sliceBytes(pos, s.length)); }
+    return out.toString();
   }
 
   #registerTypeParam(tp: TypeParameterType, unitPath: String, tpNext: GrowableArray<i32>): void {
@@ -413,6 +513,33 @@ export final class OpenZirTypeResolver {
       let cKey = getClassKey(t) as String;
       this.#nominalByClassKey[cKey] = key;
       this.#classKeyByNominal[key] = cKey;
+      let rawId = if (t.symbolId != noSymbolId) `~s${i32ToString(t.symbolId as i32)}`
+          else `~t${i32ToString(t.id as i32)}`;
+      if (!this.#canonIdByRaw.has(rawId)) {
+        this.#canonIdByRaw[rawId] = key;
+        this.#rawIdByCanon[key] = rawId;
+      }
+    } else if (t is InterfaceType) {
+      let rawId = if (t.symbolId != noSymbolId) `~s${i32ToString(t.symbolId as i32)}`
+          else `~t${i32ToString(t.id as i32)}`;
+      if (!this.#canonIdByRaw.has(rawId)) {
+        this.#canonIdByRaw[rawId] = key;
+        this.#rawIdByCanon[key] = rawId;
+      }
+    } else if (t is EnumType) {
+      if (t.symbolId != noSymbolId) {
+        let rawId = `~s${i32ToString(t.symbolId as i32)}`;
+        if (!this.#canonIdByRaw.has(rawId)) {
+          this.#canonIdByRaw[rawId] = key;
+          this.#rawIdByCanon[key] = rawId;
+        }
+      }
+    } else if (t is TypeAliasType) {
+      let rawId = `~t${i32ToString(t.uid)}`;
+      if (!this.#canonIdByRaw.has(rawId)) {
+        this.#canonIdByRaw[rawId] = key;
+        this.#rawIdByCanon[key] = rawId;
+      }
     }
   }
 
