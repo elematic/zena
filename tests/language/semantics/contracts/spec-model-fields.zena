@@ -1,5 +1,6 @@
 // @mode: check
 
+import { Sendable } from 'zena:core';
 import { ImmutableList, ImmutableMap } from 'zena:collections';
 
 interface ModelView<T> {
@@ -97,4 +98,29 @@ extension class ExtView on array<var i32> {
   declare operator [](index: i32): i32;
   spec contents = ImmutableList.of<i32>(this as FixedArray<i32>, this.length);
   new(n: i32, v: i32) : super(__array_new(n, v));
+}
+
+// Inherited interface `spec` fields retain their `spec` status.
+interface SubModelView<T> extends ModelView<T> {}
+
+final class SubModelImpl<T> implements SubModelView<T> {
+  spec [ModelView.contents] = ImmutableList.empty<T>();
+  spec sizeModel: i32 = 0;
+  // `Sendable` checks ignore proof-only `spec var` fields.
+  spec var tag: i32 = 0;
+  when (T extends Sendable) implements Sendable {}
+}
+
+function badSubInterfaceRead(v: SubModelView<i32>): i32 {
+  return v.sizeModel; // @error: is declared 'spec'
+}
+
+// Record spread over a class skips proof-only `spec` fields.
+class SpreadSource {
+  value: i32 = 1;
+  spec ghost: i32 = 2;
+}
+
+function spreadSkipsSpec(s: SpreadSource): {value: i32} {
+  return {...s};
 }
