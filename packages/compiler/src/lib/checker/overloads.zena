@@ -8,13 +8,14 @@ import {
 import { DiagnosticCode } from '../diagnostics.zena';
 import { inferFromArgument } from './calls.zena';
 import { CheckerContext } from './context.zena';
-import { functionIdAccepts } from './function-id.zena';
+import { functionIdAccepts, functionIdTypeArgument } from './function-id.zena';
 import { sendableArgumentAccepts } from './sendable-function.zena';
-import { satisfiesTypeConstraint, substituteTypeParams } from './generics.zena';
+import { satisfiesTypeConstraint, substituteTypeParams, tryInstantiateGenericFunction } from './generics.zena';
 import { argumentAdaptsToParameter } from './literals.zena';
 import { extractFutureValueType } from './protocols.zena';
 import { flowAdaptsToParameter } from './refinement-flow.zena';
 import { isAssignableTo, typesEqual } from './relations.zena';
+import { subtractNullFromType } from './unions.zena';
 
 /**
  * Fills `applicableRaw`/`applicableRes` with the operator candidates
@@ -330,15 +331,73 @@ function atLeastAsSpecific(
 }
 
 /**
+ * Declared-shape specificity between two generic overloads (#2024):
+ * `x` is at least as specific as `y` over the first `argCount` parameters
+ * when `y`'s type parameters can be instantiated from `x`'s declared
+ * parameter types (treating `x`'s type parameters as fixed) so that
+ * every substituted constraint of `y` holds and every parameter of `x`
+ * is assignable to `y`'s corresponding substituted parameter.
+ *
+ * For example, `kindOf<R>(make: () => Future<R>)` is strictly more
+ * specific than `kindOf<R>(make: () => R)`: `R_2 := Future<R_1>`
+ * matches `() => Future<R_1>` to `() => R_2`, while no instantiation
+ * of `() => Future<R_1>` accepts `() => R_2`.
+ */
+function declaredAtLeastAsSpecific(
+  ctx: CheckerContext,
+  x: FunctionType,
+  y: FunctionType,
+  argCount: i32
+): boolean {
+  let yParams = y.typeParameters;
+  if (yParams == null || yParams.length == 0) {
+    return atLeastAsSpecific(ctx, x, y, argCount);
+  }
+  let inferred = new Map<TypeParameterType, Type>();
+  var i = 0;
+  while (i < argCount && i < x.parameters.length && i < y.parameters.length) {
+    if (mentionsTypeParams(y.parameters[i], yParams)) {
+      inferFromArgument(ctx, y.parameters[i], x.parameters[i], inferred);
+    }
+    i += 1;
+  }
+  let typeArgs = new Array<Type>(yParams.length);
+  for (let tp in yParams) {
+    typeArgs.push(if (let (true, arg) = inferred.get(tp)) arg else tp as Type);
+  }
+  for (var j = 0; j < yParams.length; j += 1) {
+    let {constraint} = yParams[j];
+    if (constraint == null || !inferred.has(yParams[j])) {
+      continue;
+    }
+    let expected = substituteTypeParams(yParams, typeArgs, constraint);
+    if (!mentionsTypeParams(expected, yParams) &&
+        !satisfiesTypeConstraint(ctx, typeArgs[j], expected)) {
+      return false;
+    }
+  }
+  var k = 0;
+  while (k < argCount && k < x.parameters.length && k < y.parameters.length) {
+    let ySub = substituteTypeParams(yParams, typeArgs, y.parameters[k]);
+    if (!isAssignableTo(ctx, x.parameters[k], ySub)) {
+      return false;
+    }
+    k += 1;
+  }
+  return true;
+}
+
+/**
  * Picks the most-specific applicable overload (member-lookup.md
  * §5.1): the unique applicable candidate at least as specific as
  * every other. Parameter-equivalent ties break toward the
- * exact-arity candidate, and then toward a candidate that is not
- * generic over one that is: `applicable` holds forms
- * (`instantiateCandidates`), and `declared` the candidates they are
- * forms of. A set with no unique maximum is AMBIGUOUS —
- * returns (first-declared, true) so the caller can report the error
- * and still recover deterministically.
+ * exact-arity candidate, then toward a candidate that is not
+ * generic over one that is, and then by declared-shape specificity
+ * between two generic candidates (`declaredAtLeastAsSpecific`):
+ * `applicable` holds forms (`instantiateCandidates`), and `declared`
+ * the candidates they are forms of. A set with no unique maximum is
+ * AMBIGUOUS — returns (first-declared, true) so the caller can report
+ * the error and still recover deterministically.
  */
 function pickMostSpecificOverload(
   ctx: CheckerContext,
@@ -359,11 +418,23 @@ function pickMostSpecificOverload(
     } else if (cBeatsBest && bestBeatsC) {
       let cExact = c.parameters.length == argCount;
       let bestExact = best.parameters.length == argCount;
-      if ((cExact && !bestExact) ||
-          (cExact == bestExact && declared != null &&
-           isGeneric(declared[bestIndex]) && !isGeneric(declared[i]))) {
+      if (cExact && !bestExact) {
         best = c;
         bestIndex = i;
+      } else if (cExact == bestExact && declared != null) {
+        let bestGen = isGeneric(declared[bestIndex]);
+        let cGen = isGeneric(declared[i]);
+        if (bestGen && !cGen) {
+          best = c;
+          bestIndex = i;
+        } else if (bestGen && cGen) {
+          let cDeclBeats = declaredAtLeastAsSpecific(ctx, declared[i], declared[bestIndex], argCount);
+          let bestDeclBeats = declaredAtLeastAsSpecific(ctx, declared[bestIndex], declared[i], argCount);
+          if (cDeclBeats && !bestDeclBeats) {
+            best = c;
+            bestIndex = i;
+          }
+        }
       }
     }
   }
@@ -371,17 +442,120 @@ function pickMostSpecificOverload(
     if (!atLeastAsSpecific(ctx, best, applicable[i], argCount, argTypes)) {
       return (applicable[0], true);
     }
-    // Two generic candidates whose forms are the same for this call:
-    // which one is more specific as declared is not decided (#2024), so
-    // neither is selected over the other.
     if (i != bestIndex && declared != null &&
         isGeneric(declared[bestIndex]) && isGeneric(declared[i]) &&
         (applicable[i].parameters.length == argCount) == (best.parameters.length == argCount) &&
         atLeastAsSpecific(ctx, applicable[i], best, argCount, argTypes)) {
-      return (applicable[0], true);
+      let bestDeclBeats = declaredAtLeastAsSpecific(ctx, declared[bestIndex], declared[i], argCount);
+      let otherDeclBeats = declaredAtLeastAsSpecific(ctx, declared[i], declared[bestIndex], argCount);
+      if (!bestDeclBeats || otherDeclBeats) {
+        return (applicable[0], true);
+      }
     }
   }
   return (best, false);
+}
+
+/**
+ * Extracts the target function type expected at a value position, if any:
+ * unwraps `FunctionId<F>`, aliases, `null`, a union containing a single
+ * function type, and strips `sendable` so ordinary overloads match before
+ * `sendableFunctionValue` wraps the chosen overload.
+ */
+function expectedFunctionTarget(expected: Type): FunctionType | null {
+  let idTarget = functionIdTypeArgument(expected);
+  let unwrapped = unwrapAliases(subtractNullFromType(idTarget ?? expected));
+  if (unwrapped is FunctionType) {
+    return if (unwrapped.isSendable) unwrapped.withSendable(false) else unwrapped;
+  }
+  if (unwrapped is UnionT) {
+    var found: FunctionType | null = null;
+    for (let member in unwrapped.types) {
+      let m = unwrapAliases(member);
+      if (m is FunctionType) {
+        if (found != null) {
+          return null;
+        }
+        found = m;
+      }
+    }
+    if (found != null) {
+      return if (found.isSendable) found.withSendable(false) else found;
+    }
+  }
+  return null;
+}
+
+/**
+ * Selects the overload (and, for a generic overload, instantiates its type
+ * arguments) when an overloaded function is used as a value where a
+ * function type is expected (#2036). Returns `ft` unchanged when `expected`
+ * names no function type or no overload fits it.
+ */
+export function selectOverloadForExpectedType(
+  ctx: CheckerContext,
+  expr: Expression,
+  ft: FunctionType,
+  expected: Type
+): FunctionType {
+  let targetFn = expectedFunctionTarget(expected);
+  if (targetFn == null) {
+    return ft;
+  }
+  let candidates = overloadCandidates(ft);
+  let applicableRaw = new GrowableArray<FunctionType>();
+  let applicableForms = new GrowableArray<FunctionType>();
+  for (let candidate in candidates) {
+    if (isGeneric(candidate)) {
+      let inst = tryInstantiateGenericFunction(ctx, candidate, targetFn);
+      if (inst === candidate || !(inst is FunctionType)) {
+        continue;
+      }
+      let typeParams = candidate.typeParameters as Array<TypeParameterType>;
+      let typeArgs = inst.typeArguments;
+      if (typeArgs == null || typeArgs.length != typeParams.length) {
+        continue;
+      }
+      var constraintsOk = true;
+      for (var i = 0; i < typeParams.length; i += 1) {
+        let {constraint} = typeParams[i];
+        if (constraint == null) {
+          continue;
+        }
+        let expectedConstraint = substituteTypeParams(typeParams, typeArgs, constraint);
+        if (!mentionsTypeParams(expectedConstraint, typeParams) &&
+            !satisfiesTypeConstraint(ctx, typeArgs[i], expectedConstraint)) {
+          constraintsOk = false;
+          break;
+        }
+      }
+      if (constraintsOk && isAssignableTo(ctx, inst, targetFn)) {
+        applicableRaw.push(candidate);
+        applicableForms.push(inst);
+      }
+    } else if (isAssignableTo(ctx, candidate, targetFn)) {
+      applicableRaw.push(candidate);
+      applicableForms.push(candidate);
+    }
+  }
+  if (applicableForms.length == 0) {
+    return ft;
+  }
+  let selIdx = selectMostSpecificIndex(
+      ctx, applicableForms, targetFn.parameters.length, expr.loc, null, applicableRaw);
+  if (selIdx < 0) {
+    return ft;
+  }
+  let chosen = applicableForms[selIdx];
+  if (chosen.overloads != null) {
+    let stripped = new FunctionType(
+        chosen.parameters, chosen.returnType, chosen.info, chosen.typeParameters,
+        chosen.typeArguments, chosen.genericSource, null, chosen.isSendable);
+    stripped.functionSymbolId = chosen.functionSymbolId;
+    stripped.functionSymbolName = chosen.functionSymbolName;
+    return stripped;
+  }
+  return chosen;
 }
 
 /**

@@ -58,7 +58,8 @@ import {
   conditionNarrowings, getMemberPathKey
 } from './narrowing.zena';
 import {
-  collectApplicableOperatorOverloads, overloadCandidates, selectMostSpecificIndex
+  collectApplicableOperatorOverloads, overloadCandidates, selectMostSpecificIndex,
+  selectOverloadForExpectedType
 } from './overloads.zena';
 import { affineOwnerFieldType, mentionsParamDerived, moveDestructured, ownedResourceClasses, ownedResourcesIn, ownerTypeArgumentMessage, recordArgumentMove, registerPatternOwners, rejectSecondClassStorage, rejectSecondClassTypeArguments, scopedElementsExpected, scopedFieldInfo, wrapResourceInBorrow, wrapResourceInOwn } from './ownership.zena';
 import {
@@ -209,6 +210,11 @@ export function checkExpression(ctx: CheckerContext, expr: Expression, expectedT
   // `functionId(f)` takes the name of a top-level function.
   if (expr is CallExpression) {
     checkFunctionIdCall(ctx, expr, t);
+  }
+  // An overloaded function used as a value where a function type is expected
+  // picks the matching overload and instantiates generic type arguments (#2036).
+  if (t is FunctionType && t.overloads != null && callee !== expr && innerExpected != null) {
+    t = selectOverloadForExpectedType(ctx, expr, t, innerExpected);
   }
   // A closure, or the name of a top-level function, where a `sendable`
   // function type is expected, and a closure with `sendable` before it.
