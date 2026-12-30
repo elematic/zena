@@ -18,7 +18,7 @@ import { verifyOpenIr } from '../codegen/ir/open-ir.zena';
 import {
   lowerConstructorToOpenIrResult, lowerMethodToOpenIrResult,
 } from '../codegen/ir/open-lower.zena';
-import { ReadOnlyObligation } from '../semantic-model.zena';
+import { PurityObligation, ReadOnlyObligation } from '../semantic-model.zena';
 import { SymbolId, noSymbolId } from '../scope/symbol.zena';
 import { WellKnown, isWellKnown } from '../well-known.zena';
 import { adaptToExpected, checkAndRegisterInterfaceAdaptation } from './adaptation.zena';
@@ -1216,6 +1216,23 @@ export function registerClassDeclaration(ctx: CheckerContext, cd: ClassDeclarati
           targetOwnFields.add(actualFieldName);
 
           let isMutable = (fd.mutability != null && fd.mutability == "var") || hasPrivateSetter;
+          if (fd.isSpec && !isMutable && fd.value == null) {
+            ctx.error(
+              `A non-'var' 'spec' field '${displayMemberName(fieldName)}' must have a definition ('= expr').`,
+              DiagnosticCode.TypeMismatch,
+              fd.loc
+            );
+          }
+          if (members.has(actualFieldName) && members[actualFieldName] is FieldInfo) {
+            let prevField = members[actualFieldName] as FieldInfo;
+            if (prevField.isSpec != fd.isSpec) {
+              ctx.error(
+                `Field '${displayMemberName(actualFieldName)}' in subclass '${className}' must match the 'spec' modifier of the inherited field.`,
+                DiagnosticCode.IncompatibleTypes,
+                fd.loc
+              );
+            }
+          }
           let registeredField = new FieldInfo(
             fieldType,
             isMutable,
@@ -1225,6 +1242,8 @@ export function registerClassDeclaration(ctx: CheckerContext, cd: ClassDeclarati
             fd.value != null, // hasInitializer
             fd.isFinal
           );
+          registeredField.isSpec = fd.isSpec;
+          registeredField.isDerivedSpec = fd.isSpec && !isMutable;
           members[actualFieldName] = registeredField;
 
           // A field declared without a type gets it from its initializer,
@@ -2246,31 +2265,46 @@ function checkFieldInitializer(
   // Hide the fields declared after this one and the ones inherited from a
   // superclass while the initializer is checked, so it cannot read them:
   // every field member whose key is not a prior field's.
-  let priorKeys = new Set<String>();
-  for (var fi = 0; fi <= fieldIndex; fi += 1) {
-    // A `var(#x) x` field's member key is its SETTER name; fieldOrder
-    // carries the declared one.
-    var declared = fieldOrder[fi];
-    if (fsn != null) {
-      if (let (true, mapped) = fsn.get(declared)) {
-        declared = mapped;
+  // Derived `spec` model fields (`spec name = expr;`) are evaluated on demand
+  // rather than in constructor field order, so they may read any field of `this`.
+  let isDerivedSpec = fd.isSpec && (fd.mutability == null || fd.mutability != "var");
+  if (!isDerivedSpec) {
+    let priorKeys = new Set<String>();
+    for (var fi = 0; fi <= fieldIndex; fi += 1) {
+      // A `var(#x) x` field's member key is its SETTER name; fieldOrder
+      // carries the declared one.
+      var declared = fieldOrder[fi];
+      if (fsn != null) {
+        if (let (true, mapped) = fsn.get(declared)) {
+          declared = mapped;
+        }
+      }
+      priorKeys.add(declared);
+    }
+    let keysToHide = new Array<String>();
+    for (let k in members.keys()) {
+      if (members[k] is FieldInfo && !priorKeys.has(k)) {
+        keysToHide.push(k);
       }
     }
-    priorKeys.add(declared);
-  }
-  let keysToHide = new Array<String>();
-  for (let k in members.keys()) {
-    if (members[k] is FieldInfo && !priorKeys.has(k)) {
-      keysToHide.push(k);
-    }
-  }
 
-  for (let k in keysToHide) {
-    members.hide(k);
+    for (let k in keysToHide) {
+      members.hide(k);
+    }
   }
 
   let fieldType = fieldInfo.type;
+  let prevSpec = ctx.inSpecContext;
+  if (fd.isSpec) {
+    ctx.inSpecContext = true;
+  }
   let initType = checkExpression(ctx, value, fieldType);
+  ctx.inSpecContext = prevSpec;
+  if (fd.isSpec) {
+    ctx.model.addPurityObligation(new PurityObligation(
+      value, "A 'spec' field definition", false
+    ));
+  }
 
   members.unhideAll();
 
@@ -2502,7 +2536,47 @@ function checkInterfaceConformance(
       let hasField = classType.members.has(fieldName) && classType.members[fieldName] is FieldInfo;
       let hasGetter = classType.members.has(getterName) && classType.members[getterName] is MethodInfo &&
           classMemberIsActive(ctx, classType, getterName);
-      if (!hasField && !hasGetter) {
+      if (ifaceFieldInfo.isSpec) {
+        if (!hasField || !(classType.members[fieldName] as FieldInfo).isSpec) {
+          ctx.error(
+            "Class '" + className + "' incorrectly implements interface '" + ifaceType.name +
+            "': 'spec' field '" + displayMemberName(fieldName) + "' is missing.",
+            DiagnosticCode.IncompatibleTypes,
+            loc
+          );
+        } else {
+          let cf = classType.members[fieldName] as FieldInfo;
+          let pi = cf.pendingInit;
+          if (pi != null) {
+            pi();
+          }
+          if (ifaceFieldInfo.isMutable && !cf.isMutable) {
+            ctx.error(
+              "Class '" + className + "' incorrectly implements interface '" + ifaceType.name +
+              "': 'spec var' field '" + displayMemberName(fieldName) + "' must be mutable.",
+              DiagnosticCode.IncompatibleTypes,
+              loc
+            );
+          }
+          let expectedType = substituteTypeParams(ifaceType.typeParameters, ifaceType.typeArguments, ifaceFieldInfo.type);
+          if (!isAssignableTo(ctx, cf.type, expectedType)) {
+            ctx.error(
+              "Class '" + className + "' incorrectly implements interface '" + ifaceType.name +
+              "': 'spec' field '" + displayMemberName(fieldName) + "' has type '" +
+              typeToString(cf.type) + "' but expected '" + typeToString(expectedType) + "'.",
+              DiagnosticCode.IncompatibleTypes,
+              loc
+            );
+          }
+        }
+      } else if (hasField && (classType.members[fieldName] as FieldInfo).isSpec) {
+        ctx.error(
+          "Class '" + className + "' incorrectly implements interface '" + ifaceType.name +
+          "': 'spec' field '" + displayMemberName(fieldName) + "' cannot implement a non-'spec' field.",
+          DiagnosticCode.IncompatibleTypes,
+          loc
+        );
+      } else if (!hasField && !hasGetter) {
         ctx.error(
           "Class '" + className + "' incorrectly implements interface '" + ifaceType.name +
           "': Getter for '" + displayMemberName(fieldName) + "' is missing.",
@@ -4068,6 +4142,14 @@ export function checkMethodBody(
           };
           fieldsInInitializerList.add(actualFieldName);
           let decoratedInit = decoratedFieldOf(classType, fieldName);
+          if (classType.members.has(actualFieldName) && classType.members[actualFieldName] is FieldInfo &&
+              (classType.members[actualFieldName] as FieldInfo).isSpec) {
+            ctx.error(
+              `Field '${displayMemberName(fieldName)}' is declared 'spec' and cannot be initialized in a constructor initializer list.`,
+              DiagnosticCode.TypeMismatch,
+              item.loc
+            );
+          }
           let fieldType: Type | null = decoratedInit?.fieldType ?? if (classType.members.has(actualFieldName)) {
             classType.members[actualFieldName].type
           } else {
@@ -4165,8 +4247,8 @@ export function checkMethodBody(
           continue;
         }
 
-        // Skip fields with inline initializers
-        if (member.hasInitializer) {
+        // Skip fields with inline initializers or derived `spec` model fields
+        if (member.hasInitializer || member.isDerivedSpec) {
           continue;
         }
 

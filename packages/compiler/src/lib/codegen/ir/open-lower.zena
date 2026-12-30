@@ -3698,7 +3698,7 @@ final class OpenFunctionLowerer {
     let fieldMap = new HashMap<String, i32>();
     this.ctorLevelFields = fieldMap;
     for (let member in classDecl.body) {
-      if (member is FieldDefinition && member.value != null && !member.isStatic) {
+      if (member is FieldDefinition && member.value != null && !member.isStatic && !member.isSpec) {
         if (!(member.name is Identifier)) {
           this.#bail('non-identifier field default name');
         }
@@ -3737,6 +3737,7 @@ final class OpenFunctionLowerer {
     let inst = this.#recordValType(this.b.callFunc(aref, allArgs, this.#openTypeOf(ct)), ct);
     this.thisVal = inst;
     this.ctorFactoryThis = inst;
+    this.#lowerSpecFieldInitializers(ct, classDecl, inst);
     let mutInvs = ownMutableInvariants(ct);
     if (mutInvs.length > 0) {
       this.activeMutableInvariants = mutInvs;
@@ -3780,6 +3781,10 @@ final class OpenFunctionLowerer {
       return;
     }
     if (this.ctorPhase == 2) {
+      let classDeclOpt = this.ctorClassDecl;
+      if (classDeclOpt != null && this.thisVal >= 0) {
+        this.#lowerSpecFieldInitializers(ct, classDeclOpt, this.thisVal);
+      }
       if (md.body != null) {
         this.#lowerStmt(md.body as Statement);
       }
@@ -3796,7 +3801,7 @@ final class OpenFunctionLowerer {
 
     // 1. Own non-static field defaults in declaration order.
     for (let member in classDecl.body) {
-      if (member is FieldDefinition && member.value != null && !member.isStatic) {
+      if (member is FieldDefinition && member.value != null && !member.isStatic && !member.isSpec) {
         if (!(member.name is Identifier)) {
           this.#bail('non-identifier field default name');
         }
@@ -3890,11 +3895,39 @@ final class OpenFunctionLowerer {
     let inst = this.#recordValType(this.b.callFunc(aref, allArgs, this.#openTypeOf(ct)), ct);
     this.thisVal = inst;
     this.ctorFactoryThis = inst;
+    this.#lowerSpecFieldInitializers(ct, classDecl, inst);
     if (md.body != null) {
       this.#lowerStmt(md.body as Statement);
     }
     if (this.reachable) {
       this.#emitReturn(inst);
+    }
+  }
+
+  #lowerSpecFieldInitializers(ct: ClassType, classDecl: ClassDeclaration, inst: i32): void {
+    if (!this.recordSources || this.forFlowOnly || !this.reachable) {
+      return;
+    }
+    for (let member in classDecl.body) {
+      if (member is FieldDefinition && member.isSpec && member.mutability == 'var' &&
+          member.value != null && !member.isStatic) {
+        let fname = memberKeyOf(this.model, member.name);
+        let fi = lookupClassMember(ct, fname);
+        let fieldT = if (fi != null) {
+          canonicalType(fi.type)
+        } else {
+          canonicalType(this.#nodeType(member.value as Node))
+        };
+        let initExpr = member.value as Expression;
+        this.#lowerSpecRegion(member.loc, () => {
+          let val = this.#lowerExpr(initExpr, fieldT);
+          if (this.reachable && val >= 0) {
+            let coerced = this.#coerceValue(val, fieldT);
+            let mref = this.b.addRef(new OpenRefMember(ct, fname, true));
+            this.b.openMemberSet(inst, coerced, mref);
+          }
+        });
+      }
     }
   }
 
@@ -3932,41 +3965,62 @@ final class OpenFunctionLowerer {
     fieldMap[actualName] = coerced;
   }
 
+  #lowerSingleOld(n: CallExpression, clause: ContractClause, arg: Expression): void {
+    let nid = n.id as i32;
+    let startBlock = this.b.currentBlock();
+    let startPos = this.body.blocks[startBlock].insts.length;
+    let firstBefore = this.body.instCount();
+    let val = this.#lowerExpr(arg, null);
+    let last = this.body.instCount() - 1;
+    let endBlock = this.b.currentBlock();
+    let endPos = this.body.blocks[endBlock].insts.length;
+    let startInsts = this.body.blocks[startBlock].insts;
+    let first = if (startPos < startInsts.length) startInsts[startPos] else firstBefore;
+    this.oldValues[nid] = val;
+    var sources = this.body.sources;
+    if (sources == null) {
+      sources = new OpenSources(false);
+      this.body.sources = sources;
+    }
+    sources.olds.push(new OpenOldValue(
+      n, clause, val, first, last, startBlock, startPos, endBlock, endPos,
+    ));
+  }
+
   #collectAndLowerOlds(contracts: GrowableArray<ContractClause>): void {
     let seen = new HashMap<i32, boolean>();
     for (let clause in contracts) {
       if (clause.kind != ContractKind.Ensures) {
         continue;
       }
+      let olds = new GrowableArray<CallExpression>();
       walk(clause.condition as Node, (n) => {
         if (n is CallExpression && isOldCallee(n.callee) && n.args.length == 1) {
           let nid = n.id as i32;
           if (!seen.has(nid)) {
             seen[nid] = true;
-            let arg = n.args[0];
-            let startBlock = this.b.currentBlock();
-            let startPos = this.body.blocks[startBlock].insts.length;
-            let firstBefore = this.body.instCount();
-            let val = this.#lowerExpr(arg, null);
-            let last = this.body.instCount() - 1;
-            let endBlock = this.b.currentBlock();
-            let endPos = this.body.blocks[endBlock].insts.length;
-            let startInsts = this.body.blocks[startBlock].insts;
-            let first = if (startPos < startInsts.length) startInsts[startPos] else firstBefore;
-            this.oldValues[nid] = val;
-            var sources = this.body.sources;
-            if (sources == null) {
-              sources = new OpenSources(false);
-              this.body.sources = sources;
-            }
-            sources.olds.push(new OpenOldValue(
-              n, clause, val, first, last, startBlock, startPos, endBlock, endPos,
-            ));
+            olds.push(n);
           }
           return false;
         }
         return true;
       }, (_) => {});
+      if (olds.length == 0) {
+        continue;
+      }
+      let prevThisIface = this.thisAsInterface;
+      this.thisAsInterface = this.interfaceClauses.get(clause) ?? null;
+      for (let callNode in olds) {
+        let arg = callNode.args[0];
+        if (clause.mode == ContractMode.Spec && this.recordSources && !this.forFlowOnly) {
+          this.#lowerSpecRegion(callNode.loc, () => {
+            this.#lowerSingleOld(callNode, clause, arg);
+          });
+        } else {
+          this.#lowerSingleOld(callNode, clause, arg);
+        }
+      }
+      this.thisAsInterface = prevThisIface;
     }
   }
 
