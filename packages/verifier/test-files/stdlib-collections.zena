@@ -6,6 +6,7 @@
 
 import {
   ByteBuffer,
+  ImmutableList,
   Negative,
   NonNegative,
   NonZero,
@@ -17,6 +18,8 @@ import {
 import {
   HashMap,
   HashSet,
+  ImmutableMap,
+  ImmutableSet,
   OrderedHashMap,
   OrderedHashSet,
 } from 'zena:collections';
@@ -169,6 +172,53 @@ export function useMapsAndSets(k: i32, v: i32): i32
   return if (mSize >= 0 && sSize >= 0) mSize else 0;
 }
 
+export function growableContentsProof(a: i32, b: i32): i32
+  ensures (result == b)
+{
+  let g = new GrowableArray<i32>(4);
+  spec assert (g.contents == ImmutableList.empty<i32>());
+  g.push(a);
+  g.push(b);
+  spec assert (g.contents.length == 2);
+  spec assert (g.contents[0] == a && g.contents[1] == b);
+  let popped = g.pop();
+  spec assert (g.contents.length == 1 && g.contents[0] == a);
+  g[0] = b;
+  spec assert (g.contents[0] == b);
+  g.clear();
+  spec assert (g.contents == ImmutableList.empty<i32>());
+  return popped;
+}
+
+export function hashMapEntriesProof(k1: i32, k2: i32, v1: i32, v2: i32): void
+  requires (k1 != k2)
+{
+  let m = new HashMap<i32, i32>(4);
+  spec assert (m.entries == ImmutableMap.empty<i32, i32>());
+  m[k1] = v1;
+  m[k2] = v2;
+  spec assert (m.entries.has(k1) && m.entries[k1] == v1);
+  spec assert (m.entries.has(k2) && m.entries[k2] == v2);
+  m.delete(k1);
+  spec assert (!m.entries.has(k1) && m.entries.has(k2));
+  m.clear();
+  spec assert (m.entries == ImmutableMap.empty<i32, i32>());
+}
+
+export function hashSetElementsProof(a: i32, b: i32): void
+  requires (a != b)
+{
+  let s = new HashSet<i32>(4);
+  spec assert (s.elements == ImmutableSet.empty<i32>());
+  s.add(a);
+  s.add(b);
+  spec assert (s.elements.has(a) && s.elements.has(b));
+  s.delete(a);
+  spec assert (!s.elements.has(a) && s.elements.has(b));
+  s.clear();
+  spec assert (s.elements == ImmutableSet.empty<i32>());
+}
+
 export function main(): i32 {
   let g = new GrowableArray<i32>(4);
   g.push(1);
@@ -181,5 +231,8 @@ export function main(): i32 {
   useByteBuffer(4);
   useRanges(0..4, 4);
   useMapsAndSets(1, 2);
+  growableContentsProof(10, 20);
+  hashMapEntriesProof(1, 2, 10, 20);
+  hashSetElementsProof(1, 2);
   return 0;
 }
