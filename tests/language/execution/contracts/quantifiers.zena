@@ -1,9 +1,11 @@
 // @mode: run
-// @result: 15
+// @result: 21
 // Runtime evaluation of bounded `forall` and `exists` quantifiers over ranges,
-// FixedArray, ImmutableArray, Array, and custom Iterable, plus short-circuiting.
+// FixedArray, ImmutableArray, Array, MutableArray, ImmutableList, ImmutableSet,
+// ImmutableMap, and custom Iterable, plus short-circuiting.
 
 import {Iterable, IterableUtils, Iterator} from 'zena:core';
+import {ImmutableList, ImmutableMap, ImmutableSet} from 'zena:collections';
 
 class Countdown with IterableUtils<i32> implements Iterable<i32> {
   #n: i32;
@@ -68,6 +70,39 @@ function checkNested(n: i32): i32
   return 4;
 }
 
+function checkImmutableList(xs: ImmutableList<i32>): i32
+  requires (forall (let x in xs) (x > 0))
+  requires (exists (let x in xs) (x == 20))
+{
+  return 2;
+}
+
+function checkImmutableSet(s: ImmutableSet<i32>): i32
+  requires (forall (let x in s) (x > 0))
+  requires (exists (let x in s) (x == 7))
+{
+  return 2;
+}
+
+function checkImmutableMap(m: ImmutableMap<i32, i32>): i32
+  requires (forall (let e in m) (e.value > 0))
+  requires (exists (let e in m) (e.key == 2 && e.value == 20))
+{
+  return 2;
+}
+
+function checkFailList(xs: ImmutableList<i32>): void
+  requires (forall (let x in xs) (x > 0))
+{}
+
+function checkFailSet(s: ImmutableSet<i32>): void
+  requires (forall (let x in s) (x > 0))
+{}
+
+function checkFailMap(m: ImmutableMap<i32, i32>): void
+  requires (forall (let e in m) (e.value > 0))
+{}
+
 export function main(): i32 {
   // Contextual identifiers still work.
   let forall = 1;
@@ -86,6 +121,13 @@ export function main(): i32 {
 
   score += checkIterable(new Countdown(4)); // +3 -> 11
   score += checkNested(3); // +4 -> 15
+
+  let list = ImmutableList.empty<i32>().push(10).push(20).push(30);
+  score += checkImmutableList(list); // +2 -> 17
+  let set = ImmutableSet.empty<i32>().add(3).add(7).add(11);
+  score += checkImmutableSet(set); // +2 -> 19
+  let map = ImmutableMap.empty<i32, i32>().set(1, 10).set(2, 20);
+  score += checkImmutableMap(map); // +2 -> 21
 
   // Verify runtime failures throw ContractError (caught).
   var caught = 0;
@@ -107,7 +149,22 @@ export function main(): i32 {
   } catch (e) {
     caught += 1;
   }
-  if (caught != 3) {
+  try {
+    checkFailList(list.push(-5));
+  } catch (e) {
+    caught += 1;
+  }
+  try {
+    checkFailSet(set.add(-1));
+  } catch (e) {
+    caught += 1;
+  }
+  try {
+    checkFailMap(map.set(3, -1));
+  } catch (e) {
+    caught += 1;
+  }
+  if (caught != 6) {
     return -1;
   }
   return score;

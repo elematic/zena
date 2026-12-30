@@ -968,6 +968,105 @@ export function isImmutableSetClass(ct: ClassType): boolean {
   return isWellKnown(WellKnown.ImmutableSetClass, canon.name, canon.sourcePath);
 }
 
+export function isArrayInterfaceType(it: InterfaceType): boolean {
+  return isWellKnown(WellKnown.ArrayInterface, it.name, it.sourcePath) ||
+    isWellKnown(WellKnown.MutableArrayInterface, it.name, it.sourcePath);
+}
+
+/** Recognizes `Array<T>.length` / `MutableArray<T>.length` interface reads. */
+export function openArrayIfaceLengthAt(
+  body: OpenBody,
+  inst: i32,
+): inline (OpenFieldSlot | null, i32) {
+  if (body.op(inst) != IrOp.call) {
+    return (null, -1);
+  }
+  let ref = openRefAt(body, inst);
+  if (ref is OpenRefInterfaceMethod && isArrayInterfaceType(ref.interfaceType) &&
+      ref.key == 'get#length') {
+    let s = body.a[inst];
+    if (body.extra[s] >= 1) {
+      return (new OpenFieldSlot('iface:Array::length', 'length', null, true, new I32Type()), body.extra[s + 1]);
+    }
+  }
+  return (null, -1);
+}
+
+/** Recognizes `Array<T>[i]` / `MutableArray<T>[i] = v` interface operations with an `i32` index. */
+export function openArrayIfaceAccessAt(
+  body: OpenBody,
+  inst: i32,
+): inline (i32, i32, i32, boolean, OpenArrayKey | null) {
+  if (body.op(inst) != IrOp.call) {
+    return (-1, -1, -1, false, null);
+  }
+  let ref = openRefAt(body, inst);
+  if (!(ref is OpenRefInterfaceMethod) || !isArrayInterfaceType(ref.interfaceType)) {
+    return (-1, -1, -1, false, null);
+  }
+  let targs = ref.interfaceType.typeArguments;
+  if (targs == null || targs.length == 0) {
+    return (-1, -1, -1, false, null);
+  }
+  let elemType = targs[0];
+  let sw = semanticStorageWidth(elemType);
+  if (!(sw is Width)) {
+    return (-1, -1, -1, false, null);
+  }
+  let s = body.a[inst];
+  let argc = body.extra[s];
+  if (ref.key == '[]' && argc >= 2 && openIntegerWidth(body.resultType(body.extra[s + 2])) == 32) {
+    return (
+      body.extra[s + 1],
+      body.extra[s + 2],
+      -1,
+      false,
+      new OpenArrayKey(`iface:Array/${sw as i32}`, elemType, true),
+    );
+  }
+  if (ref.key == '[]=' && argc >= 3 && openIntegerWidth(body.resultType(body.extra[s + 2])) == 32) {
+    return (
+      body.extra[s + 1],
+      body.extra[s + 2],
+      body.extra[s + 3],
+      true,
+      new OpenArrayKey(`iface:Array/${sw as i32}`, elemType, true),
+    );
+  }
+  return (-1, -1, -1, false, null);
+}
+
+/** Semantic type info for `Type`-domain quantifier bounds (`boolean`, narrow ints, non-null refs). */
+export function openSemanticTypeOf(ot: OpenType | null): Type | null {
+  if (ot is OpenSemantic) {
+    return unwrapAllAliases(ot.type);
+  }
+  return null;
+}
+
+/** Returns `(hasBounds, minVal, maxVal)` for narrow integer types (`i8`, `u8`, `i16`, `u16`). */
+export function narrowIntegerBounds(t: Type | null): inline (boolean, i64, i64) {
+  if (t == null) {
+    return (false, 0 as i64, 0 as i64);
+  }
+  let u = unwrapAllAliases(t);
+  return match (u) {
+    case I8Type: (true, -128 as i64, 127 as i64)
+    case U8Type: (true, 0 as i64, 255 as i64)
+    case I16Type: (true, -32768 as i64, 32767 as i64)
+    case U16Type: (true, 0 as i64, 65535 as i64)
+    case _: (false, 0 as i64, 0 as i64)
+  };
+}
+
+/** Whether `t` is `boolean`. */
+export function isSemanticBoolType(t: Type | null): boolean {
+  if (t == null) {
+    return false;
+  }
+  return unwrapAllAliases(t) is BooleanType;
+}
+
 /** Recognizes an SMT-modeled operation on `ImmutableList`, `ImmutableMap`, or `ImmutableSet`. */
 export function openCollectionOpAt(body: OpenBody, inst: i32): OpenCollectionOp | null {
   let op = body.op(inst);
@@ -1516,6 +1615,10 @@ export function resolveOpenCall(
   inst: i32,
 ): OpenCallKind {
   if (openCollectionOpAt(body, inst) != null) {
+    return new NotACall();
+  }
+  if (openArrayIfaceLengthAt(body, inst)[0] != null ||
+      openArrayIfaceAccessAt(body, inst)[0] >= 0) {
     return new NotACall();
   }
   if (openDerivedSpecFieldAt(body, inst)[0] != null ||

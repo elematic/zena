@@ -1,4 +1,6 @@
-// Verifier tests for bounded `forall` and `exists` quantifiers.
+// Verifier tests for bounded, collection-domain, and type-domain `forall` / `exists` quantifiers.
+
+import {ImmutableList, ImmutableMap, ImmutableSet, MapEntry} from 'zena:collections';
 
 export function fillZeros(a: FixedArray<i32>): void
   spec ensures (forall (let k in 0..a.length) (a[k] == 0))
@@ -121,3 +123,230 @@ export function brokenFillZeros(a: FixedArray<i32>): void
     i += 1;
   }
 }
+
+// --- Collection-domain quantifiers (`ImmutableList`, `Array`, `ImmutableSet`, `ImmutableMap`) ---
+
+export function immListForall(xs: ImmutableList<i32>, idx: i32): i32
+  requires (0 <= idx && idx < xs.length)
+  spec requires (forall (let x in xs) (x > 0))
+  spec ensures (result > 0)
+{
+  return xs[idx];
+}
+
+export function immListPushPreservesForall(xs: ImmutableList<i32>, v: i32): ImmutableList<i32>
+  requires (v > 0)
+  spec requires (forall (let x in xs) (x > 0))
+  spec ensures (forall (let x in result) (x > 0))
+  spec ensures (exists (let x in result) (x == v))
+{
+  return xs.push(v);
+}
+
+export function immListEmptyQuantifiers(): void
+  spec ensures (forall (let x in ImmutableList.empty<i32>()) (x > 100))
+  spec ensures (!(exists (let x in ImmutableList.empty<i32>()) (x == 0)))
+{}
+
+export function arrayIfaceForall(arr: Array<i32>, idx: i32): i32
+  requires (0 <= idx && idx < arr.length)
+  spec requires (forall (let x in arr) (x > 0))
+  spec ensures (result > 0)
+{
+  return arr[idx];
+}
+
+export function arrayIfaceExists(arr: Array<i32>, idx: i32): void
+  requires (0 <= idx && idx < arr.length && arr[idx] == 7)
+  spec ensures (exists (let x in arr) (x == 7))
+{}
+
+export function mutableArrayWritePreserves(arr: MutableArray<i32>, idx: i32): void
+  requires (0 <= idx && idx < arr.length)
+  spec requires (forall (let x in arr) (x > 0))
+  spec ensures (forall (let x in arr) (x > 0))
+{
+  arr[idx] = 10;
+}
+
+export function setForallElim(s: ImmutableSet<i32>, k: i32): i32
+  requires (s.has(k))
+  spec requires (forall (let x in s) (x > 0))
+  spec ensures (result > 0)
+{
+  return k;
+}
+
+export function setAddPreservesForall(s: ImmutableSet<i32>, v: i32): ImmutableSet<i32>
+  requires (v > 0)
+  spec requires (forall (let x in s) (x > 0))
+  spec ensures (forall (let x in result) (x > 0))
+  spec ensures (exists (let x in result) (x == v))
+{
+  return s.add(v);
+}
+
+export function setUnionPreservesForall(
+  a: ImmutableSet<i32>,
+  b: ImmutableSet<i32>,
+): ImmutableSet<i32>
+  spec requires (forall (let x in a) (x > 0))
+  spec requires (forall (let x in b) (x > 0))
+  spec ensures (forall (let x in result) (x > 0))
+{
+  return a.union(b);
+}
+
+export function setEmptyQuantifiers(s: ImmutableSet<i32>): void
+  requires (s.size == 0)
+  spec ensures (forall (let x in s) (x > 100))
+  spec ensures (!(exists (let x in s) (x == 0)))
+{}
+
+export function mapForallElim(m: ImmutableMap<i32, i32>, k: i32): i32
+  requires (m.has(k))
+  spec requires (forall (let e in m) (e.value > 0))
+  spec ensures (result > 0)
+{
+  return m[k];
+}
+
+export function mapSetPreservesForall(
+  m: ImmutableMap<i32, i32>,
+  k: i32,
+  v: i32,
+): ImmutableMap<i32, i32>
+  requires (v > 0)
+  spec requires (forall (let e in m) (e.value > 0))
+  spec ensures (forall (let e in result) (e.value > 0))
+  spec ensures (exists (let e in result) (e.key == k && e.value == v))
+{
+  return m.set(k, v);
+}
+
+export function mapKeyValueRelation(m: ImmutableMap<i32, i32>, k: i32): i32
+  requires (m.has(k))
+  spec requires (forall (let e in m) (e.value == e.key + 1))
+  spec ensures (result == k + 1)
+{
+  return m[k];
+}
+
+export function mapEmptyQuantifiers(m: ImmutableMap<i32, i32>): void
+  requires (m.size == 0)
+  spec ensures (forall (let e in m) (e.value > 0))
+  spec ensures (!(exists (let e in m) (e.key == 0)))
+{}
+
+spec function positiveEntry(e: MapEntry<i32, i32>): boolean {
+  return e.value > 0;
+}
+
+export function mapEntrySpecHelper(m: ImmutableMap<i32, i32>, k: i32): i32
+  requires (m.has(k))
+  spec requires (forall (let e in m) (positiveEntry(e)))
+  spec ensures (result > 0)
+{
+  return m[k];
+}
+
+// --- Type-domain quantifiers (`spec`-only) ---
+
+export function typeQuantifierMapSet(
+  m: ImmutableMap<i32, i32>,
+  key: i32,
+  val: i32,
+): ImmutableMap<i32, i32>
+  spec ensures (forall (let k: i32) (result.has(k) == (m.has(k) || k == key)))
+{
+  return m.set(key, val);
+}
+
+export function typeQuantifierEquivMap(m: ImmutableMap<i32, i32>): void
+  spec requires (forall (let e in m) (e.value > 0))
+  spec ensures (forall (let k: i32) (!m.has(k) || m[k] > 0))
+{}
+
+export function typeQuantifierEquivMapRev(m: ImmutableMap<i32, i32>): void
+  spec requires (forall (let k: i32) (!m.has(k) || m[k] > 0))
+  spec ensures (forall (let e in m) (e.value > 0))
+{}
+
+export function typeQuantifierExistsI32(): void
+  spec ensures (exists (let x: i32) (x == 42))
+  spec ensures (exists (let x: i32) (x > 10 && x < 20))
+{}
+
+export function typeQuantifierI64(n: i64): i64
+  spec requires (forall (let x: i64) (x != n || x > 0))
+  spec ensures (result > 0)
+  spec ensures (exists (let x: i64) (x == 100))
+{
+  return n;
+}
+
+export function typeQuantifierBool(): void
+  spec ensures (forall (let b: boolean) (b || !b))
+  spec ensures (exists (let b: boolean) (!b))
+{}
+
+export function typeQuantifierU8(): void
+  spec ensures (forall (let b: u8) (b >= 0 && b <= 255))
+{}
+
+export function typeQuantifierLoopInvariant(a: FixedArray<i32>): void
+  spec ensures (forall (let k: i32) (!(0 <= k && k < a.length) || a[k] == 0))
+{
+  var i = 0;
+  while (i < a.length)
+    invariant (0 <= i && i <= a.length)
+    spec invariant (forall (let k: i32) (!(0 <= k && k < i) || a[k] == 0))
+  {
+    a[i] = 0;
+    i += 1;
+  }
+}
+
+// --- Negative cases for collection & type-domain quantifiers ---
+
+export function brokenImmListForall(xs: ImmutableList<i32>): ImmutableList<i32>
+  spec requires (forall (let x in xs) (x > 0))
+  spec ensures (forall (let x in result) (x > 0))
+{
+  return xs.push(-1);
+}
+
+export function brokenArrayIfaceAlias(fa: FixedArray<i32>, arr: Array<i32>): i32
+  requires (fa.length > 0 && arr.length > 0)
+  requires (arr[0] > 0)
+  spec ensures (result > 0)
+{
+  fa[0] = -1;
+  return arr[0];
+}
+
+export function brokenSetForall(s: ImmutableSet<i32>): ImmutableSet<i32>
+  spec requires (forall (let x in s) (x > 0))
+  spec ensures (forall (let x in result) (x > 0))
+{
+  return s.add(-1);
+}
+
+export function brokenMapForall(m: ImmutableMap<i32, i32>, k: i32): ImmutableMap<i32, i32>
+  spec requires (forall (let e in m) (e.value > 0))
+  spec ensures (forall (let e in result) (e.value > 0))
+{
+  return m.set(k, -1);
+}
+
+export function brokenTypeForallI32(): void
+  spec ensures (forall (let k: i32) (k >= 0))
+{}
+
+export function brokenTypeForallBool(): void
+  spec ensures (forall (let b: boolean) (b))
+{}
+
+export function brokenTypeForallI64(): void
+  spec ensures (forall (let k: i64) (k != 0))
+{}

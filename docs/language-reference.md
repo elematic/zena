@@ -2994,12 +2994,13 @@ Inside `spec` code:
 - Runtime code cannot call `spec` functions/methods or read `spec`
   variables.
 
-#### Bounded quantifiers: `forall` and `exists`
+#### Quantifiers: `forall` and `exists`
 
 Inside contract clauses and `spec` code, `forall` and `exists` express
-bounded universal and existential conditions over a bounded `i32` range
-(`lo..hi`), an array (`FixedArray<T>`, `ImmutableArray<T>`, `Array<T>`),
-or an `Iterable<T>`:
+universal and existential conditions over a bounded `i32` range (`lo..hi`),
+an array (`FixedArray<T>`, `ImmutableArray<T>`, `GrowableArray<T>`,
+`Array<T>`, `MutableArray<T>`), an immutable collection (`ImmutableList<T>`,
+`ImmutableSet<T>`, `ImmutableMap<K, V>`), or any `Iterable<T>`:
 
 ```zena
 function arrayMax(a: FixedArray<i32>): i32
@@ -3023,9 +3024,22 @@ function arrayMax(a: FixedArray<i32>): i32
 }
 ```
 
+Inside `spec` clauses and `spec` code, `forall` and `exists` may also
+quantify over all values of a type with `forall (let x: T) (body)` and
+`exists (let x: T) (body)`:
+
+```zena
+function insertEntry(m: ImmutableMap<i32, i32>, key: i32, val: i32): ImmutableMap<i32, i32>
+  spec ensures (forall (let k: i32) (result.has(k) == (m.has(k) || k == key)))
+{
+  return m.set(key, val);
+}
+```
+
 Quantifiers may be nested arbitrarily, and `forall` / `exists` remain
 contextual keywords (usable as ordinary identifiers elsewhere). Unbounded
-ranges (`0..`, `..n`, `..`) are rejected. In unmarked and `debug` clauses,
+ranges (`0..`, `..n`, `..`) are rejected, and type-domain quantifiers are
+rejected outside `spec` contexts. In unmarked and `debug` clauses, bounded
 quantifiers execute as short-circuiting loops at run time.
 
 #### Intermediate assertions: `assert`
