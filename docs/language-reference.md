@@ -2926,10 +2926,13 @@ Recursive pure functions unfolded inside contract clauses, and recursive
 #### Proof-only functions, methods, and statements: `spec`
 
 `spec` can also mark functions (`spec function`, `export spec function`),
-class and interface methods (`spec helper(): boolean`), and statements
-(`spec { ... }`, `spec let`, `spec var`, `spec call(...);`). Everything
-marked `spec` is type-checked and verified at compile time and erased from
-run-time WebAssembly output.
+class and interface methods (`spec helper(): boolean`), class and interface
+model/ghost fields (`spec contents = ImmutableList.of(this.#buf, this.#len);`,
+`spec var entries = ImmutableMap.empty<K, V>();`, `spec [Sym]: ImmutableList<T>;`),
+and statements (`spec { ... }`, `spec let`, `spec var`, `spec call(...);`).
+Everything marked `spec` is type-checked and verified at compile time and erased
+from run-time WebAssembly output (zero struct bytes, zero vtable slots, and zero
+runtime instructions).
 
 ```zena
 spec function boundedLemma(a: FixedArray<i32>, n: i32): void

@@ -1,0 +1,269 @@
+import { ImmutableList, ImmutableMap, ImmutableSet } from 'zena:collections';
+
+// 1. Derived `spec` model field backed by `ImmutableList.of`.
+export final class BoundedList<T> {
+  var #buffer: FixedArray<T>;
+  var #length: i32 = 0;
+
+  spec contents = ImmutableList.of(this.#buffer, this.#length);
+
+  invariant (this.#length >= 0 && this.#length <= this.#buffer.length);
+
+  new(cap: i32, zero: T)
+    requires (cap >= 0)
+    spec ensures (this.contents == ImmutableList.empty<T>())
+    : #buffer = new FixedArray<T>(cap, zero);
+
+  readonly size(): i32
+    spec ensures (result == this.contents.length)
+  {
+    return this.#length;
+  }
+
+  capacity: i32 {
+    get {
+      return this.#buffer.length;
+    }
+  }
+
+  readonly operator [](index: i32): T
+    spec requires (index >= 0 && index < this.contents.length)
+    spec ensures (result === this.contents[index])
+  {
+    return this.#buffer[index];
+  }
+
+  set(index: i32, value: T): void
+    spec requires (index >= 0 && index < this.contents.length)
+    spec ensures (this.contents == old(this.contents).set(index, value))
+  {
+    this.#buffer[index] = value;
+  }
+
+  push(value: T): void
+    requires (this.#length < this.#buffer.length)
+    spec ensures (this.contents == old(this.contents).push(value))
+  {
+    this.#buffer[this.#length] = value;
+    this.#length = this.#length + 1;
+  }
+
+  pop(): T
+    spec requires (this.contents.length > 0)
+    spec ensures (this.contents == old(this.contents).pop())
+    spec ensures (result === old(this.contents)[old(this.contents).length - 1])
+  {
+    this.#length = this.#length - 1;
+    return this.#buffer[this.#length];
+  }
+}
+
+export function useBoundedList(items: BoundedList<i32>): i32
+  requires (items.capacity - items.size() >= 2)
+  spec ensures (result == 9)
+  spec ensures (items.contents == old(items.contents).push(4).push(9))
+{
+  items.push(4);
+  items.push(9);
+  return items[items.size() - 1];
+}
+
+// 2. Mutable `spec var` ghost field backed by `ImmutableMap`.
+export final class KeyValueModel {
+  spec var entries = ImmutableMap.empty<i32, i32>();
+
+  new()
+    spec ensures (this.entries == ImmutableMap.empty<i32, i32>())
+  {}
+
+  put(k: i32, v: i32): void
+    spec ensures (this.entries == old(this.entries).set(k, v))
+  {
+    spec {
+      this.entries = this.entries.set(k, v);
+    }
+  }
+
+  delete(k: i32): void
+    spec ensures (this.entries == old(this.entries).remove(k))
+  {
+    spec {
+      this.entries = this.entries.remove(k);
+    }
+  }
+}
+
+export function useTwoStores(a: KeyValueModel, b: KeyValueModel): void
+  requires (a !== b)
+  spec requires (!b.entries.has(1))
+  spec ensures (a.entries.has(2) && a.entries[2] == 20)
+  spec ensures (!a.entries.has(1))
+  spec ensures (!b.entries.has(1))
+{
+  a.put(1, 10);
+  a.put(2, 20);
+  spec {
+    if (let (true, v) = a.entries.get(1)) {
+      assert (v == 10);
+    } else {
+      assert (false);
+    }
+  }
+  a.delete(1);
+}
+
+// 3. Mutable `spec var` ghost field backed by `ImmutableSet`.
+export final class IntSetModel {
+  spec var items = ImmutableSet.empty<i32>();
+
+  new()
+    spec ensures (this.items == ImmutableSet.empty<i32>())
+  {}
+
+  add(x: i32): void
+    spec ensures (this.items == old(this.items).add(x))
+  {
+    spec {
+      this.items = this.items.add(x);
+    }
+  }
+
+  remove(x: i32): void
+    spec ensures (this.items == old(this.items).remove(x))
+  {
+    spec {
+      this.items = this.items.remove(x);
+    }
+  }
+}
+
+export function useIntSet(s: IntSetModel): void
+  spec ensures (s.items.has(5) && !s.items.has(3))
+{
+  s.add(3);
+  s.add(5);
+  s.remove(3);
+}
+
+// 4. Interface `spec` model field: concrete implementation + abstract caller.
+export interface IntStack {
+  static symbol contents;
+  spec [IntStack.contents]: ImmutableList<i32>;
+
+  push(x: i32): void
+    spec requires (this.[IntStack.contents].length < 2147483647)
+    spec ensures (this.[IntStack.contents] == old(this.[IntStack.contents]).push(x));
+
+  readonly peek(): i32
+    spec requires (this.[IntStack.contents].length > 0)
+    spec ensures (result == this.[IntStack.contents][this.[IntStack.contents].length - 1]);
+}
+
+export final class ArrayIntStack implements IntStack {
+  var #buf: FixedArray<i32>;
+  var #len: i32 = 0;
+
+  spec [IntStack.contents] = ImmutableList.of(this.#buf, this.#len);
+
+  invariant (this.#len >= 0 && this.#len <= this.#buf.length);
+
+  new(cap: i32)
+    requires (cap >= 0)
+    : #buf = new FixedArray<i32>(cap, 0);
+
+  push(x: i32): void {
+    if (this.#len == this.#buf.length) {
+      let newCap = if (this.#buf.length == 0) {
+        4
+      } else if (this.#buf.length < 1073741824) {
+        this.#buf.length * 2
+      } else {
+        this.#buf.length + 1
+      };
+      spec let orig = this.[IntStack.contents];
+      let next = new FixedArray<i32>(newCap, 0);
+      var i = 0;
+      while (i < this.#len)
+        invariant (i >= 0 && i <= this.#len)
+        spec invariant (forall (let k in 0..i) (next[k] == orig[k]))
+        spec invariant (forall (let k in 0..this.#len) (this.#buf[k] == orig[k]))
+      {
+        next[i] = this.#buf[i];
+        i = i + 1;
+      }
+      this.#buf = next;
+    }
+    this.#buf[this.#len] = x;
+    this.#len = this.#len + 1;
+  }
+
+  readonly peek(): i32 {
+    return this.#buf[this.#len - 1];
+  }
+}
+
+export function useAbstractStack(s: IntStack): i32
+  spec requires (s.[IntStack.contents].length < 2147483647)
+  spec ensures (result == 42)
+{
+  s.push(42);
+  return s.peek();
+}
+
+// 5. Algebraic properties & quantifiers over immutable collections.
+export spec function listSliceAndConcat(xs: ImmutableList<i32>): boolean
+  requires (xs.length >= 2)
+  ensures (result)
+{
+  let head = xs.slice(0, 1);
+  let tail = xs.slice(1, xs.length);
+  return head.concat(tail) == xs;
+}
+
+export spec function mapOrderIndependent(): boolean
+  ensures (result)
+{
+  let a = ImmutableMap.empty<i32, i32>().set(1, 10).set(2, 20);
+  let b = ImmutableMap.empty<i32, i32>().set(2, 20).set(1, 10);
+  return a == b && a.size == 2;
+}
+
+export spec function setAlgebra(a: ImmutableSet<i32>, b: ImmutableSet<i32>): boolean
+  ensures (result)
+{
+  let u1 = a.union(b);
+  let u2 = b.union(a);
+  let inter = a.intersect(b);
+  let diff = a.difference(b);
+  return u1 == u2 && inter.isSubsetOf(a) && diff.isSubsetOf(a) && a.isSubsetOf(u1);
+}
+
+export spec function forallPreservedByPush(xs: ImmutableList<i32>, x: i32): boolean
+  requires (x >= 0)
+  requires (forall (let i in 0..xs.length) (xs[i] >= 0))
+  ensures (result)
+{
+  let ys = xs.push(x);
+  return forall (let i in 0..ys.length) (ys[i] >= 0);
+}
+
+// 6. Negative cases (must NOT be proved).
+export spec function brokenListPush(xs: ImmutableList<i32>): boolean
+  ensures (result)
+{
+  let ys = xs.push(1);
+  return ys[ys.length - 1] == 2;
+}
+
+export spec function brokenMapRemove(m: ImmutableMap<i32, i32>): boolean
+  ensures (result)
+{
+  let m2 = m.set(1, 10).remove(1);
+  return m2.has(1);
+}
+
+export spec function brokenSetSubset(a: ImmutableSet<i32>, b: ImmutableSet<i32>): boolean
+  ensures (result)
+{
+  return a.union(b).isSubsetOf(a);
+}

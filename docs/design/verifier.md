@@ -1663,23 +1663,26 @@ final class GrowableArray<T> {
   var #length = 0;
 
   /** The elements, first to last. */
-  model contents: Sequence<T> = Sequence.of(this.#buffer, this.#length);
+  spec contents = ImmutableList.of(this.#buffer, this.#length);
 
   push(value: T): void
     spec ensures (this.contents == old(this.contents).push(value))
   { … }
 
-  operator [](index: i32): T
+  readonly operator [](index: i32): T
     requires (0 <= index && index < this.length)
-    spec ensures (result == this.contents[index])
+    spec ensures (result === this.contents[index])
   { … }
 }
 ```
 
-`Sequence<T>` is a value for proofs: a length and an element at each
-index below it. `s.push(v)`, `s.set(i, v)` and `s[i]` make and read
-sequences and change nothing, as arithmetic does on numbers. No
-program can hold one.
+`ImmutableList<T>`, `ImmutableMap<K, V>`, and `ImmutableSet<T>` (in
+`zena:collections`) are ordinary run-time immutable value collections with
+extensional `operator ==` and pure update methods (`push`, `pop`, `set`,
+`slice`, `concat`, `has`, `get`, `remove`, `add`, `union`, `intersect`,
+`difference`, `isSubsetOf`). Because they are real collection types rather
+than proof-only duplicates, the same types work both in run-time code and
+in `spec` clauses and model fields.
 
 A caller then proves things about an array from its clauses alone:
 
@@ -1690,23 +1693,22 @@ spec assert (items[items.length - 1] == 9);
 ```
 
 **Two ways to give a model field its value.** A class picks one for
-each model field.
+each `spec` model field.
 
-- **By a definition**, as above: the field is an expression over the
-  class's real fields. Nothing has to be kept up to date, and the
-  field cannot disagree with the object. `push`'s body is then proved
-  against its clause by reading the definition: after the body, the
-  first `#length` elements of `#buffer` are the old ones and then
-  `value`.
-- **By assignment**: the field is declared with no definition, and
-  proof-only statements in the methods assign it
-  (`static this.text = this.text.concat(added);`). This suits a class
-  whose storage is too irregular to describe in one expression. What
-  ties the field to the real fields is then a condition the class
-  holds between its methods (a class invariant over state that
-  changes, [Open questions](#open-questions)), and until that is proved, the
-  clauses say what the class is meant to do without a proof that it
-  does.
+- **Derived (`spec name = expr;` or `spec name: T = expr;`)**: the field
+  is a pure expression over the class's fields, evaluated on demand
+  against the current heap (and against the entry heap inside `old(...)`).
+  Nothing has to be kept up to date, and the field cannot disagree with
+  the object. `push`'s body is proved against its clause by evaluating the
+  definition: after the body, the first `#length` elements of `#buffer`
+  are the old ones followed by `value`.
+- **Mutable ghost (`spec var name = init;` or `spec var name: T = init;`)**:
+  the field is initialized at construction and updated inside `spec { ... }`
+  statements (`spec { this.entries = this.entries.set(k, v); }`). This
+  suits a class whose storage is too irregular to describe in one
+  expression; the verifier tracks it per object in the heap just like a
+  mutable field, while runtime codegen erases it completely (zero bytes in
+  Wasm structs and zero runtime instructions).
 
 **A model field is the class's choice, and a class can have several.**
 Nothing is called `contents` or `view` by rule, and a model field is
@@ -1714,24 +1716,24 @@ not one per collection inside the object. `StringBuilder` is the
 example: one target keeps a list of chunks and another a host string,
 and in both the model is one field, the text appended so far. The
 chunks are how it is stored, and no clause of `append` or `toString`
-mentions them. A map might have one model field that is a set of keys
-and one that gives each key's value. A list of lists has its own
-sequence, whose elements are lists with sequences of their own:
-`outer.contents[i].contents`.
+mentions them. A map might have one model field of type
+`ImmutableMap<K, V>`, or separate fields for keys and values. A list of
+lists has its own `ImmutableList`, whose elements have model fields of
+their own: `outer.contents[i].contents`.
 
-**Names.** A model field declared in a class is named like any member
-of the class, and its author picks a name that is free there. The
+**Names.** A `spec` model field declared in a class is named like any
+member of the class, and its author picks a name that is free there. The
 case where a name could collide is a model field that an interface
 declares, since every class that implements the interface gets the
 member, and may already have a real one of that name. `contents`,
 `view` and `text` are all names a class might use. So an interface
-declares its model field under a symbol, which is what symbols are
-for:
+declares its model field under a symbol (or a regular name), which is
+what symbols are for:
 
 ```zena
 interface MutableArray<T> {
   static symbol contents;
-  model [MutableArray.contents]: Sequence<T>;
+  spec [MutableArray.contents]: ImmutableList<T>;
 
   operator []=(index: i32, value: T): void
     spec ensures (
@@ -1744,41 +1746,46 @@ interface MutableArray<T> {
 A call through the interface is known by the interface's clauses
 ([Overrides](#overrides)), so the interface is where the shared model
 has to be declared for generic code to reason about any array. A class
-says what the symbol's field is for it, by a definition or by
-assignment, as it does for a model field of its own.
+says what the symbol's field is for it, by a derived definition or a
+`spec var` field, as it does for a model field of its own. When checking
+an implementing class method against inherited interface clauses, the
+verifier dispatches `this.[Sym]` to the class's concrete `spec` field;
+when verifying an abstract caller against the interface, `v.[Sym]` is
+modeled as a per-object field slot preserved across `readonly` calls and
+updated via the interface method's `ensures` clauses on mutating calls.
 
-**What the solver does with a sequence.** A sequence is a map from
-index to element and a length, both of which the solver has. Reading
-an element, taking the length, and replacing, adding or removing one
-element are operations on those. Two sequences are equal when their
-lengths are and their elements are at every index below the length,
-which is a statement about every index. The solver handles it without
-searching for patterns: to prove two sequences equal it takes one
-unknown index and proves the elements equal there, and to use a known
-equality it applies it at each index the question reads. Both are
-fixed by the question, so a proof does not change with unrelated
-edits. Joining two sequences, reversing one, or saying one is a
-reordering of another are beyond that, and are conditions of the
-second kind ([Two kinds of condition](#two-kinds-of-condition)).
+**What the solver does with immutable collections.**
+
+- **`ImmutableList<T>`**: length in the shared lengths array (`>= 0`) and
+  elements in a dedicated array keyed by `(ref, index)`. `empty`, `of`,
+  `length`, `[]`, `set`, `push`, `pop`, `slice`, and `concat` emit direct
+  element/length facts plus copy axioms instantiated over the candidate
+  index pool; extensional `==` uses a Skolem witness index and
+  candidate-index instantiation.
+- **`ImmutableMap<K, V>`**: size (`>= 0`), membership (`(ref, key) -> bv1`),
+  and values (`(ref, key) -> val`) for 32-bit keys (`i32`, `u32`, `boolean`,
+  `String`, and references). `empty`, `size`, `has`, `get`, `[]`, `set`,
+  `remove`, and extensional `==` instantiate frame and extensionality
+  axioms over the candidate key pool (shared with quantifier indices when
+  quantifiers are present).
+- **`ImmutableSet<T>`**: size (`>= 0`) and membership (`(ref, elem) -> bv1`)
+  for 32-bit elements. `empty`, `size`, `has`/`[]`, `add`, `remove`,
+  `union`, `intersect`, `difference`, `isSubsetOf`, and extensional `==`
+  use Skolem witnesses and candidate-element instantiation.
 
 **What has to hold for the model to be the class's own.** `a.push(x)`
-must not change `b.contents` for another array `b`. With a model
-defined over `#buffer`, that is true only if no two arrays share a
-buffer, and nothing outside the array writes to its buffer. The same
-question arises for any class that keeps its state in another object.
-The verifier needs it as a fact: the object a private field holds is
-reached through that field alone. A field whose value is only ever a
-new object or one handed over for good has that property, which is
+must not change `b.contents` for another array `b`. With a `spec var`
+ghost field, per-receiver write bounds already preserve `b`'s field when
+`a !== b`. With a derived model defined over `#buffer`, that is true only
+if no two arrays share a buffer, and nothing outside the array writes to
+its buffer. The same question arises for any class that keeps its state in
+another object. The verifier needs it as a fact: the object a private field
+holds is reached through that field alone. A field whose value is only
+ever a new object or one handed over for good has that property, which is
 what an `Own` of an ordinary class says
 ([Open questions](#open-questions), "What an `Own` says"). This part
-is not designed, and it decides how useful a collection's clauses are
+is not designed, and it decides how useful a derived model's clauses are
 to a caller that holds two collections.
-
-Not settled: the keyword (`model` here; `static` already means a
-member of the class itself, not of its objects), what `Sequence` and
-the set and map values beside it offer, and whether a class may read
-its own model field in an unmarked clause when the field has a
-definition that can run.
 
 ### Termination
 

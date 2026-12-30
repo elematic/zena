@@ -39,6 +39,7 @@ import {
   OpenRefCellGet,
   OpenRefCellNew,
   OpenRefCellSet,
+  OpenRefClass,
   OpenRefClosureCall,
   OpenRefClosureCtxGet,
   OpenRefClosureNew,
@@ -126,6 +127,7 @@ import {
   BooleanType,
   ClassType,
   EnumType,
+  FieldInfo,
   FunctionType,
   I16Type,
   I32Type,
@@ -160,11 +162,61 @@ export let REFERENCE_WIDTH: Width = 32;
 export final class OpenFieldSlot {
   key: String;
   name: String;
-  ownerClass: ClassType;
+  ownerClass: ClassType | null;
   isMutable: boolean;
   type: Type;
 
   new(this.key, this.name, this.ownerClass, this.isMutable, this.type);
+}
+
+/** Recognized SMT-modeled operation on `ImmutableList`, `ImmutableMap`, or `ImmutableSet`. */
+export enum OpenCollectionOpKind {
+  ListEmpty,
+  ListOf,
+  ListLength,
+  ListGet,
+  ListSet,
+  ListPush,
+  ListPop,
+  ListSlice,
+  ListConcat,
+  ListEq,
+  MapEmpty,
+  MapSize,
+  MapHas,
+  MapGet,
+  MapIndex,
+  MapSet,
+  MapRemove,
+  MapEq,
+  SetEmpty,
+  SetSize,
+  SetHas,
+  SetAdd,
+  SetRemove,
+  SetUnion,
+  SetIntersect,
+  SetDifference,
+  SetIsSubsetOf,
+  SetEq,
+}
+
+export final class OpenCollectionOp {
+  kind: OpenCollectionOpKind;
+  classType: ClassType;
+  arg0: i32;
+  arg1: i32;
+  arg2: i32;
+  negated: boolean;
+
+  new(
+    this.kind,
+    this.classType,
+    this.arg0 = -1,
+    this.arg1 = -1,
+    this.arg2 = -1,
+    this.negated = false,
+  );
 }
 
 /** Semantic module-global or static-field slot. */
@@ -634,8 +686,32 @@ export function openArrayKeyFromType(at: ArrayType): OpenArrayKey {
 }
 
 export function openArrayKeyOfValue(body: OpenBody, value: i32): OpenArrayKey | null {
-  let at = openArrayTypeOf(body, value);
-  return if (at != null) openArrayKeyFromType(at) else null;
+  var cur = value;
+  var depth = 0;
+  while (cur >= 0 && cur < body.instCount() && depth < 8) {
+    let at = openArrayTypeOf(body, cur);
+    if (at != null) {
+      return openArrayKeyFromType(at);
+    }
+    let op = body.op(cur);
+    if (op == IrOp.iface_pack || op == IrOp.ref_as_non_null ||
+        op == IrOp.ref_cast || op == IrOp.open_type_cast) {
+      cur = body.a[cur];
+      depth += 1;
+      continue;
+    }
+    if (op == IrOp.call) {
+      let ref = openRefAt(body, cur);
+      if ((ref is OpenRefIfacePack || ref is OpenRefIfaceRepack || ref is OpenRefGenericAs) &&
+          body.extra[body.a[cur]] >= 1) {
+        cur = body.extra[body.a[cur] + 1];
+        depth += 1;
+        continue;
+      }
+    }
+    break;
+  }
+  return null;
 }
 
 export function openFieldSlotOf(ct: ClassType, rawKey: String): OpenFieldSlot | null {
@@ -667,7 +743,7 @@ export function isDirectOpenField(
 ): boolean {
   let canon = ct.canonical();
   let info = lookupFieldInfo(canon, key);
-  if (info == null) {
+  if (info == null || info.isDerivedSpec) {
     return false;
   }
   let isPrivate = isPrivateMemberName(key);
@@ -721,6 +797,347 @@ export function openFieldReadAt(
     }
   }
   return (null, -1, null);
+}
+
+/** Unwraps interface packing around `value` to find its underlying concrete `ClassType`, if known. */
+export function concreteClassOfValue(body: OpenBody, value: i32): ClassType | null {
+  var cur = value;
+  var depth = 0;
+  while (cur >= 0 && cur < body.instCount() && depth < 8) {
+    let ot = body.resultType(cur);
+    if (ot is OpenSemantic) {
+      let u = unwrapAllAliases(ot.type);
+      if (u is ClassType) {
+        return u;
+      }
+    }
+    let op = body.op(cur);
+    if (op == IrOp.iface_pack) {
+      cur = body.a[cur];
+      depth += 1;
+      continue;
+    }
+    if (op == IrOp.call) {
+      let ref = openRefAt(body, cur);
+      if ((ref is OpenRefIfacePack || ref is OpenRefIfaceRepack) && body.extra[body.a[cur]] >= 1) {
+        cur = body.extra[body.a[cur] + 1];
+        depth += 1;
+        continue;
+      }
+    }
+    break;
+  }
+  return null;
+}
+
+function lookupInterfaceSpecField(
+  it: InterfaceType,
+  propName: String,
+): inline (InterfaceType | null, FieldInfo | null) {
+  let queue = new GrowableArray<InterfaceType>();
+  queue.push(it);
+  var qi = 0;
+  while (qi < queue.length && qi < 64) {
+    let cur = queue[qi];
+    qi += 1;
+    let canon = cur.genericSource ?? cur;
+    if (let (true, m) = canon.members.get(propName)) {
+      if (m is FieldInfo && m.isSpec) {
+        return (canon, m);
+      }
+    }
+    for (let ext in canon.extendsList) {
+      queue.push(ext);
+    }
+  }
+  return (null, null);
+}
+
+function openInterfaceSpecFieldSlot(
+  declIface: InterfaceType,
+  propName: String,
+  fi: FieldInfo,
+) {
+  let key = `iface-spec:${declIface.sourcePath}::${declIface.name}#${declIface.symbolId}::${propName}`;
+  return new OpenFieldSlot(key, propName, null, true, fi.type);
+}
+
+/**
+ * Recognizes a read of a derived `spec` model field (`spec name = expr;`),
+ * returning `(ownerClass, fieldKey, receiverInst)` or `(null, '', -1)`.
+ */
+export function openDerivedSpecFieldAt(
+  body: OpenBody,
+  inst: i32,
+): inline (ClassType | null, String, i32) {
+  let op = body.op(inst);
+  if (op == IrOp.open_member_get) {
+    let ref = openRefAt(body, inst);
+    if (ref is OpenRefMember && ref.classType != null) {
+      let ct = ref.classType as ClassType;
+      let fi = lookupFieldInfo(ct, ref.key);
+      if (fi != null && fi.isDerivedSpec) {
+        return (ct, ref.key, body.a[inst]);
+      }
+    }
+    return (null, '', -1);
+  }
+  if (op == IrOp.call) {
+    let ref = openRefAt(body, inst);
+    if (ref is OpenRefSuperMember && !ref.isWrite) {
+      let s = body.a[inst];
+      if (body.extra[s] >= 1) {
+        let fi = lookupFieldInfo(ref.superClass, ref.key);
+        if (fi != null && fi.isDerivedSpec) {
+          return (ref.superClass, ref.key, body.extra[s + 1]);
+        }
+      }
+    } else if (ref is OpenRefInterfaceMethod && ref.key.startsWith('get#')) {
+      let s = body.a[inst];
+      if (body.extra[s] >= 1) {
+        let propName = ref.key.sliceBytes(4, ref.key.length);
+        let (_, ifi) = lookupInterfaceSpecField(ref.interfaceType, propName);
+        if (ifi != null) {
+          let recv = body.extra[s + 1];
+          let ct = concreteClassOfValue(body, recv);
+          if (ct != null) {
+            let fi = lookupFieldInfo(ct, propName);
+            if (fi != null && fi.isDerivedSpec) {
+              return (ct, propName, recv);
+            }
+          }
+        }
+      }
+    }
+  }
+  return (null, '', -1);
+}
+
+/**
+ * Recognizes a read of a non-derived interface `spec` model field (`OpenRefInterfaceMethod`
+ * with `get#...`), returning either the concrete class field slot (when receiver has a known
+ * class) or an abstract interface field slot.
+ */
+export function openInterfaceSpecFieldAt(
+  body: OpenBody,
+  inst: i32,
+): inline (OpenFieldSlot | null, i32, ClassType | null) {
+  if (body.op(inst) != IrOp.call) {
+    return (null, -1, null);
+  }
+  let ref = openRefAt(body, inst);
+  if (!(ref is OpenRefInterfaceMethod) || !ref.key.startsWith('get#')) {
+    return (null, -1, null);
+  }
+  let s = body.a[inst];
+  if (body.extra[s] < 1) {
+    return (null, -1, null);
+  }
+  let propName = ref.key.sliceBytes(4, ref.key.length);
+  let (declIface, ifi) = lookupInterfaceSpecField(ref.interfaceType, propName);
+  if (declIface == null || ifi == null) {
+    return (null, -1, null);
+  }
+  let recv = body.extra[s + 1];
+  let ct = concreteClassOfValue(body, recv);
+  if (ct != null) {
+    let fi = lookupFieldInfo(ct, propName);
+    if (fi != null && fi.isDerivedSpec) {
+      return (null, -1, null);
+    }
+    let slot = openFieldSlotOf(ct, propName);
+    if (slot != null) {
+      return (slot, recv, ct.canonical());
+    }
+  }
+  return (openInterfaceSpecFieldSlot(declIface, propName, ifi), recv, null);
+}
+
+export function isImmutableListClass(ct: ClassType): boolean {
+  let canon = ct.canonical();
+  return isWellKnown(WellKnown.ImmutableListClass, canon.name, canon.sourcePath);
+}
+
+export function isImmutableMapClass(ct: ClassType): boolean {
+  let canon = ct.canonical();
+  return isWellKnown(WellKnown.ImmutableMapClass, canon.name, canon.sourcePath);
+}
+
+export function isImmutableSetClass(ct: ClassType): boolean {
+  let canon = ct.canonical();
+  return isWellKnown(WellKnown.ImmutableSetClass, canon.name, canon.sourcePath);
+}
+
+/** Recognizes an SMT-modeled operation on `ImmutableList`, `ImmutableMap`, or `ImmutableSet`. */
+export function openCollectionOpAt(body: OpenBody, inst: i32): OpenCollectionOp | null {
+  let op = body.op(inst);
+  if (op == IrOp.open_eq) {
+    let ref = openRefAt(body, inst);
+    if (ref is OpenRefClass) {
+      let ct = ref.classType;
+      let s = body.a[inst];
+      if (isImmutableListClass(ct)) {
+        return new OpenCollectionOp(OpenCollectionOpKind.ListEq, ct, body.extra[s], body.extra[s + 1]);
+      }
+      if (isImmutableMapClass(ct)) {
+        return new OpenCollectionOp(OpenCollectionOpKind.MapEq, ct, body.extra[s], body.extra[s + 1]);
+      }
+      if (isImmutableSetClass(ct)) {
+        return new OpenCollectionOp(OpenCollectionOpKind.SetEq, ct, body.extra[s], body.extra[s + 1]);
+      }
+    }
+    return null;
+  }
+  if (op == IrOp.open_member_get) {
+    let ref = openRefAt(body, inst);
+    if (ref is OpenRefMember && ref.classType != null) {
+      let ct = ref.classType as ClassType;
+      if (isImmutableListClass(ct) && ref.key == 'length') {
+        return new OpenCollectionOp(OpenCollectionOpKind.ListLength, ct, body.a[inst]);
+      }
+      if (isImmutableMapClass(ct) && ref.key == 'size') {
+        return new OpenCollectionOp(OpenCollectionOpKind.MapSize, ct, body.a[inst]);
+      }
+      if (isImmutableSetClass(ct) && ref.key == 'size') {
+        return new OpenCollectionOp(OpenCollectionOpKind.SetSize, ct, body.a[inst]);
+      }
+    }
+    return null;
+  }
+  if (op == IrOp.call) {
+    let ref = openRefAt(body, inst);
+    if (ref is OpenRefStaticMethod) {
+      let ct = ref.classType;
+      let s = body.a[inst];
+      let argc = body.extra[s];
+      if (isImmutableListClass(ct)) {
+        if (ref.key == 'empty' && argc == 0) {
+          return new OpenCollectionOp(OpenCollectionOpKind.ListEmpty, ct);
+        }
+        if (ref.key == 'of' && argc == 2) {
+          return new OpenCollectionOp(
+            OpenCollectionOpKind.ListOf, ct, body.extra[s + 1], body.extra[s + 2],
+          );
+        }
+      } else if (isImmutableMapClass(ct)) {
+        if (ref.key == 'empty' && argc == 0) {
+          return new OpenCollectionOp(OpenCollectionOpKind.MapEmpty, ct);
+        }
+      } else if (isImmutableSetClass(ct)) {
+        if (ref.key == 'empty' && argc == 0) {
+          return new OpenCollectionOp(OpenCollectionOpKind.SetEmpty, ct);
+        }
+      }
+    } else if (ref is OpenRefGenericEq && !ref.isIdentity) {
+      let s = body.a[inst];
+      if (body.extra[s] >= 2) {
+        let lt = unwrapAllAliases(ref.leftType);
+        let rt = unwrapAllAliases(ref.rightType);
+        if (lt is ClassType && rt is ClassType) {
+          let a0 = body.extra[s + 1];
+          let a1 = body.extra[s + 2];
+          if (isImmutableListClass(lt) && isImmutableListClass(rt)) {
+            return new OpenCollectionOp(OpenCollectionOpKind.ListEq, lt, a0, a1, -1, ref.negated);
+          }
+          if (isImmutableMapClass(lt) && isImmutableMapClass(rt)) {
+            return new OpenCollectionOp(OpenCollectionOpKind.MapEq, lt, a0, a1, -1, ref.negated);
+          }
+          if (isImmutableSetClass(lt) && isImmutableSetClass(rt)) {
+            return new OpenCollectionOp(OpenCollectionOpKind.SetEq, lt, a0, a1, -1, ref.negated);
+          }
+        }
+      }
+    }
+    return null;
+  }
+  if (op == IrOp.open_method_call) {
+    let ref = openRefAt(body, inst);
+    if (ref is OpenRefMethod && ref.classType != null) {
+      let ct = ref.classType as ClassType;
+      let s = body.a[inst];
+      let argc = body.extra[s];
+      let a0 = if (argc >= 1) body.extra[s + 1] else -1;
+      let a1 = if (argc >= 2) body.extra[s + 2] else -1;
+      let a2 = if (argc >= 3) body.extra[s + 3] else -1;
+      if (isImmutableListClass(ct)) {
+        if (ref.key == 'length' && argc == 1) {
+          return new OpenCollectionOp(OpenCollectionOpKind.ListLength, ct, a0);
+        }
+        if (ref.key == '[]' && argc == 2 && openIntegerWidth(body.resultType(a1)) > 0) {
+          return new OpenCollectionOp(OpenCollectionOpKind.ListGet, ct, a0, a1);
+        }
+        if (ref.key == 'set' && argc == 3) {
+          return new OpenCollectionOp(OpenCollectionOpKind.ListSet, ct, a0, a1, a2);
+        }
+        if (ref.key == 'push' && argc == 2) {
+          return new OpenCollectionOp(OpenCollectionOpKind.ListPush, ct, a0, a1);
+        }
+        if (ref.key == 'pop' && argc == 1) {
+          return new OpenCollectionOp(OpenCollectionOpKind.ListPop, ct, a0);
+        }
+        if (ref.key == 'slice' && argc == 3) {
+          return new OpenCollectionOp(OpenCollectionOpKind.ListSlice, ct, a0, a1, a2);
+        }
+        if (ref.key == 'concat' && argc == 2) {
+          return new OpenCollectionOp(OpenCollectionOpKind.ListConcat, ct, a0, a1);
+        }
+        if (ref.key == '==' && argc == 2) {
+          return new OpenCollectionOp(OpenCollectionOpKind.ListEq, ct, a0, a1);
+        }
+      } else if (isImmutableMapClass(ct)) {
+        if (ref.key == 'size' && argc == 1) {
+          return new OpenCollectionOp(OpenCollectionOpKind.MapSize, ct, a0);
+        }
+        if (ref.key == 'has' && argc == 2) {
+          return new OpenCollectionOp(OpenCollectionOpKind.MapHas, ct, a0, a1);
+        }
+        if (ref.key == 'get' && argc == 2) {
+          return new OpenCollectionOp(OpenCollectionOpKind.MapGet, ct, a0, a1);
+        }
+        if (ref.key == '[]' && argc == 2) {
+          return new OpenCollectionOp(OpenCollectionOpKind.MapIndex, ct, a0, a1);
+        }
+        if (ref.key == 'set' && argc == 3) {
+          return new OpenCollectionOp(OpenCollectionOpKind.MapSet, ct, a0, a1, a2);
+        }
+        if (ref.key == 'remove' && argc == 2) {
+          return new OpenCollectionOp(OpenCollectionOpKind.MapRemove, ct, a0, a1);
+        }
+        if (ref.key == '==' && argc == 2) {
+          return new OpenCollectionOp(OpenCollectionOpKind.MapEq, ct, a0, a1);
+        }
+      } else if (isImmutableSetClass(ct)) {
+        if (ref.key == 'size' && argc == 1) {
+          return new OpenCollectionOp(OpenCollectionOpKind.SetSize, ct, a0);
+        }
+        if ((ref.key == 'has' || ref.key == '[]') && argc == 2) {
+          return new OpenCollectionOp(OpenCollectionOpKind.SetHas, ct, a0, a1);
+        }
+        if (ref.key == 'add' && argc == 2) {
+          return new OpenCollectionOp(OpenCollectionOpKind.SetAdd, ct, a0, a1);
+        }
+        if (ref.key == 'remove' && argc == 2) {
+          return new OpenCollectionOp(OpenCollectionOpKind.SetRemove, ct, a0, a1);
+        }
+        if (ref.key == 'union' && argc == 2) {
+          return new OpenCollectionOp(OpenCollectionOpKind.SetUnion, ct, a0, a1);
+        }
+        if (ref.key == 'intersect' && argc == 2) {
+          return new OpenCollectionOp(OpenCollectionOpKind.SetIntersect, ct, a0, a1);
+        }
+        if (ref.key == 'difference' && argc == 2) {
+          return new OpenCollectionOp(OpenCollectionOpKind.SetDifference, ct, a0, a1);
+        }
+        if (ref.key == 'isSubsetOf' && argc == 2) {
+          return new OpenCollectionOp(OpenCollectionOpKind.SetIsSubsetOf, ct, a0, a1);
+        }
+        if (ref.key == '==' && argc == 2) {
+          return new OpenCollectionOp(OpenCollectionOpKind.SetEq, ct, a0, a1);
+        }
+      }
+    }
+  }
+  return null;
 }
 
 export function openFieldWriteAt(
@@ -1097,6 +1514,13 @@ export function resolveOpenCall(
   body: OpenBody,
   inst: i32,
 ): OpenCallKind {
+  if (openCollectionOpAt(body, inst) != null) {
+    return new NotACall();
+  }
+  if (openDerivedSpecFieldAt(body, inst)[0] != null ||
+      openInterfaceSpecFieldAt(body, inst)[0] != null) {
+    return new NotACall();
+  }
   let op = body.op(inst);
   if (op == IrOp.call_ref) {
     return new UnknownCall(true, false);
