@@ -301,4 +301,57 @@ export final class Scaler {
       await scratch.remove();
     }
   });
+
+  test('enforces manifest targets allowlist on check and cross-package imports', async (ctx) => {
+    let scratch = await Scratch.create('check-targets');
+    try {
+      await write(
+        scratch.at('ws/zena-package.json'),
+        '{"name": "app", "version": "0.1.0", "dependencies": {"wasi-only": {"path": "./wasi-only"}}}\n',
+      );
+      await write(
+        scratch.at('ws/wasi-only/zena-package.json'),
+        '{"name": "wasi-only", "version": "0.1.0", "targets": ["zena-component", "component"]}\n',
+      );
+      await write(
+        scratch.at('ws/wasi-only/src/main.zena'),
+        'export function ping(): i32 { return 1; }\n',
+      );
+      await write(
+        scratch.at('ws/src/main.zena'),
+        "import {ping} from 'wasi-only';\nexport function run(): i32 { return ping(); }\n",
+      );
+
+      // Checking `app` on an allowed target succeeds.
+      let ok = await zenaIn(scratch, 'ws')
+        .run(['check', '--target', 'zena-component', 'src/main.zena']);
+      equal(ok.exitCode, 0, described(ok));
+
+      // Importing `wasi-only` on an unsupported target fails with a direct diagnostic.
+      let badImport = await zenaIn(scratch, 'ws')
+        .run(['check', '--target', 'js', 'src/main.zena']);
+      equal(badImport.exitCode, 1, described(badImport));
+      isTrue(
+        badImport.stderr.contains("Package 'wasi-only' does not support target 'js'"),
+        described(badImport),
+      );
+
+      // Checking `wasi-only` directly with no --target checks its declared targets.
+      let pkgDefault = await zenaIn(scratch, 'ws/wasi-only')
+        .run(['check', '--verbose']);
+      equal(pkgDefault.exitCode, 0, described(pkgDefault));
+      isTrue(pkgDefault.stdout.contains('Checked wasi-only'), described(pkgDefault));
+
+      // Explicitly passing an unsupported --target for the package fails clearly.
+      let pkgBad = await zenaIn(scratch, 'ws/wasi-only')
+        .run(['check', '--target', 'js']);
+      equal(pkgBad.exitCode, 1, described(pkgBad));
+      isTrue(
+        pkgBad.stderr.contains("package 'wasi-only' does not support target 'js'"),
+        described(pkgBad),
+      );
+    } finally {
+      await scratch.remove();
+    }
+  });
 });

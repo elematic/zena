@@ -118,6 +118,11 @@ export final class Manifest {
    */
   var main: String | null = null;
   /**
+   * The compilation targets the package supports (`"targets"` in
+   * `zena-package.json`), or null when all targets are supported.
+   */
+  var targets: Array<String> | null = null;
+  /**
    * Verification policy for `zena check --verify`: `'default'` or `'strict'`
    * (SPARK Silver gate: fails if any clause, cast, or provable trap remains
    * unproved). Null when omitted.
@@ -294,6 +299,7 @@ export function readManifest(text: String | null): Manifest {
   manifest.files = filePatterns(root);
   manifest.source = sourceDirectory(root);
   manifest.exportFiles = exportedFiles(root, manifest.source);
+  manifest.targets = targetAllowlist(root);
   let main = mainLibrary(root);
   manifest.main = main;
   if (main != null && !(root['exports'] is JsonObject)) {
@@ -350,6 +356,42 @@ function sourceDirectory(root: JsonObject): String {
     }
   }
   return if (parts.length == 0) '.' else join(parts, '/');
+}
+
+/**
+ * The `targets` allowlist: compilation targets the package supports, or null
+ * when the manifest omits it (meaning all targets are supported).
+ */
+function targetAllowlist(root: JsonObject): Array<String> | null {
+  if (!root.has('targets')) {
+    return null;
+  }
+  let value = root['targets'];
+  if (!(value is JsonArray)) {
+    throw new ManifestError('zena-package.json: targets must be an array of target names');
+  }
+  let list = value;
+  if (list.length == 0) {
+    throw new ManifestError('zena-package.json: targets must name at least one target');
+  }
+  let targets = new GrowableArray<String>();
+  let seen = new HashSet<String>();
+  for (var i = 0; i < list.length; i += 1) {
+    let item = list[i];
+    if (!(item is String)) {
+      throw new ManifestError('zena-package.json: an entry of targets is not a string');
+    }
+    if (item != 'core' && item != 'js' && item != 'zena-js' &&
+        item != 'component' && item != 'zena-component') {
+      throw new ManifestError(
+        `zena-package.json: unknown target '${item}' in targets (expected one of 'core', 'js', 'zena-js', 'component', 'zena-component')`,
+      );
+    }
+    if (seen.add(item)) {
+      targets.push(item);
+    }
+  }
+  return targets;
 }
 
 /**

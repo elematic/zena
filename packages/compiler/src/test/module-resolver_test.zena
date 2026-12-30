@@ -479,6 +479,29 @@ export let tests = suite("Module Resolver", () => {
     equal(resolver.findPackageForPath("/elsewhere/x.zena"), "");
     equal(resolver.findPackageForPath("zena:string"), "zena");
   });
+
+  test("rejects importing a package whose targets allowlist excludes the current target", () => {
+    let wasiPkg = new PackageConfig("/project/packages/wasi-only", null);
+    wasiPkg.targets = ["zena-component", "component"];
+    let packages: HashMap<String, PackageConfig> = {
+      "zena" => makeStdlibConfig(),
+      "wasi-only" => wasiPkg,
+    };
+    let okResolver = new ModuleResolver(packages, "zena-component");
+    equal(
+      okResolver.resolve("wasi-only/io", "/project/app.zena").path,
+      "/project/packages/wasi-only/io.zena",
+    );
+
+    let jsResolver = new ModuleResolver(packages, "js");
+    var caught = "";
+    try {
+      jsResolver.resolve("wasi-only/io", "/project/app.zena");
+    } catch (e) {
+      caught = e.message;
+    }
+    equal(caught, "Package 'wasi-only' does not support target 'js'");
+  });
   });
 });
 
