@@ -20,13 +20,14 @@ import {
   WasmSignature, WasmStruct, isValSubtype, messageNumberField, recordShapeFieldName,
 } from '../wasm-module.zena';
 import {
-  getClassKey, getClassMethodKey, getMemberRootClass, presentWordName,
+  getClassKey, getClassMethodKey, getMemberRootClass, holdsAnyInterfaceValue,
+  presentWordName,
 } from '../codegen-utils.zena';
 import {
   InlineLayout, boxedTupleUnionLayout, classHasActiveMemberInCodegen,
   eraseTypeParameters, getClassTypeParameters, getNonNullableType, isTupleOrTupleUnion,
   recordWasmFields, sortedOptionalNames, substituteTypeParamsInCodegen,
-  unwrapExtensionForEq,
+  unwrapExtensionForEq, unwrapExtensionType,
 } from '../type-mapping.zena';
 import {
   ValueEqField, isExistentialRecord, valueEqFields, valueEqKey, valueEqOperand, valueHashKey,
@@ -951,7 +952,15 @@ function valueFieldEq(cx: LoweringContext, tl: Type, a: i32, tr: Type, b2: i32) 
   if (!isRefValType(vt) || !isRefValType(cx.valueTypeOf(b2))) {
     bail(cx, 'structural equality field type');
   }
-  return lowerErasedEq(cx, cx.unwrapFatPointer(tl, a), cx.unwrapFatPointer(tr, b2));
+  let leftOpen = holdsAnyInterfaceValue(unwrapExtensionType(cx.wasm, tl));
+  let rightOpen = holdsAnyInterfaceValue(unwrapExtensionType(cx.wasm, tr));
+  return lowerErasedEq(
+    cx,
+    cx.unwrapFatPointer(tl, a),
+    cx.unwrapFatPointer(tr, b2),
+    leftOpen,
+    rightOpen,
+  );
 }
 
 /**
@@ -1378,7 +1387,13 @@ function tupleElement(cx: LoweringContext, t: i32, name: String): i32 {
  * false. Without the dispatch (nothing marked equality as dispatched)
  * the references are simply different.
  */
-export function lowerErasedEq(cx: LoweringContext, leftIn: i32, rightIn: i32): i32 {
+export function lowerErasedEq(
+  cx: LoweringContext,
+  leftIn: i32,
+  rightIn: i32,
+  leftOpen: boolean = false,
+  rightOpen: boolean = false,
+): i32 {
   let i32vt = new ValTypeI32() as ValType;
   let eqVt = new ValTypeEqRef() as ValType;
   var left = leftIn;
@@ -1405,11 +1420,22 @@ export function lowerErasedEq(cx: LoweringContext, leftIn: i32, rightIn: i32): i
   let contB = cx.b.newBlock();
   cx.b.brIf(anyNull, merge, oneValue(zero), contB, noValues());
 
-  // The runtime class's operator: the shared dispatch tests each class
-  // that introduces one (lowerErasedEqDispatch). Every comparison through
-  // an erased or interface operand goes there, so `==` means the same
-  // through `anyref` as at the value's own class.
+  // When either operand can hold an interface fat pointer (`anyref` or a
+  // union with an interface), unwrap it so `==` compares the underlying
+  // objects and dispatches to their `operator ==` (#1881).
   cx.b.switchTo(contB);
+  if (cx.wasm.fatPointerBaseStruct != null && (leftOpen || rightOpen)) {
+    if (leftOpen) {
+      left = cx.instanceOfAnyFatPointer(left);
+    }
+    if (rightOpen) {
+      right = cx.instanceOfAnyFatPointer(right);
+    }
+    let sameInner = cx.b.binary(IrOp.ref_eq, i32vt, left, right);
+    let dispatchB = cx.b.newBlock();
+    cx.b.brIf(sameInner, merge, oneValue(one), dispatchB, noValues());
+    cx.b.switchTo(dispatchB);
+  }
   let dispatchOpt = cx.wasm.erasedEqFunc;
   if (dispatchOpt != null) {
     let dispatch = dispatchOpt;
@@ -1733,8 +1759,15 @@ export function lowerEqIntrinsic(cx: LoweringContext, call: CallExpression): i32
     if (ta == null || tb == null || !isRefValType(va) || !isRefValType(vb)) {
       bail(cx, 'eq operand type');
     }
-    return lowerErasedEq(cx, cx.unwrapFatPointer(ta as Type, a),
-        cx.unwrapFatPointer(tb as Type, b2));
+    let leftOpen = holdsAnyInterfaceValue(unwrapExtensionType(cx.wasm, ta));
+    let rightOpen = holdsAnyInterfaceValue(unwrapExtensionType(cx.wasm, tb));
+    return lowerErasedEq(
+      cx,
+      cx.unwrapFatPointer(ta, a),
+      cx.unwrapFatPointer(tb, b2),
+      leftOpen,
+      rightOpen,
+    );
   }
   let strClass = cx.wasm.stringClass;
   if (strClass != null &&

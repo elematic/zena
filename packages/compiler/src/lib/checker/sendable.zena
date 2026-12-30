@@ -12,6 +12,7 @@ import { WellKnown, isChannelEndClass, isWellKnown } from '../well-known.zena';
 import { CheckerContext } from './context.zena';
 import { satisfiesTypeConstraint, substituteTypeParams } from './generics.zena';
 import { displayMemberName } from './members.zena';
+import { collectPatternInstantiations } from './patterns.zena';
 import { isAssignableTo, isWellKnownClassType } from './relations.zena';
 import { subtractNullFromType } from './unions.zena';
 
@@ -26,6 +27,10 @@ import { subtractNullFromType } from './unions.zena';
  * interface. `checkSendableDeclaration` checks the fields of each class
  * that does.
  */
+
+function sendableVisitKey(ct: ClassType): String {
+  return `${(ct.genericSource ?? ct).id as i32}:${typeToString(ct)}`;
+}
 
 /** Whether `constraint` is the `Sendable` interface. */
 export function isSendableInterface(constraint: Type): boolean {
@@ -46,7 +51,7 @@ export function satisfiesSendableConstraint(ctx: CheckerContext, arg: Type,
   if (arg is TypeParameterType) {
     return false;
   }
-  return obstacleIn(ctx, arg, constraint, new HashSet<Type>()) == null;
+  return obstacleIn(ctx, arg, constraint, new HashSet<String>()) == null;
 }
 
 /**
@@ -59,7 +64,7 @@ export function sendableObstacle(ctx: CheckerContext, type: Type,
   if (!isSendableInterface(constraint)) {
     return null;
   }
-  return obstacleIn(ctx, type, constraint, new HashSet<Type>());
+  return obstacleIn(ctx, type, constraint, new HashSet<String>());
 }
 
 /**
@@ -89,7 +94,7 @@ function isOwnedChannelEnd(t: Type): boolean {
  * relied on after it turns out not to be.
  */
 function obstacleIn(ctx: CheckerContext, type: Type, sendable: Type,
-    visiting: HashSet<Type>): String | null {
+    visiting: HashSet<String>): String | null {
   var t = type;
   while (true) {
     if (isOwnershipWrapper(t)) {
@@ -170,7 +175,7 @@ function obstacleIn(ctx: CheckerContext, type: Type, sendable: Type,
 }
 
 function firstObstacle(ctx: CheckerContext, types: Array<Type>, sendable: Type,
-    visiting: HashSet<Type>): String | null {
+    visiting: HashSet<String>): String | null {
   for (let part in types) {
     let inner = obstacleIn(ctx, part, sendable, visiting);
     if (inner != null) {
@@ -203,11 +208,11 @@ function boundIsSendable(ctx: CheckerContext, bound: Type, sendable: Type): bool
   // read with a set of its own.
   return isAssignableTo(ctx, bound, sendable) ||
       (!(bound is TypeParameterType) &&
-          obstacleIn(ctx, bound, sendable, new HashSet<Type>()) == null);
+          obstacleIn(ctx, bound, sendable, new HashSet<String>()) == null);
 }
 
 function classObstacle(ctx: CheckerContext, classType: ClassType, sendable: Type,
-    visiting: HashSet<Type>): String | null {
+    visiting: HashSet<String>): String | null {
   if (isWellKnownClassType(ctx, classType, WellKnown.StringClass)) {
     return null;
   }
@@ -252,18 +257,34 @@ function classObstacle(ctx: CheckerContext, classType: ClassType, sendable: Type
           `'${assigned}', so it has to declare 'implements Sendable'`;
     }
   }
-  if (visiting.has(classType)) {
+  let vKey = sendableVisitKey(classType);
+  if (visiting.has(vKey)) {
     return null;
   }
-  visiting.add(classType);
+  visiting.add(vKey);
   var found = fieldObstacle(ctx, classType, sendable, visiting);
   let variants = classType.sealedVariants;
   if (found == null && variants != null) {
     for (let variant in variants) {
-      let inner = obstacleIn(ctx, variant, sendable, visiting);
-      if (inner != null) {
-        found = `its case '${variant.name}' cannot be sent: ${inner}`;
-        break;
+      let candidates = new Array<ClassType>();
+      if (variant.typeParameters != null && variant.typeArguments == null) {
+        collectPatternInstantiations(variant, classType, candidates);
+      }
+      if (candidates.length > 0) {
+        for (let inst in candidates) {
+          let inner = obstacleIn(ctx, inst, sendable, visiting);
+          if (inner != null) {
+            found = `its case '${variant.name}' cannot be sent: ${inner}`;
+            break;
+          }
+        }
+        if (found != null) { break; }
+      } else {
+        let inner = obstacleIn(ctx, variant, sendable, visiting);
+        if (inner != null) {
+          found = `its case '${variant.name}' cannot be sent: ${inner}`;
+          break;
+        }
       }
     }
   }
@@ -271,7 +292,7 @@ function classObstacle(ctx: CheckerContext, classType: ClassType, sendable: Type
   // fields lead to is read once. Without that, a walk takes time
   // exponential in the depth of the types.
   if (found != null) {
-    visiting.delete(classType);
+    visiting.delete(vKey);
   }
   return found;
 }
@@ -360,29 +381,30 @@ function sendableBlocksOf(ctx: CheckerContext, classType: ClassType, sendable: T
  */
 function blocksObstacle(ctx: CheckerContext, classType: ClassType,
     blocks: GrowableArray<SendableBlock>, sendable: Type,
-    visiting: HashSet<Type>): String | null {
-  if (visiting.has(classType)) {
+    visiting: HashSet<String>): String | null {
+  let vKey = sendableVisitKey(classType);
+  if (visiting.has(vKey)) {
     return null;
   }
   // Why the one block does not hold. With several blocks there is no
   // one reason.
   var reason = '';
   if (blocks.length == 1) {
-    visiting.add(classType);
+    visiting.add(vKey);
     let inner = blockObstacle(ctx, blocks[0], sendable, visiting);
     if (inner == null) {
       return null;
     }
     reason = inner;
-    visiting.delete(classType);
+    visiting.delete(vKey);
   } else {
     // A block that does not hold is no obstacle while another can, so
     // each is read with a set of its own (`obstacleIn`).
     for (let block in blocks) {
-      let apart = new HashSet<Type>();
-      apart.add(classType);
+      let apart = new HashSet<String>();
+      apart.add(vKey);
       if (blockObstacle(ctx, block, sendable, apart) == null) {
-        visiting.add(classType);
+        visiting.add(vKey);
         return null;
       }
     }
@@ -402,7 +424,7 @@ function blocksObstacle(ctx: CheckerContext, classType: ClassType,
  * block names a type parameter that the class does not have.
  */
 function blockObstacle(ctx: CheckerContext, block: SendableBlock, sendable: Type,
-    visiting: HashSet<Type>): String | null {
+    visiting: HashSet<String>): String | null {
   let declaring = block.declaring;
   let parameters = (declaring.genericSource ?? declaring).typeParameters;
   if (parameters == null) {
@@ -505,7 +527,7 @@ function storedFields(ctx: CheckerContext, classType: ClassType,
 
 /** The first field an object of `classType` stores whose type is not Sendable. */
 function fieldObstacle(ctx: CheckerContext, classType: ClassType, sendable: Type,
-    visiting: HashSet<Type>): String | null {
+    visiting: HashSet<String>): String | null {
   for (let field in storedFields(ctx, classType, null)) {
     let inner = obstacleIn(ctx, field.type, sendable, visiting);
     if (inner != null) {
@@ -612,8 +634,8 @@ function checkSendableFields(ctx: CheckerContext, classType: ClassType,
   for (let field in storedFields(ctx, classType, sendable)) {
     // Each field is a walk of its own, since an obstacle in one does
     // not end the others.
-    let visiting = new HashSet<Type>();
-    visiting.add(classType);
+    let visiting = new HashSet<String>();
+    visiting.add(sendableVisitKey(classType));
     let inner = obstacleIn(ctx, field.type, sendable, visiting);
     if (inner != null) {
       ctx.error(
