@@ -359,6 +359,8 @@ export function specializeOpenBody(
   // keeping all clauses for verification. Bypassing before RPO prevents touching
   // unreached symbols inside skipped clause conditions.
   let skipBlock = new HashMap<i32, i32>();
+  let skippedInsts = new HashSet<i32>();
+  let inactiveClauseIds = new HashSet<i32>();
   let inactiveFailBlocks = new HashMap<i32, boolean>();
   if (openSources != null) {
     for (let rec in openSources.clauses) {
@@ -376,6 +378,7 @@ export function specializeOpenBody(
             isProvedCast
       };
       if (isInactive) {
+        inactiveClauseIds.add((rec.clause as Node).id as i32);
         if (rec.entryBlock > 0 && rec.entryPos == 0) {
           let entryParams = openBody.blocks[rec.entryBlock].params;
           if (entryParams.length == 0 || openBody.blocks[rec.passes].params.length == 0) {
@@ -385,6 +388,17 @@ export function specializeOpenBody(
         let succs = openBody.successors(rec.check);
         if (succs.length >= 2) {
           inactiveFailBlocks[succs[1].target] = true;
+        }
+      }
+    }
+    if (inactiveClauseIds.size > 0) {
+      for (let oldRec in openSources.olds) {
+        if (inactiveClauseIds.has((oldRec.clause as Node).id as i32)) {
+          if (oldRec.startBlock == oldRec.endBlock && oldRec.first >= 0 && oldRec.last >= oldRec.first) {
+            for (var ii = oldRec.first; ii <= oldRec.last; ii += 1) {
+              skippedInsts.add(ii);
+            }
+          }
         }
       }
     }
@@ -716,6 +730,9 @@ export function specializeOpenBody(
     }
     let ob = openBody.blocks[obi];
     for (let oi in ob.insts) {
+      if (skippedInsts.has(oi)) {
+        continue;
+      }
       if (!cx.reachable) {
         break;
       }
@@ -781,6 +798,7 @@ export function specializeOpenBody(
       }
     }
     for (let old in openSrc.olds) {
+      if (inactiveClauseIds.has((old.clause as Node).id as i32)) { continue; }
       let cVal = valMap.get(old.value) ?? -1;
       if (cVal < 0) { continue; }
       if (old.last < old.first) {
