@@ -1,0 +1,76 @@
+// @mode: run
+// @result: 0
+
+// A closure in a static member of a generic class. The class has one such
+// member, whatever its type arguments, and the closure was taken for part
+// of the class's template and never emitted: "ref_func target has no
+// index" or "struct.new references unemitted struct".
+class Box<T> {
+  let value: T;
+  static let step: i32 = 2;
+  static let double: (n: i32) => i32 = (n) => n * Box.step;
+
+  new(this.value) {}
+
+  static add(a: i32, b: i32): i32 {
+    let sum = (n: i32) => n + b;
+    return sum(a);
+  }
+
+  static three: i32 {
+    get {
+      let make = () => Box.step + 1;
+      return make();
+    }
+  }
+
+  static of<U>(value: U): Box<U> {
+    let make = () => new Box(value);
+    return make();
+  }
+
+  static nested<U>(value: U): U {
+    let outer = (inner: U) => {
+      let get = () => inner;
+      return get();
+    };
+    return outer(value);
+  }
+
+  get(): T {
+    let read = () => this.value;
+    return read();
+  }
+}
+
+class Words extends Box<String> {
+  new() : super('words') {}
+
+  static count(n: i32): i32 {
+    let same = () => n;
+    return same();
+  }
+}
+
+export function main(): i32 {
+  if (Box.add(1, 2) != 3) {
+    return 1;
+  }
+  let {double} = { double: Box.double };
+  if (double(4) != 8) {
+    return 2;
+  }
+  if (Box.three != 3) {
+    return 3;
+  }
+  if (Box.of(5).get() != 5 || Box.of('a').get() != 'a') {
+    return 4;
+  }
+  if (Box.nested(6) != 6 || Box.nested('b') != 'b') {
+    return 5;
+  }
+  if (Words.count(7) != 7 || new Words().get() != 'words') {
+    return 6;
+  }
+  return 0;
+}
