@@ -97,6 +97,25 @@ function ofFunctions(maker: Maker): () => Named {
   return maker.make ?? made;
 }
 
+function ofFunctionChain(maker: Maker | null): () => Named {
+  return maker?.make ?? made;
+}
+
+function findFunction(on: boolean): inline (true, () => Titled) | (false, _) {
+  if (on) {
+    return (true, made);
+  }
+  return (false, _);
+}
+
+function ofFunctionTuple(on: boolean): () => Named {
+  return findFunction(on) ?? made;
+}
+
+function ofFunctionField(options: {make?: () => Titled}): () => Named {
+  return options.make ?? made;
+}
+
 function ofTuples(pair: (Titled, i32) | null, other: (Titled, i32)): (Named, i32) {
   return pair ?? other;
 }
@@ -137,6 +156,9 @@ export function main(): i32 {
     if (ofFunctions(new Maker(if (on) made else null))().name() != 1 || pipedFunction(on)().name() != 1) {
       return -4;
     }
+    if (ofFunctionChain(if (on) new Maker(made) else null)().name() != 1 || ofFunctionTuple(on)().name() != 1) {
+      return -9;
+    }
     let (held, count) = ofTuples(if (on) (new Person(), 1) else null, (new Person(), 0));
     if (held.name() != 1 || count != want) {
       return -7;
@@ -147,6 +169,9 @@ export function main(): i32 {
   }
   if (kind(ofOptionalField({who: new Person()})) != 1 || kind(ofOptionalField({})) != 0) {
     return -6;
+  }
+  if (ofFunctionField({make: made})().name() != 1 || ofFunctionField({})().name() != 1) {
+    return -10;
   }
   if (ofArrays(new List(new FixedArray<i32>(2, 0))) != 2 || ofArrays(null) != 0) {
     return -8;

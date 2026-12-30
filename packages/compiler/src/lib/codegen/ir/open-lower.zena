@@ -56,7 +56,7 @@ import {
   postfixStepTarget, samePostfixChain,
 } from '../../ast.zena';
 import {
-  InterfaceAdaptation, SemanticModel, SendableFunctionSite, accessKeyOf, memberKeyOf
+  FunctionAdaptation, InterfaceAdaptation, SemanticModel, SendableFunctionSite, accessKeyOf, memberKeyOf
 } from '../../semantic-model.zena';
 import { Symbol, SymbolId, noSymbolId } from '../../scope/symbol.zena';
 import {
@@ -72,7 +72,7 @@ import {
   isScopedType, isScopedValueType, isSecondClass, isVoidOrNeverType, isWithDefaultType,
   ownershipHandleOf, parseTupleIndexLiteral,
   refinementConditions, sameNumericLiteralRaw, scopedInner, soleNonNullMember,
-  typeContainsTypeParameter, unwrapAliases,
+  typeContainsTypeParameter, typesEqual, unwrapAliases,
 } from '../../types.zena';
 import { walk } from '../../visitor.zena';
 import {
@@ -4514,10 +4514,8 @@ final class OpenFunctionLowerer {
       v = this.#applyInterfaceAdaptation(expr, v);
     }
     let faOpt = this.model.getFunctionAdaptation(expr);
-    if (faOpt != null) {
-      let dstT = canonicalType(faOpt.target);
-      let fref = this.b.addRef(new OpenRefFuncAdapt(expr, faOpt));
-      v = this.#recordValType(this.b.callFunc(fref, oneArg(v), this.#openTypeOf(dstT)), dstT);
+    if (faOpt != null && !(v >= 0 && this.#isFunctionOfType(this.#typeOfVal(v), faOpt))) {
+      v = this.#emitFunctionAdaptation(expr, faOpt, v);
     }
     let baOpt = this.model.getBoxAdaptation(expr);
     if (baOpt != null) {
@@ -4527,6 +4525,18 @@ final class OpenFunctionLowerer {
     }
     return v;
   }
+
+  #emitFunctionAdaptation(expr: Expression, adaptation: FunctionAdaptation, val: i32): i32 {
+    let dstT = canonicalType(adaptation.target);
+    let fref = this.b.addRef(new OpenRefFuncAdapt(expr, adaptation));
+    return this.#recordValType(this.b.callFunc(fref, oneArg(val), this.#openTypeOf(dstT)), dstT);
+  }
+
+  /** Whether `type`, its null aside, is the type that `adaptation` wraps a function as. */
+  #isFunctionOfType(type: Type, adaptation: FunctionAdaptation): boolean {
+    return typesEqual(nullableInner(type) ?? type, canonicalType(adaptation.target));
+  }
+
   #applyInterfaceAdaptation(expr: Expression, val: i32): i32 {
     let ia = this.model.getInterfaceAdaptation(expr);
     if (ia == null) {
@@ -7190,6 +7200,20 @@ final class OpenFunctionLowerer {
     };
   }
 
+  /**
+   * `value`, the present arm of the `??` `be`, as a function of the type the
+   * arms meet at, `resT`. The checker records the wrapping of that arm on the
+   * `??`, as it does for an interface (`#presentArmAdaptation`).
+   */
+  #adaptPresentFunction(be: BinaryExpression, value: i32, resT: Type): i32 {
+    let adaptation = this.model.getFunctionAdaptation(be as Expression);
+    return if (adaptation != null && this.#isFunctionOfType(resT, adaptation)) {
+      this.#emitFunctionAdaptation(be as Expression, adaptation, value)
+    } else {
+      value
+    };
+  }
+
   #lowerNullishCoalesce(be: BinaryExpression, expected: Type | null): i32 {
     if (hasOptionalChainStep(be.left)) {
       return this.#lowerOptionalChainCoalesce(be, expected);
@@ -7237,7 +7261,7 @@ final class OpenFunctionLowerer {
               let rref = this.b.addRef(new OpenRefRecordField(optRec, pname));
               this.#recordValType(this.b.callFunc(rref, oneArg(recVal), this.#openTypeOf(fieldT)), fieldT)
             };
-            this.b.br(mergeB, oneArg(this.#coerceValue(readVal, resT)));
+            this.b.br(mergeB, oneArg(this.#coerceValue(this.#adaptPresentFunction(be, readVal, resT), resT)));
 
             this.b.switchTo(rhsB);
             this.reachable = true;
@@ -7289,7 +7313,7 @@ final class OpenFunctionLowerer {
         this.reachable = true;
         let payRef = this.b.addRef(new OpenRefInlineGet(protoInlineT, '1', payloadT, trueMem));
         let payVal = this.#recordValType(this.b.callFunc(payRef, oneArg(lv), this.#openTypeOf(payloadT)), payloadT);
-        this.b.br(mergeB, oneArg(this.#coerceValue(payVal, resT)));
+        this.b.br(mergeB, oneArg(this.#coerceValue(this.#adaptPresentFunction(be, payVal, resT), resT)));
 
         this.b.switchTo(rhsB);
         this.reachable = true;
@@ -7357,7 +7381,7 @@ final class OpenFunctionLowerer {
     if (armAdaptation != null) {
       present = this.#emitInterfaceAdaptation(armAdaptation, present, true);
     }
-    present = this.#coerceValue(present, resT);
+    present = this.#coerceValue(this.#adaptPresentFunction(be, present, resT), resT);
     this.b.br(mergeB, oneArg(present));
 
     this.b.switchTo(rhsB);
@@ -11423,7 +11447,7 @@ final class OpenFunctionLowerer {
       if (armAdaptation != null) {
         hitVal = this.#emitInterfaceAdaptation(armAdaptation, hitVal, true);
       }
-      this.b.br(mergeB, oneArg(this.#coerceValue(hitVal, resT)));
+      this.b.br(mergeB, oneArg(this.#coerceValue(this.#adaptPresentFunction(be, hitVal, resT), resT)));
     }
 
     if (missB >= 0) {
