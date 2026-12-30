@@ -722,6 +722,33 @@ export class ZenaPackageRuleResolver implements RuleResolver {
   }
 
   async resolve(entry: JsonObject, ctx: RuleResolveContext): Future<ScriptConfig> {
+    return this.#resolvePackage(entry, ctx, false);
+  }
+
+  /**
+   * Resolves a macro-expanded sibling action (`'check'` or `'test'`) derived
+   * from a `"type": "zena:package"` target `baseName`.
+   */
+  resolveDerived(
+    entry: JsonObject,
+    baseName: String,
+    action: String,
+    ctx: RuleResolveContext,
+  ): ScriptConfig? {
+    if (action == 'check') {
+      return this.#resolvePackage(entry, ctx, true);
+    }
+    if (action == 'test') {
+      return this.#resolveDerivedTest(entry, baseName, ctx);
+    }
+    return null;
+  }
+
+  #resolvePackage(
+    entry: JsonObject,
+    ctx: RuleResolveContext,
+    forceNoEmitZir: boolean,
+  ): ScriptConfig {
     let where = `script "${ctx.where}"`;
     if (entry['output'] != null) {
       throw new ConfigError(
@@ -731,7 +758,10 @@ export class ZenaPackageRuleResolver implements RuleResolver {
     let common = parseCommonRuleFields(
       entry,
       ctx,
-      ['entries', 'target', 'targets', 'compiler'],
+      [
+        'entries', 'target', 'targets', 'compiler',
+        'emitZir', 'tests', 'debug', 'testFiles', 'testDependencies',
+      ],
       ZENA_PACKAGE_RULE_TYPE,
     );
 
@@ -808,6 +838,37 @@ export class ZenaPackageRuleResolver implements RuleResolver {
       compiler = rawCompiler;
     }
 
+    var emitZir = true;
+    let rawEmitZir = entry['emitZir'];
+    if (rawEmitZir != null) {
+      if (!(rawEmitZir is Box<boolean>)) {
+        throw new ConfigError(`${where}: emitZir must be a boolean`);
+      }
+      emitZir = rawEmitZir.value;
+    }
+    if (forceNoEmitZir) {
+      emitZir = false;
+    }
+
+    // Validate test-related fields eagerly so malformed configs fail on build too.
+    parseOptionalPackageTestPatterns(entry['tests'], where);
+    let rawDebug = entry['debug'];
+    if (rawDebug != null && !(rawDebug is Box<boolean>)) {
+      throw new ConfigError(`${where}: debug must be a boolean`);
+    }
+    if (entry['testFiles'] != null) {
+      stringList(entry['testFiles'], `${where}: testFiles`);
+    }
+    let rawTestDeps = entry['testDependencies'];
+    if (rawTestDeps != null) {
+      if (!(rawTestDeps is JsonArray)) {
+        throw new ConfigError(`${where}: testDependencies must be an array`);
+      }
+      for (var i = 0; i < rawTestDeps.length; i += 1) {
+        parseDependency(ctx.ref.packageDir, ctx.where, rawTestDeps[i]);
+      }
+    }
+
     for (let item in entries) {
       addFileUnique(common.files, common.seenFiles, item);
     }
@@ -833,11 +894,130 @@ export class ZenaPackageRuleResolver implements RuleResolver {
       common.locks,
       common.cacheEnabled,
       false,
-      new ZenaPackageRule(entries, targets, compiler),
+      new ZenaPackageRule(entries, targets, compiler, emitZir),
       common.concurrencyGroup,
       common.remoteCacheEnabled,
     );
   }
+
+  #resolveDerivedTest(
+    entry: JsonObject,
+    baseName: String,
+    ctx: RuleResolveContext,
+  ): ScriptConfig? {
+    let where = `script "${ctx.where}"`;
+    let patterns = parseOptionalPackageTestPatterns(entry['tests'], where);
+    if (patterns == null) {
+      return null;
+    }
+    let common = parseCommonRuleFields(
+      entry,
+      ctx,
+      [
+        'entries', 'target', 'targets', 'compiler',
+        'emitZir', 'tests', 'debug', 'testFiles', 'testDependencies',
+      ],
+      ZENA_PACKAGE_RULE_TYPE,
+    );
+    var debug = false;
+    let rawDebug = entry['debug'];
+    if (rawDebug != null) {
+      if (!(rawDebug is Box<boolean>)) {
+        throw new ConfigError(`${where}: debug must be a boolean`);
+      }
+      debug = rawDebug.value;
+    }
+
+    let testFiles = new GrowableArray<String>();
+    let seenTestFiles = new HashSet<String>();
+    for (let p in patterns) {
+      addFileUnique(testFiles, seenTestFiles, p);
+    }
+    if (entry['testFiles'] != null) {
+      for (let f in stringList(entry['testFiles'], `${where}: testFiles`)) {
+        addFileUnique(testFiles, seenTestFiles, f);
+      }
+    }
+
+    // Depend on the package's build node first so `.zir` is warm before tests compile.
+    let deps = new GrowableArray<DependencySpec>();
+    let baseRef = new ScriptRef(ctx.ref.packageDir, baseName);
+    let seenDeps = new HashSet<String>();
+    seenDeps.add(refKey(baseRef));
+    deps.push(new DependencySpec(baseRef, false));
+    for (let dep in common.dependencies) {
+      let dk = refKey(dep.ref);
+      if (seenDeps.add(dk)) {
+        deps.push(dep);
+      }
+    }
+    let rawTestDeps = entry['testDependencies'];
+    if (rawTestDeps != null) {
+      if (!(rawTestDeps is JsonArray)) {
+        throw new ConfigError(`${where}: testDependencies must be an array`);
+      }
+      for (var i = 0; i < rawTestDeps.length; i += 1) {
+        let dep = parseDependency(ctx.ref.packageDir, ctx.where, rawTestDeps[i]);
+        let dk = refKey(dep.ref);
+        if (seenDeps.add(dk)) {
+          deps.push(dep);
+        }
+      }
+    }
+
+    return new ScriptConfig(
+      ctx.ref,
+      true,
+      null,
+      testFiles,
+      new GrowableArray<String>(),
+      true,
+      false,
+      deps,
+      common.clean,
+      null,
+      common.env,
+      common.locks,
+      common.cacheEnabled,
+      false,
+      new ZenaTestRule(patterns, debug),
+      common.concurrencyGroup,
+      common.remoteCacheEnabled,
+    );
+  }
+}
+
+function parseOptionalPackageTestPatterns(
+  rawTests: JsonValue?,
+  where: String,
+): GrowableArray<String>? {
+  if (rawTests == null) {
+    return null;
+  }
+  let patterns = new GrowableArray<String>();
+  if (rawTests is String) {
+    if (rawTests == '') {
+      throw new ConfigError(`${where}: tests pattern must not be empty`);
+    }
+    patterns.push(rawTests);
+    return patterns;
+  }
+  if (rawTests is JsonArray) {
+    let parsed = stringList(rawTests, `${where}: tests`);
+    if (parsed.length == 0) {
+      throw new ConfigError(`${where}: tests must name at least one pattern`);
+    }
+    for (let p in parsed) {
+      if (p == '') {
+        throw new ConfigError(`${where}: tests pattern must not be empty`);
+      }
+      patterns.push(p);
+    }
+    return patterns;
+  }
+  throw new ConfigError(
+    `${where}: tests must be a glob string or an array of glob strings`,
+  );
 }
 
 /** Creates a `RuleRegistry` populated with Zebra's built-in rules. */

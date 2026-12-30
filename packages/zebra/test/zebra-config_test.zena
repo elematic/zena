@@ -1091,6 +1091,88 @@ export let tests = suite('zebra-config and plan-cache', () => {
     await checkBad(`{"scripts": {"p": {"type": "zena:package", "target": "core", "targets": ["js"]}}}`);
     await checkBad(`{"scripts": {"p": {"type": "zena:package", "entries": []}}}`);
     await checkBad(`{"scripts": {"p": {"type": "zena:package", "targets": []}}}`);
+    await checkBad(`{"scripts": {"p": {"type": "zena:package", "tests": []}}}`);
+    await checkBad(`{"scripts": {"p": {"type": "zena:package", "emitZir": "yes"}}}`);
+  });
+
+  test('zena:package macro-expands :check and :test actions and respects explicit overrides', async () => {
+    let files = {
+      'packages/lib/zena-package.json' => `{
+        "name": "lib",
+        "scripts": {
+          "package": {
+            "type": "zena:package",
+            "entries": ["src/index.zena"],
+            "target": "core",
+            "tests": "test/**/*_test.zena",
+            "debug": true,
+            "testFiles": ["test/fixtures/*.json"],
+            "testDependencies": ["build:fixtures"]
+          },
+          "build:fixtures": {"command": "true", "files": ["test/fixtures/*.json"], "output": []},
+          "custom": {
+            "type": "zena:package",
+            "entries": ["src/index.zena"],
+            "tests": "test/**/*_test.zena"
+          },
+          "custom:check": {"command": "echo custom-check", "files": [], "output": []}
+        }
+      }`,
+    };
+    let ws = new ZebraWorkspace(async (path): Future<String?> =>
+      if (let (true, content) = files.get(path)) content else null,
+    );
+
+    // Base noun builds and emits .zir.
+    let pkg = await ws.scriptConfig(new ScriptRef('packages/lib', 'package'));
+    let pkgRule = pkg.rule;
+    if (pkgRule is ZenaPackageRule) {
+      isTrue(pkgRule.emitZir);
+    } else {
+      throws(() => { throw new Error('expected ZenaPackageRule'); });
+    }
+
+    // Derived :check runs without emitting .zir.
+    let chk = await ws.scriptConfig(new ScriptRef('packages/lib', 'package:check'));
+    equal(chk.ruleType, ZENA_PACKAGE_RULE_TYPE);
+    let chkRule = chk.rule;
+    if (chkRule is ZenaPackageRule) {
+      isFalse(chkRule.emitZir);
+      equal(chkRule.entries.length, 1);
+      equal(chkRule.targets.length, 1);
+      equal(chkRule.targets[0], 'core');
+    } else {
+      throws(() => { throw new Error('expected ZenaPackageRule for :check'); });
+    }
+
+    // Derived :test depends on the base noun + testDependencies and uses ZenaTestRule.
+    let tst = await ws.scriptConfig(new ScriptRef('packages/lib', 'package:test'));
+    equal(tst.ruleType, ZENA_TEST_RULE_TYPE);
+    isTrue(tst.testDebug);
+    isTrue(hasStr(tst.files, 'test/**/*_test.zena'));
+    isTrue(hasStr(tst.files, 'test/fixtures/*.json'));
+    var hasBaseDep = false;
+    var hasFixtureDep = false;
+    for (let dep in tst.dependencies) {
+      if (refKey(dep.ref) == 'packages/lib:package') { hasBaseDep = true; }
+      if (refKey(dep.ref) == 'packages/lib:build:fixtures') { hasFixtureDep = true; }
+    }
+    isTrue(hasBaseDep, 'expected derived :test to depend on base package node');
+    isTrue(hasFixtureDep, 'expected derived :test to include testDependencies');
+
+    // Plan snapshot preserves emitZir=false on :check.
+    let encoded = planSnapshotToText([], [pkg, chk, tst]);
+    let decoded = planSnapshotFromText(encoded);
+    let rtChk = decoded.configs[1].rule;
+    if (rtChk is ZenaPackageRule) {
+      isFalse(rtChk.emitZir);
+    } else {
+      throws(() => { throw new Error('expected round-tripped ZenaPackageRule'); });
+    }
+
+    // Explicit script entry overrides macro-expanded sibling.
+    let customChk = await ws.scriptConfig(new ScriptRef('packages/lib', 'custom:check'));
+    equal(customChk.command, 'echo custom-check');
   });
 
   test('RuleRegistry lets custom rules read language config files through RuleResolveContext.readFile', async () => {

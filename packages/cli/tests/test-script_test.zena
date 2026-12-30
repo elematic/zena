@@ -405,4 +405,60 @@ printf '%s\\n' '{"scripts":{"build":"echo hi"}}' > "$1/no-test-zebra/zebra.json"
       await scratch.remove();
     }
   });
+
+  test('multi-action zena:package target drives build, check, and test from one rule', async (ctx) => {
+    let scratch = await Scratch.create('multi-action-pkg');
+    try {
+      await write(
+        scratch.at('ws/zena-package.json'),
+        '{"workspace":{"packages":["packages/*"]}}\n',
+      );
+      await write(
+        scratch.at('ws/packages/json/zena-package.json'),
+        `{
+  "name": "json",
+  "scripts": {
+    "package": {
+      "type": "zena:package",
+      "target": "core",
+      "tests": "test/**/*_test.zena"
+    }
+  }
+}
+`,
+      );
+      await write(
+        scratch.at('ws/packages/json/src/main.zena'),
+        'export function parseNum(): i32 { return 7; }\n',
+      );
+      await write(
+        scratch.at('ws/packages/json/test/json_test.zena'),
+        passingSuite('json'),
+      );
+
+      let zena = zenaIn(scratch, 'ws').set('NO_COLOR', '1');
+
+      // `zena check packages/json:package` dispatches to `packages/json:package:check` (no --emit-zir).
+      let chk = await zena.run(['check', 'packages/json:package']);
+      isTrue(chk.succeeded(), described(chk));
+      isTrue(chk.stdout.contains('packages/json:package:check: ran'), chk.stdout);
+
+      // `zena build packages/json` runs `packages/json:package` (warms .zir).
+      let bld = await zena.run(['build', 'packages/json']);
+      isTrue(bld.succeeded(), described(bld));
+      isTrue(bld.stdout.contains('packages/json:package: ran'), bld.stdout);
+
+      // `zena test packages/json` runs `packages/json:package:test` (depending on `packages/json:package`).
+      let tst = await zena.run(['test', 'packages/json']);
+      isTrue(tst.succeeded(), described(tst));
+      isTrue(tst.stdout.contains('packages/json:package:test: ran'), tst.stdout);
+
+      // `zena test packages/json:package` also dispatches cleanly to `packages/json:package:test`.
+      let nounTst = await zena.run(['test', '--force', 'packages/json:package']);
+      isTrue(nounTst.succeeded(), described(nounTst));
+      isTrue(nounTst.stdout.contains('packages/json:package:test: ran'), nounTst.stdout);
+    } finally {
+      await scratch.remove();
+    }
+  });
 });
