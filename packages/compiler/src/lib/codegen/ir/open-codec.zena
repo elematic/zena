@@ -90,7 +90,7 @@ import {
 import { OpenZirCache } from './open-cache.zena';
 
 /** Current binary `.zir` cache artifact format version. */
-export let OPEN_ZIR_FORMAT_VERSION: i32 = 5;
+export let OPEN_ZIR_FORMAT_VERSION: i32 = 6;
 
 /**
  * Computes a deterministic 64-bit FNV-1a hex cache key over
@@ -1786,12 +1786,11 @@ function encodeOpenRef(
       for (let sid in captureSyms) { w.i32(sid as i32); }
       return true;
     }
-    case OpenRefSendableFunction {node, functionType, environment, isFunctionValue}: {
+    case OpenRefSendableFunction {node, functionType, environment}: {
       w.u8(REF_SENDABLE_FUNCTION);
       w.optNodeId(node as Node);
       w.semType(functionType, pool);
       w.optSemType(environment, pool);
-      w.bool(isFunctionValue);
       return true;
     }
     case OpenRefRecordAdapt {adaptation}: {
@@ -2242,10 +2241,9 @@ function decodeOpenRef(
     let nodeId = r.i32();
     let ft = r.semType(pool);
     let env = r.optSemType(pool);
-    let isFunctionValue = r.bool();
     let expr = if (nodeTable != null) nodeTable.get(nodeId) else null;
     return if (expr is Expression && ft is FunctionType) {
-      new OpenRefSendableFunction(expr, ft, env, isFunctionValue)
+      new OpenRefSendableFunction(expr, ft, env)
     } else {
       null
     };
@@ -3189,7 +3187,6 @@ function writeOpenSummary(
     w.optNodeId(sf.node as Node);
     w.semType(sf.functionType, pool);
     w.optSemType(sf.environment, pool);
-    w.bool(sf.isFunctionValue);
   }
   w.i32(s.taggedTemplates.length);
   for (let tt in s.taggedTemplates) { w.optNodeId(tt as Node); }
@@ -3515,10 +3512,9 @@ function readOpenSummary(
     let nid = r.i32();
     let ft = r.semType(pool);
     let env = r.optSemType(pool);
-    let isFunctionValue = r.bool();
     let n = if (nodeTable != null) nodeTable.get(nid) else null;
     if (!(n is Expression) || !(ft is FunctionType)) { r.ok = false; return null; }
-    s.sendableFunctions.push(new OpenRefSendableFunction(n, ft, env, isFunctionValue));
+    s.sendableFunctions.push(new OpenRefSendableFunction(n, ft, env));
   }
   let ttNodeCount = r.i32();
   if (ttNodeCount < 0) { r.ok = false; return null; }

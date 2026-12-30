@@ -1,0 +1,44 @@
+// @mode: run
+// @result: 1614
+
+// One call site that ordinary closures and `sendable` ones of the same
+// signature all reach. At `-O2` a call that few functions reach
+// becomes a chain of tests for each function's closures
+// (docs/design/closure-dispatch.md), and a `sendable` value of a
+// function is not one of the closures the chain tests for.
+
+function double(value: i32): i32 {
+  return value * 2;
+}
+
+function run(work: (value: i32) => i32, value: i32): i32 {
+  return work(value);
+}
+
+function runSendable(work: sendable (value: i32) => i32, value: i32): i32 {
+  // The value is called here and passed on as an ordinary function.
+  return work(value) + run(work, value);
+}
+
+export function main(): i32 {
+  let values = [3, 100];
+  let step = values[0];
+  let base = values[1];
+
+  let add = (value: i32) => value + step;
+  let scale = (value: i32) => value * step;
+  // The same two closures again, as `sendable` values, and a name.
+  let sentAdd = sendable (value: i32) => value + step;
+  let sentScale: sendable (value: i32) => i32 = (value) => value * step;
+  let sentDouble: sendable (value: i32) => i32 = double;
+
+  var total = run(add, base); // 103
+  total += run(scale, base); // 300
+  total += run(sentAdd, base); // 103
+  total += run(sentScale, base); // 300
+  total += run(double, base); // 200
+  total += run(sentDouble, 1); // 2
+  total += runSendable(sentAdd, base - 100); // 3 + 3
+  total += runSendable(sentScale, base); // 300 + 300
+  return total;
+}

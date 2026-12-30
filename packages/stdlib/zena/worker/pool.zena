@@ -19,7 +19,7 @@
  *
  * A call crosses as one message: the number of the runner for the
  * function's type (`runCall` and the three functions after it), the
- * function as `SendableFunction.writeTo` writes it, which includes the
+ * function as `writeSendableFunction` writes it, which includes the
  * values a closure captured, and for a call of `map` the item. The
  * answer is one message too: the result, or the error the function
  * threw. Both are written by the encoders of `./message.zena`, so the
@@ -45,7 +45,7 @@ import {
 } from './component.zena';
 import {functionHeldAs, functionId} from './function-id.zena';
 import {MessageReader, MessageWriter, decode, encode} from './message.zena';
-import {SendableFunction, readSendableFunction} from './sendable-function.zena';
+import {readSendableFunction, writeSendableFunction} from './sendable-function.zena';
 
 /**
  * How many workers can run at the same moment on this machine, which
@@ -103,7 +103,7 @@ async function runCall<R extends Sendable>(
   call: MessageReader,
   answer: MessageWriter
 ): Future<void> {
-  let result = readSendableFunction<() => R>(call)();
+  let result = readSendableFunction<sendable () => R>(call)();
   answer.writeU8(answerReturned);
   encode(answer, result);
 }
@@ -114,7 +114,7 @@ async function runAsyncCall<R extends Sendable>(
   call: MessageReader,
   answer: MessageWriter
 ): Future<void> {
-  let result = await readSendableFunction<() => Future<R>>(call)();
+  let result = await readSendableFunction<sendable () => Future<R>>(call)();
   answer.writeU8(answerReturned);
   encode(answer, result);
 }
@@ -129,7 +129,7 @@ async function runItemCall<A extends Sendable, R extends Sendable>(
   call: MessageReader,
   answer: MessageWriter
 ): Future<void> {
-  let target = readSendableFunction<(item: A) => R>(call);
+  let target = readSendableFunction<sendable (item: A) => R>(call);
   let result = target(decode<A>(call));
   answer.writeU8(answerReturned);
   encode(answer, result);
@@ -141,7 +141,7 @@ async function runAsyncItemCall<A extends Sendable, R extends Sendable>(
   call: MessageReader,
   answer: MessageWriter
 ): Future<void> {
-  let target = readSendableFunction<(item: A) => Future<R>>(call);
+  let target = readSendableFunction<sendable (item: A) => Future<R>>(call);
   let result = await target(decode<A>(call));
   answer.writeU8(answerReturned);
   encode(answer, result);
@@ -199,12 +199,12 @@ abstract class PoolCall {
 }
 
 /**
- * A call of a function of type `F`, which gives an `R` or a future of
- * one, and the future of the call's result.
+ * A call of a function of the `sendable` type `F`, which gives an `R`
+ * or a future of one, and the future of the call's result.
  */
 class Call<F, R extends Sendable> extends PoolCall {
   #runner: i32;
-  #target: SendableFunction<F>;
+  #target: F;
   #done = new Completer<R>();
 
   new(this.#runner, this.#target) : super();
@@ -217,7 +217,7 @@ class Call<F, R extends Sendable> extends PoolCall {
 
   write(message: MessageWriter): void {
     message.writeI32(this.#runner);
-    this.#target.writeTo(message);
+    writeSendableFunction<F>(message, this.#target);
   }
 
   read(message: MessageReader): void {
@@ -240,7 +240,7 @@ class Call<F, R extends Sendable> extends PoolCall {
 class ItemCall<F, A extends Sendable, R extends Sendable> extends Call<F, R> {
   #item: A;
 
-  new(runner: i32, target: SendableFunction<F>, this.#item) : super(runner, target);
+  new(runner: i32, target: F, this.#item) : super(runner, target);
 
   write(message: MessageWriter): void {
     super.write(message);
@@ -447,9 +447,9 @@ export resource class WorkerPool {
    * trapped or was killed, the future fails with a `WorkerError`, and
    * the pool starts another worker in its place.
    */
-  run<R extends Sendable>(target: SendableFunction<() => R>): Future<R> {
+  run<R extends Sendable>(target: sendable () => R): Future<R> {
     let runner = functionId<Runner<() => R>>(runCall);
-    let call = new Call<() => R, R>(runner as i32, target);
+    let call = new Call<sendable () => R, R>(runner as i32, target);
     this.#queue.put(call);
     return call.future;
   }
@@ -462,9 +462,9 @@ export resource class WorkerPool {
    * A call selects this overload by `R`: for an `async` function the
    * other one would need `R` to be a `Future`, which is not `Sendable`.
    */
-  run<R extends Sendable>(target: SendableFunction<() => Future<R>>): Future<R> {
+  run<R extends Sendable>(target: sendable () => Future<R>): Future<R> {
     let runner = functionId<Runner<() => Future<R>>>(runAsyncCall);
-    let call = new Call<() => Future<R>, R>(runner as i32, target);
+    let call = new Call<sendable () => Future<R>, R>(runner as i32, target);
     this.#queue.put(call);
     return call.future;
   }
@@ -479,12 +479,12 @@ export resource class WorkerPool {
    */
   map<A extends Sendable, R extends Sendable>(
     items: Array<A>,
-    target: SendableFunction<(item: A) => R>
+    target: sendable (item: A) => R
   ): Future<Array<R>> {
     let runner = functionId<Runner<(item: A) => R>>(runItemCall);
     let results = new GrowableArray<Future<R>>();
     for (let item in items) {
-      let call = new ItemCall<(item: A) => R, A, R>(runner as i32, target, item);
+      let call = new ItemCall<sendable (item: A) => R, A, R>(runner as i32, target, item);
       this.#queue.put(call);
       results.push(call.future);
     }
@@ -494,12 +494,12 @@ export resource class WorkerPool {
   /** `map` for an `async` function, as the second `run` is for one. */
   map<A extends Sendable, R extends Sendable>(
     items: Array<A>,
-    target: SendableFunction<(item: A) => Future<R>>
+    target: sendable (item: A) => Future<R>
   ): Future<Array<R>> {
     let runner = functionId<Runner<(item: A) => Future<R>>>(runAsyncItemCall);
     let results = new GrowableArray<Future<R>>();
     for (let item in items) {
-      let call = new ItemCall<(item: A) => Future<R>, A, R>(runner as i32, target, item);
+      let call = new ItemCall<sendable (item: A) => Future<R>, A, R>(runner as i32, target, item);
       this.#queue.put(call);
       results.push(call.future);
     }

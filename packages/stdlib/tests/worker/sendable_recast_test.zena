@@ -1,0 +1,27 @@
+// A cast to a type parameter can give a function a `sendable` type
+// other than the one it was made with, when the two types are held the
+// same way (docs/design/sendable-functions.md, "What is built of the
+// type"). The function still crosses.
+import { suite, test } from 'zena:test';
+import { equal } from 'zena:assert';
+import { NonNegative } from 'zena:core';
+import { WorkerPool } from 'zena:worker';
+
+function recast<T extends () => i32>(value: () => i32) {
+  return value as T;
+}
+
+export let tests = suite('a sendable function under another type', () => {
+  test('a function made with a refinement of the result type crosses', async () => {
+    using pool = WorkerPool.create(1);
+    let made: sendable () => NonNegative = lengthOfWord;
+    let wider = recast<sendable () => i32>(made);
+    equal(await pool.run(wider), 4);
+  });
+});
+
+// Declared after its use, so that it keeps its return type: a result
+// type that is inferred is never a refinement type.
+function lengthOfWord(): NonNegative {
+  return 'word'.utf8.length;
+}

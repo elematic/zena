@@ -1105,6 +1105,10 @@ function lowerFunctionOrThrow(wasm: WasmModule, func: WasmFunction): IrBody {
       let lowerer = new FunctionLowerer(wasm, func);
       return handOverMade(wasm, func, lowerer.lowerSendableMaker());
     }
+    if (func.sendableWriterFor != null) {
+      let lowerer = new FunctionLowerer(wasm, func);
+      return handOverMade(wasm, func, lowerer.lowerSendableWriter());
+    }
     if (func.decoratorAccessorTarget != null) {
       return handOverMade(wasm, func, synthesizeDecoratorAccessorWrapper(func));
     }
@@ -1207,52 +1211,126 @@ final class FunctionLowerer {
   }
 
   /**
-   * The maker of a closure handed to another instance
+   * The maker of a function that has a `sendable` type
    * (`WasmFunction.sendableMaker`): a closure-ABI function of the
-   * closure's captured values that makes the closure, as the
-   * expression that wrote the closure would have. The values come as
-   * the one captured variable's value, or as a tuple with an element
-   * for each field of the closure's context struct.
+   * values a closure captured that makes the function value, as the
+   * expression that wrote it would have. The values come as the one
+   * captured variable's value, or as a tuple with an element for each
+   * field of the closure's context struct. The maker of a function
+   * that captured nothing takes nothing.
    */
   lowerSendableMaker(): IrBody {
     let cx = this.#cx();
     let {b} = cx;
-    let closure = this.func.sendableMakerFor as WasmFunction;
-    let context = closure.contextStruct;
-    let pairKey = getClosureKey(closure.signature.params, closure.signature.returns);
+    let impl = this.func.sendableMakerFor as WasmFunction;
+    let writer = impl.sendableWriter;
+    let context = impl.contextStruct;
+    let captures = context?.fields.length ?? 0;
+    let pairKey = getClosureKey(impl.signature.params, impl.signature.returns);
     let pair = if (let (true, registered) = this.wasm.closureStructs.get(pairKey)) registered
         else null;
+    var held: WasmStruct | null = null;
+    if (pair != null) {
+      if (let (true, registered) = this.wasm.sendableClosureStructs.get(pair)) {
+        held = registered;
+      }
+    }
     let params = synthEntryParams(b, this.func);
-    if (context == null || pair == null || params.length != 2 || context.fields.length == 0) {
+    if (pair == null || held == null || writer == null ||
+        params.length != (if (captures > 0) 2 else 1)) {
       throw new ZirUnsupported('sendable maker shape');
     }
-    let captured = params[1];
-    let values = new Array<i32>();
-    if (context.fields.length == 1) {
-      values.push(captured);
+    var contextValue = -1;
+    if (context != null && captures > 0) {
+      let captured = params[1];
+      let values = new Array<i32>();
+      if (captures == 1) {
+        values.push(captured);
+      } else {
+        let tuple = asWasmStruct(cx.valueTypeOf(captured));
+        if (tuple == null || tuple.fields.length != captures) {
+          throw new ZirUnsupported('sendable maker tuple shape');
+        }
+        for (var i = 0; i < captures; i += 1) {
+          let name = i32ToString(i);
+          values.push(b.emit(IrOp.struct_get, cx.fieldValType(tuple, name), captured,
+              b.addRef(new IrRefField(tuple, name))));
+        }
+      }
+      let fields = new Array<i32>(values.length);
+      for (var i = 0; i < values.length; i += 1) {
+        fields.push(cx.conformToSlot(values[i], context.fields[i].type, 'sendable maker capture'));
+      }
+      contextValue = b.emit(IrOp.struct_new, new ValTypeRef(context) as ValType,
+          b.pushArgList(fields), b.addRef(new IrRefType(context)));
     } else {
-      let tuple = asWasmStruct(cx.valueTypeOf(captured));
-      if (tuple == null || tuple.fields.length != context.fields.length) {
-        throw new ZirUnsupported('sendable maker tuple shape');
-      }
-      for (var i = 0; i < context.fields.length; i += 1) {
-        let name = i32ToString(i);
-        values.push(b.emit(IrOp.struct_get, cx.fieldValType(tuple, name), captured,
-            b.addRef(new IrRefField(tuple, name))));
-      }
+      contextValue = b.emit(IrOp.ref_null, new ValTypeStructRef() as ValType, -1, -1);
     }
-    let fields = new Array<i32>(values.length);
-    for (var i = 0; i < values.length; i += 1) {
-      fields.push(cx.conformToSlot(values[i], context.fields[i].type, 'sendable maker capture'));
-    }
-    let contextValue = b.emit(IrOp.struct_new, new ValTypeRef(context) as ValType,
-        b.pushArgList(fields), b.addRef(new IrRefType(context)));
     let functionValue = b.emit(IrOp.ref_func, pair.fields[0].type, -1,
-        b.addRef(new IrRefFunc(closure)));
-    let made = b.emit(IrOp.struct_new, new ValTypeRef(pair) as ValType,
-        b.pushArgList(growable<i32>([functionValue, contextValue])),
-        b.addRef(new IrRefType(pair)));
+        b.addRef(new IrRefFunc(impl)));
+    let write = b.emit(IrOp.ref_func, new ValTypeRef(writer.signature) as ValType, -1,
+        b.addRef(new IrRefFunc(writer)));
+    let made = b.emit(IrOp.struct_new, new ValTypeRef(held) as ValType,
+        b.pushArgList(growable<i32>([functionValue, contextValue, write])),
+        b.addRef(new IrRefType(held)));
     b.ret(cx.coerceTo(made, this.func.signature.returns[0]));
+    return b.finish();
+  }
+
+  /**
+   * The writer of a function that has a `sendable` type
+   * (`WasmFunction.sendableWriter`), which takes the context of a value
+   * of the function and a message writer. It calls the standard
+   * library function that writes the number of the function's maker,
+   * with the values the context holds: the one captured variable's
+   * value, or a tuple with an element for each field of the context
+   * struct, which is what the maker takes.
+   */
+  lowerSendableWriter(): IrBody {
+    let cx = this.#cx();
+    let {b} = cx;
+    let impl = this.func.sendableWriterFor as WasmFunction;
+    let converter = this.func.sendableWriterCalls;
+    let maker = impl.sendableMaker;
+    let context = impl.contextStruct;
+    let captures = context?.fields.length ?? 0;
+    let params = synthEntryParams(b, this.func);
+    if (converter == null || maker == null || params.length != 2 ||
+        converter.signature.params.length != (if (captures > 0) 3 else 2)) {
+      throw new ZirUnsupported('sendable writer shape');
+    }
+    let number = this.wasm.functionNumberOf(maker);
+    if (number < 0) {
+      throw new ZirUnsupported('sendable writer of a maker without a number');
+    }
+    let sig = converter.signature;
+    let args = growable<i32>([b.constI32(number, new ValTypeI32())]);
+    if (context != null && captures > 0) {
+      let contextType = new ValTypeRef(context) as ValType;
+      let held = b.emit(IrOp.ref_cast, contextType, params[0], b.internType(contextType));
+      let values = new Array<i32>(captures);
+      for (let field in context.fields) {
+        values.push(b.emit(IrOp.struct_get, field.type, held,
+            b.addRef(new IrRefField(context, field.name ?? ''))));
+      }
+      if (captures == 1) {
+        args.push(cx.conformToSlot(values[0], sig.params[1], 'sendable writer capture'));
+      } else {
+        let tuple = asWasmStruct(sig.params[1]);
+        if (tuple == null || tuple.fields.length != captures) {
+          throw new ZirUnsupported('sendable writer tuple shape');
+        }
+        let elements = new Array<i32>(captures);
+        for (var i = 0; i < captures; i += 1) {
+          elements.push(cx.conformToSlot(values[i], tuple.fields[i].type, 'sendable writer capture'));
+        }
+        args.push(b.emit(IrOp.struct_new, new ValTypeRef(tuple) as ValType,
+            b.pushArgList(elements), b.addRef(new IrRefType(tuple))));
+      }
+    }
+    args.push(castToConcreteRef(b, params[1], sig.params[sig.params.length - 1]));
+    b.callFunc(b.addRef(new IrRefFunc(converter)), args, null);
+    b.retVoid();
     return b.finish();
   }
 

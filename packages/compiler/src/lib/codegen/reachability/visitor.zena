@@ -321,6 +321,11 @@ export final class TypeLowerer implements TypeLowererInterface {
       let contextStruct = getClosureStruct(this.pass.wasm, eraseType(t) as FunctionType);
       this.pass.markTypeReached(contextStruct);
       this.pass.noteClosureStruct(contextStruct);
+      if (t.isSendable) {
+        // A value of a `sendable` function type is held as a struct of
+        // its own (`WasmModule.sendableClosureStruct`).
+        this.pass.markTypeReached(this.pass.wasm.sendableClosureStruct(contextStruct));
+      }
 
       if (t.functionSymbolId != noSymbolId) {
         let specializer = this.pass.specializer;
@@ -4408,16 +4413,13 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       }
     }
 
-    // A function handed to another instance. A closure's maker and
-    // number are registered with the closure (`noteSendableClosure`).
+    // A function's name that gets a `sendable` type. A closure's maker
+    // and writer are registered with the closure, in `analysis.zena`.
     for (let sendable in summary.sendableFunctions) {
-      // A value of a `sendable` function type calls no converter.
-      if (sendable.isFunctionValue) { continue; }
+      let named = sendable.node;
       let functionType = resolveType(sendable.functionType);
-      let {environment} = sendable;
-      if (functionType is FunctionType) {
-        this.noteSendableConverter(functionType,
-            if (environment != null) resolveType(environment) else null, model);
+      if (named is Identifier && functionType is FunctionType) {
+        this.#noteSendableName(named, model, functionType);
       }
     }
 
@@ -5696,10 +5698,14 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     );
   }
 
-  discoverIdentifierReferenceAsValue(ident: Identifier, model: SemanticModel, nodeType: Type): void {
-    if (!(nodeType is FunctionType)) {
+  discoverIdentifierReferenceAsValue(ident: Identifier, model: SemanticModel, asWritten: Type): void {
+    if (!(asWritten is FunctionType)) {
       return;
     }
+    // A name where a `sendable` function type is expected has that type
+    // on its node. Its function value is made as an ordinary one
+    // (`OpenRefSendableFunction`).
+    let nodeType = if (asWritten.isSendable) asWritten.withSendable(false) else asWritten;
     let sym = model.resolve(ident);
     if (sym == null) {
       return;
@@ -5807,11 +5813,43 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     if (model.getFunctionIdReference(ident) != null) {
       this.#numberFunction(ident, model, nodeType);
     }
-    // The name of a function handed to another instance.
-    let sendableSite = model.getSendableFunction(ident);
-    if (sendableSite != null && !sendableSite.isFunctionValue) {
-      this.noteSendableConverter(nodeType, null, model);
+    if (asWritten.isSendable && model.getSendableFunction(ident) != null) {
+      this.#noteSendableName(ident, model, asWritten);
     }
+  }
+
+  /**
+   * Registers what the function `ident` names needs to have the
+   * `sendable` type `type`, which the checker gave the name
+   * (`SemanticModel.getSendableFunction`): the maker and the writer of
+   * its value wrapper.
+   */
+  #noteSendableName(ident: Identifier, model: SemanticModel, type: FunctionType): void {
+    if (!isConcrete(type)) {
+      // A walk of a generic body under its own type parameters: the
+      // walk of each specialization names the function.
+      return;
+    }
+    let sym = model.resolve(ident);
+    if (sym != null) {
+      // The key the function value under the name has, which
+      // `ir/open-specialize.zena` makes for an `OpenRefFuncValue`.
+      let target = sym.resolveTarget().id;
+      let ordinary = type.withSendable(false);
+      let {typeArguments} = ordinary;
+      let keyName = if (typeArguments != null && typeArguments.length > 0) {
+        getSpecializedFunctionKeyName(target, typeArguments,
+            this.pass.wasm.genericOverloadOf(target, ordinary))
+      } else {
+        i32ToString(target as i32)
+      };
+      let key = getFunctionValueWrapperKey(keyName, ordinary);
+      if (let (true, wrapper) = this.pass.wasm.functionValueWrappers.get(key)) {
+        this.noteSendableFunction(wrapper, type, null, model);
+        return;
+      }
+    }
+    throw new Error(`no function value was registered for '${ident.name}', which gets a sendable type`);
   }
 
   /**
@@ -5838,89 +5876,107 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
   }
 
   /**
-   * Reaches the function of the standard library that makes the
-   * `SendableFunction<F>` of a function handed to another instance:
-   * of a function of the type `functionType` whose captured values
-   * cross as `environment`, which is null for a function that captured
-   * nothing. The specialization is kept where lowering finds it
-   * (`WasmModule.sendableConverters`).
+   * The function of the standard library that writes a function of a
+   * `sendable` type into a message: a function of the type
+   * `functionType` whose captured values cross as `environment`, which
+   * is null for a function that captured nothing. It is specialized
+   * once for the two types (`WasmModule.sendableConverters`).
+   *
+   * Null in a program without the worker library, which has no
+   * messages to write a function into.
    */
-  noteSendableConverter(functionType: FunctionType, environment: Type | null,
-      model: SemanticModel): void {
-    if (!isConcrete(functionType) || (environment != null && !isConcrete(environment))) {
-      // A walk of a generic body under its own type parameters.
-      return;
-    }
+  #sendableConverter(functionType: FunctionType, environment: Type | null,
+      model: SemanticModel): WasmFunction | null {
     let wasm = this.pass.wasm;
     let key = sendableConverterKey(functionType, environment);
     if (let (true, existing) = wasm.sendableConverters.get(key)) {
       this.pass.markFunctionReached(existing);
-      return;
+      return existing;
     }
     let name = if (environment != null) sendableClosureFunction else sendableFunctionFunction;
     let declared = this.#findStdlibFunction(messageLibrary, name);
     if (declared == null) {
-      throw new Error(`No file of standard library '${messageLibrary}' declares '${name}'`);
+      return null;
     }
     let (generic, _) = declared;
-    this.pass.typeLowerer.discoverType(functionType, model);
     let typeArguments = new Array<Type>();
     if (environment != null) {
       this.pass.typeLowerer.discoverType(environment, model);
       typeArguments.push(environment);
     }
     typeArguments.push(functionType);
-    wasm.sendableConverters[key] =
+    let converter =
         this.pass.specializer.instantiateGenericFunction(generic.id, typeArguments, null);
+    wasm.sendableConverters[key] = converter;
+    return converter;
   }
 
   /**
-   * Registers what a closure handed to another instance needs
-   * (`SemanticModel.getSendableFunction`), beside its function
-   * `closure`: `functionType` is the closure's type and `environment`
-   * the type its captured values cross as, null for none.
+   * Registers what the function `impl` needs to have the `sendable`
+   * type `functionType`: `impl` is a closure's function or the value
+   * wrapper of a top-level function, and `environment` is the type its
+   * captured values cross as, null for none
+   * (`SemanticModel.getSendableFunction`).
    *
-   * A closure that captured nothing is found in the other instance by
-   * its own function's number, as a named function is by its
-   * wrapper's. A closure with captures gets a maker, a function of the
-   * captured values that makes the closure
-   * (`WasmFunction.sendableMaker`), and the maker gets the number.
+   * In a program with the worker library the function gets a maker and
+   * a writer (`WasmFunction.sendableMaker`, `sendableWriter`). The
+   * maker gets a number, which is how the other instance finds it. In
+   * a program without the library nothing can send a function, and a
+   * value of the type holds no writer.
    */
-  noteSendableClosure(closure: WasmFunction, functionType: FunctionType,
+  noteSendableFunction(impl: WasmFunction, functionType: FunctionType,
       environment: Type | null, model: SemanticModel): void {
+    if (!isConcrete(functionType) || (environment != null && !isConcrete(environment))) {
+      // A walk of a generic body under its own type parameters.
+      return;
+    }
     let wasm = this.pass.wasm;
     this.pass.typeLowerer.discoverType(functionType, model);
-    let held = getClosureStruct(wasm, functionType);
-    if (asWasmSignature(held.fields[0].type) !== closure.signature) {
-      // The checker lets a closure cross as a type it is held as
-      // (`sendableFunctionAccepts`).
-      throw new Error(`The closure '${closure.name ?? ''}' is not held as a function of the type it crosses as`);
+    let closure = getClosureStruct(wasm, functionType);
+    if (asWasmSignature(closure.fields[0].type) !== impl.signature) {
+      // The checker gives a function a `sendable` type that it is held
+      // as (`sendableFunctionAccepts`).
+      throw new Error(`The function '${impl.name ?? ''}' is not held as a function of the sendable type it gets`);
     }
-    this.pass.reachablyNamedClosures.add(held);
-    this.noteSendableConverter(functionType, environment, model);
-    if (environment == null) {
-      wasm.addNumberedFunction(closure, functionType);
+    this.pass.reachablyNamedClosures.add(closure);
+    this.pass.markTypeReached(wasm.sendableClosureStruct(closure));
+    if (impl.sendableWriter != null) {
       return;
     }
-    if (closure.sendableMaker != null) {
+    let converter = this.#sendableConverter(functionType, environment, model);
+    if (converter == null) {
       return;
     }
-    this.pass.typeLowerer.discoverType(environment, model);
-    let makerType = new FunctionType(growable<Type>([environment]), functionType);
-    this.pass.typeLowerer.discoverType(makerType, model);
+
+    let makerParameters = new GrowableArray<Type>();
     let params = growable<ValType>([new ValTypeStructRef()]);
-    mapParamTypeToWasmParams(wasm, environment, params);
+    if (environment != null) {
+      this.pass.typeLowerer.discoverType(environment, model);
+      makerParameters.push(environment);
+      mapParamTypeToWasmParams(wasm, environment, params);
+    }
+    let makerType = new FunctionType(makerParameters, functionType);
+    this.pass.typeLowerer.discoverType(makerType, model);
     let returns = new Array<ValType>();
     mapReturnTypeToWasmResults(wasm, functionType, returns);
     let maker = new WasmFunction(wasm.getSignature(params, returns), null, model);
-    maker.name = `${closure.name ?? 'closure'}_sendable_maker`;
-    maker.sendableMakerFor = closure;
+    maker.name = `${impl.name ?? 'function'}_sendable_maker`;
+    maker.sendableMakerFor = impl;
     maker.isReferenceTaken = true;
-    closure.sendableMaker = maker;
+    impl.sendableMaker = maker;
     wasm.addFunction(maker);
     this.pass.markFunctionReached(maker);
     wasm.addNumberedFunction(maker, makerType);
     this.pass.reachablyNamedClosures.add(getClosureStruct(wasm, makerType));
+
+    let writer = new WasmFunction(wasm.sendableWriterSignature(), null, model);
+    writer.name = `${impl.name ?? 'function'}_sendable_writer`;
+    writer.sendableWriterFor = impl;
+    writer.sendableWriterCalls = converter;
+    writer.isReferenceTaken = true;
+    impl.sendableWriter = writer;
+    wasm.addFunction(writer);
+    this.pass.markFunctionReached(writer);
   }
 
   registerWrapper(keyName: String, ft: FunctionType, targetWasmFunc: WasmFunction, model: SemanticModel): void {

@@ -1,16 +1,13 @@
-// Functions written as the argument for a `SendableFunction<F>`
-// parameter: each is written to a message and built again from it, as
-// another instance of the program would build it. Here both ends are
-// one instance. `pool_test.zena` sends such functions to workers.
+// Values of `sendable` function types that cross to a worker: each is
+// written to a message with the values it captured and built again in
+// the worker. `pool_test.zena` has the pool's own behavior.
 import { suite, test } from 'zena:test';
 import { equal } from 'zena:assert';
-import {
-  MessageReader, MessageWriter, Sendable, SendableFunction, byteChannel, readSendableFunction
-} from 'zena:worker';
+import { Borrow } from 'zena:core';
+import { Sendable, WorkerPool } from 'zena:worker';
 
-type Count = () => i32;
-type Scale = (value: i32) => i32;
-type Describe = () => String;
+type Count = sendable () => i32;
+type Scale = sendable (value: i32) => i32;
 
 function countOver(text: String, limit: i32) {
   return if (text.utf8.length > limit) 1 else 0;
@@ -24,33 +21,35 @@ function double(value: i32) {
   return value * 2;
 }
 
+function same<T>(value: T) {
+  return value;
+}
+
 final class Limits implements Sendable {
   low: i32;
   high: i32;
   new(this.low, this.high);
 }
 
-/** Writes `sent`, sends the message through a channel, and reads the function back. */
-async function crossing<F>(sent: SendableFunction<F>): Future<F> {
-  let (sender, receiver) = byteChannel(1);
-  using writer = new MessageWriter();
-  sent.writeTo(writer);
-  await sender.sendMessage(writer);
-  using reader = new MessageReader();
-  await receiver.receiveMessage(reader);
-  let result = readSendableFunction<F>(reader);
-  equal(reader.remaining, 0);
-  return result;
-}
-
-/** Gives back the function it is handed, which the call converted. */
-function held(work: SendableFunction<Count>) {
+/** Gives back the function it is handed, which has its type already. */
+function held(work: Count) {
   return work;
 }
 
-/** Passes on a function that the caller's call converted. */
-async function relayed(work: SendableFunction<Count>): Future<Count> {
-  return await crossing<Count>(work);
+/** Runs a function that got its type where the caller wrote it. */
+function relayed(pool: Borrow<WorkerPool>, work: Count): Future<i32> {
+  return pool.run(work);
+}
+
+/** A function that is kept in a field before it runs. */
+final class Job {
+  work: Count;
+  new(this.work);
+}
+
+/** Makes a closure in a function that has returned when the closure runs. */
+function adder(base: i32): Scale {
+  return (value) => base + value;
 }
 
 /** A closure written in a method, which uses the method's parameters. */
@@ -58,87 +57,106 @@ final class Counter {
   limit: i32;
   new(this.limit);
 
-  async over(text: String): Future<i32> {
+  over(pool: Borrow<WorkerPool>, text: String): Future<i32> {
     let limit = this.limit;
-    let count = await crossing<Count>(() => countOver(text, limit));
-    return count();
+    return pool.run(() => countOver(text, limit));
   }
 }
 
 export let tests = suite('sendable functions', () => {
-  test('a closure crosses with the two values it captured', async () => {
-    let texts = ['short', 'a longer text'];
-    let limits = [6, 6];
-    let results = new GrowableArray<i32>();
-    for (let i in 0..texts.length) {
-      let text = texts[i];
-      let limit = limits[i];
-      let count = await crossing<Count>(() => countOver(text, limit));
-      results.push(count());
-    }
-    equal(results[0], 0);
-    equal(results[1], 1);
-  });
-
-  test('a closure crosses with the one value it captured', async () => {
-    let factors = [3, 5];
-    var total = 0;
-    for (let factor in factors) {
-      let scale = await crossing<Scale>((value) => value * factor);
-      total += scale(10);
-    }
-    equal(total, 80);
-  });
-
   test('captured values of one type keep their places', async () => {
-    let numbers = [3, 1];
+    using pool = WorkerPool.create(1);
+    let numbers = [3, 1, 10];
     let factor = numbers[0];
     let offset = numbers[1];
-    let scale = await crossing<Scale>((value) => value * factor + offset);
-    equal(scale(10), 31);
+    let value = numbers[2];
+    equal(await pool.run(() => value * factor + offset), 31);
+    let scaled = await pool.map(numbers, (number) => number * factor + offset);
+    equal(scaled[2], 31);
   });
 
-  test('a closure that captured nothing crosses without values', async () => {
-    let count = await crossing<Count>(() => seven() + 1);
-    equal(count(), 8);
+  test('a closure made with `sendable` before it crosses', async () => {
+    using pool = WorkerPool.create(1);
+    let words = ['short', 'a longer text'];
+    let limit = words[0].utf8.length;
+    let long = words[1];
+    let count = sendable () => countOver(long, limit);
+    equal(await pool.run(count), 1);
+    // The value is still an ordinary function here.
+    equal(count(), 1);
   });
 
   test('the name of a top-level function crosses', async () => {
-    let count = await crossing<Count>(seven);
-    equal(count(), 7);
-    let scale = await crossing<Scale>(double);
-    equal(scale(21), 42);
+    using pool = WorkerPool.create(1);
+    equal(await pool.run(seven), 7);
+    let numbers = [1, 21];
+    let doubled = await pool.map(numbers, double);
+    equal(doubled[0], 2);
+    equal(doubled[1], 42);
+  });
+
+  test('the name of a generic function crosses as one specialization', async () => {
+    using pool = WorkerPool.create(1);
+    let numbers = [4, 5];
+    let texts = ['four', 'five'];
+    let sameNumbers = await pool.map<i32, i32>(numbers, same);
+    let sameTexts = await pool.map<String, String>(texts, same);
+    equal(sameNumbers[1], 5);
+    equal(sameTexts[0], 'four');
   });
 
   test('a captured instance and a captured record cross as copies', async () => {
+    using pool = WorkerPool.create(1);
     let bounds = [2, 9];
     let limits = new Limits(bounds[0], bounds[1]);
     let named = {name: 'range', width: bounds[1] - bounds[0]};
-    let describe = await crossing<Describe>(
+    let text = await pool.run(
         () => `${named.name}: ${limits.low}..${limits.high} (${named.width})`);
-    equal(describe(), 'range: 2..9 (7)');
+    equal(text, 'range: 2..9 (7)');
   });
 
-  test('captured values are copied when the function is written', async () => {
+  test('captured values are copied each time the function is sent', async () => {
+    using pool = WorkerPool.create(1);
     let list = new GrowableArray<i32>();
     list.push(1);
     let sent = held(() => list.length);
     list.push(2);
-    let count = await crossing<Count>(sent);
+    // The closure holds the list, and not a copy made when it was
+    // written.
+    equal(sent(), 2);
+    equal(await pool.run(sent), 2);
     list.push(3);
-    equal(count(), 2);
+    equal(sent(), 3);
+    equal(await pool.run(sent), 3);
   });
 
-  test('a function that was converted is passed on as it is', async () => {
+  test('a function that has its type is passed on and kept', async () => {
+    using pool = WorkerPool.create(1);
     let words = ['one', 'three'];
     let word = words[1];
-    let count = await relayed(() => word.utf8.length);
-    equal(count(), 5);
+    equal(await relayed(pool, () => word.utf8.length), 5);
+    let job = new Job(() => word.utf8.length + 1);
+    equal(await pool.run(job.work), 6);
+    let add = adder(word.utf8.length);
+    let sums = await pool.map([1, 2], add);
+    equal(sums[0], 6);
+    equal(sums[1], 7);
+  });
+
+  test('one value crosses twice', async () => {
+    using pool = WorkerPool.create(2);
+    let numbers = [20];
+    let number = numbers[0];
+    let work: Count = () => number + 1;
+    let first = pool.run(work);
+    let second = pool.run(work);
+    equal(await first + await second, 42);
   });
 
   test('a closure in a method crosses', async () => {
+    using pool = WorkerPool.create(1);
     let counter = new Counter(6);
-    equal(await counter.over('short'), 0);
-    equal(await counter.over('a longer text'), 1);
+    equal(await counter.over(pool, 'short'), 0);
+    equal(await counter.over(pool, 'a longer text'), 1);
   });
 });

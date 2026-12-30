@@ -2788,6 +2788,17 @@ export function getClosureStruct(wasm: WasmModule, ftVal: anyref): WasmStruct {
   return st;
 }
 
+/**
+ * The struct a value of the function type `type` is held as: the
+ * closure struct of its signature (`getClosureStruct`), or for a
+ * `sendable` type the subtype of it that also refers to the function's
+ * writer (`WasmModule.sendableClosureStruct`).
+ */
+export function heldClosureStruct(wasm: WasmModule, type: FunctionType): WasmStruct {
+  let closure = getClosureStruct(wasm, type);
+  return if (type.isSendable) wasm.sendableClosureStruct(closure) else closure;
+}
+
 export function getCellStruct(wasm: WasmModule, valType: ValType): WasmStruct {
   let valTypeNull = match (valType) {
     case ValTypeRef {target}: new ValTypeRefNull(target)
@@ -2961,8 +2972,8 @@ export function typeToValType(wasm: WasmModule, t: Type): ValType {
   case ThisType: new ValTypeAnyRef()
   case NeverType: new ValTypeVoid()
   case HoleType: new ValTypeI32()
-  case FunctionType: {
-    new ValTypeRef(getClosureStruct(wasm, t))
+  case FunctionType as ft: {
+    new ValTypeRef(heldClosureStruct(wasm, ft))
   }
   case UnionType as ut: {
     var hasVoid = false;

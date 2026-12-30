@@ -13,9 +13,9 @@
  * imports:
  *
  * 1. From every function of the libraries being checked, to find the
- *    crossing points: a closure or a function's name written as the
- *    argument for a `SendableFunction<F>` parameter, and a function's
- *    name written for a `FunctionId<F>` parameter.
+ *    crossing points: a closure or a function's name that gets a
+ *    `sendable` function type, and a function's name written for a
+ *    `FunctionId<F>` parameter.
  * 2. From the functions that cross, to collect the reach, which is all
  *    the code that can run in a worker. Each use of ordinary module
  *    state in it is reported at a crossing point, with the calls that
@@ -494,8 +494,7 @@ function crossingsIn(
     if (refIndex < 0 || refIndex >= body.refTable.length) { continue; }
     let ref = body.refTable[refIndex];
     if (ref is OpenRefFuncValue) {
-      // The name of a function, for a `FunctionId<F>` parameter or a
-      // `SendableFunction<F>` one.
+      // The name of a function, for a `FunctionId<F>` parameter.
       if (!ref.isFunctionId) { continue; }
       let target = program.resolveTopLevel(ref.unitPath, ref.symbolId, ref.name);
       let callNode: Node | null = if (nodes != null && inst < nodes.length) {
@@ -514,10 +513,9 @@ function crossingsIn(
         found.push(new WorkerCrossing(
           target, node as Node, fn.unitPath, ref.functionType, ref.environment,
         ));
-      } else if (node is Identifier && ref.isFunctionValue && unit != null) {
+      } else if (node is Identifier && unit != null) {
         // The name of a function where a `sendable` function type is
-        // expected. A name for a `SendableFunction<F>` parameter is the
-        // `OpenRefFuncValue` above.
+        // expected.
         let named = unit.model.resolve(node)?.resolveTarget();
         let target = if (named != null) {
           program.resolveTopLevel(named.modulePath, named.id, named.name)

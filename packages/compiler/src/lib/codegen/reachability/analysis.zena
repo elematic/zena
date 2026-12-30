@@ -2481,6 +2481,13 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
         this.markTypeReached(pair.value);
       }
     }
+    // The struct a `sendable` function value is held as, with the
+    // closure struct it extends.
+    for (let pair in this.wasm.sendableClosureStructs) {
+      if (this.reachablyNamedClosures.has(pair.key)) {
+        this.markTypeReached(pair.value);
+      }
+    }
     for (let cell in this.tryCellStructs) {
       this.markTypeReached(cell);
     }
@@ -5818,21 +5825,31 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
         this.wasm.addFunction(wasmFunc);
         this.markFunctionReached(wasmFunc);
 
-        // A closure handed to another instance.
+        // A closure that gets a `sendable` function type.
         let sendableSite = model.getSendableFunction(funcExpr);
-        if (sendableSite != null && !sendableSite.isFunctionValue) {
-          // The type it crosses as, which can differ from the closure's
-          // own in a return type that is held the same way.
-          let inClass = (type: Type) => if (classType != null) {
-            substituteTypeParamsInClassContext(this.wasm, classType, type)
-          } else {
-            type
+        if (sendableSite != null) {
+          // The type it gets, which can differ from the closure's own
+          // in a return type that is held the same way, at this
+          // class's and this function's type arguments.
+          let here = (type: Type) => {
+            let inClass = if (classType != null) {
+              substituteTypeParamsInClassContext(this.wasm, classType, type)
+            } else {
+              type
+            };
+            return if (closureKey.specializesFunction()) {
+              substituteTypeParamsInCodegen(this.wasm,
+                  enclosingFnParams as Array<TypeParameterType>,
+                  typeArguments as Array<Type>, inClass)
+            } else {
+              inClass
+            };
           };
-          let crossesAs = inClass(sendableSite.functionType);
+          let sendableType = here(sendableSite.functionType);
           let captured = sendableSite.environment;
-          if (crossesAs is FunctionType) {
-            this.visitor.noteSendableClosure(wasmFunc, crossesAs,
-                if (captured != null) inClass(captured) else null, model);
+          if (sendableType is FunctionType) {
+            this.visitor.noteSendableFunction(wasmFunc, sendableType,
+                if (captured != null) here(captured) else null, model);
           }
         }
       }

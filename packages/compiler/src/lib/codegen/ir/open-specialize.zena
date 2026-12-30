@@ -47,14 +47,14 @@ import {
   getSpecializedName, getStaticMethodWrapperKeyName,
   getTypeKeyForSpecialization, isPresentWordName, mixinScopeOfNode,
   parseFloatLiteral, parseI32WithHex, parseI64OrU64Literal,
-  pendingSomeTuple, presentWordCount, presentWordName, sendableConverterKey, unwrapAliases,
+  pendingSomeTuple, presentWordCount, presentWordName, unwrapAliases,
 } from '../codegen-utils.zena';
 import { findDeclaration } from '../lookup.zena';
 import {
   eraseTypeParameters, findExtendedWellKnownInterface,
   findImplementedWellKnownInterface, getCellKey, getCellStruct,
   getClassTypeParameters, getClosureKey, getClosureStruct, getNonNullableType,
-  inlineLayoutOf, inlineParamLayoutOf, inlineRecordParamOf,
+  heldClosureStruct, inlineLayoutOf, inlineParamLayoutOf, inlineRecordParamOf,
   interfaceCallSlotName, sortedOptionalNames, substituteTypeParamsInCodegen,
   substituteTypeParamsInFunctionContext, typeToValTypeWithSub,
   unwrapExtensionType,
@@ -71,7 +71,7 @@ import {
 import {
   ClassCodegenInfo, ExplosionSpec, RecordDispatchInfo, WasmArray, WasmFunction,
   WasmGlobal, WasmModule, WasmStruct, asWasmArray, asWasmSignature, asWasmStruct,
-  isValSubtype,
+  closureStructHeldAs, isValSubtype, sendableWriteField,
 } from '../wasm-module.zena';
 import { runBlockCleanup } from './blockmerge.zena';
 import { IrBuilder } from './builder.zena';
@@ -888,6 +888,26 @@ function closureFunctionOf(wasm: WasmModule, func: WasmFunction,
     }
   }
   throw new ZirUnsupported('open-specialize: closure impl not registered');
+}
+
+/**
+ * The value wrapper of the top-level function that `ref` names, at the
+ * type arguments of `func`.
+ */
+function functionValueWrapperOf(wasm: WasmModule, func: WasmFunction,
+    ref: OpenRefFuncValue): WasmFunction {
+  let fnT = subType(wasm, func, ref.fnType) as FunctionType;
+  let keyName = if (ref.typeArgs != null && ref.typeArgs.length > 0) {
+    getSpecializedFunctionKeyName(ref.symbolId, subTypeArgs(wasm, func, ref.typeArgs),
+        wasm.genericOverloadOf(ref.symbolId, ref.fnType))
+  } else {
+    i32ToString(ref.symbolId as i32)
+  };
+  if (let (true, wrapper) =
+      wasm.functionValueWrappers.get(getFunctionValueWrapperKey(keyName, fnT))) {
+    return wrapper;
+  }
+  throw new ZirUnsupported(`open-specialize: function value wrapper '${ref.name}' missing`);
 }
 
 function subType(wasm: WasmModule, func: WasmFunction, t: Type) {
@@ -3121,17 +3141,7 @@ function emitConcreteInst(
     }
     if (ref is OpenRefFuncValue) {
       let fnT = subType(wasm, func, ref.fnType) as FunctionType;
-      let keyName = if (ref.typeArgs != null && ref.typeArgs.length > 0) {
-        getSpecializedFunctionKeyName(ref.symbolId, subTypeArgs(wasm, func, ref.typeArgs),
-            wasm.genericOverloadOf(ref.symbolId, ref.fnType))
-      } else {
-        i32ToString(ref.symbolId as i32)
-      };
-      let wrapperKey = getFunctionValueWrapperKey(keyName, fnT);
-      let wrapper = if (let (true, w) = wasm.functionValueWrappers.get(wrapperKey)) w else null;
-      if (wrapper == null) {
-        throw new ZirUnsupported(`open-specialize: function value wrapper '${ref.name}' missing`);
-      }
+      let wrapper = functionValueWrapperOf(wasm, func, ref);
       if (ref.isFunctionId) {
         let num = wasm.functionNumberOf(wrapper);
         if (num < 0) {
@@ -3185,54 +3195,55 @@ function emitConcreteInst(
       );
       return if (vt != null) coerceToExpectedRef(b, cx, pair, vt) else pair;
     }
-    if (ref is OpenRefSendableFunction && ref.isFunctionValue) {
-      // A value of a `sendable` function type is held as any function
-      // value is, so the operand is the result.
-      if (openBody.extra[av] != 1) {
-        throw new ZirUnsupported('open-specialize: sendable function value operands');
-      }
-      let lanes = lookupOpenLanes(openBody.extra[av + 1], valMap, multiValMap);
-      if (lanes.length != 1) {
-        throw new ZirUnsupported('open-specialize: sendable function value shape');
-      }
-      return if (vt != null) coerceToExpectedRef(b, cx, lanes[0], vt) else lanes[0];
-    }
     if (ref is OpenRefSendableFunction) {
+      // The operand is the function value, made as an ordinary one. The
+      // result holds the same function and context, and beside them the
+      // function's writer (`WasmModule.sendableClosureStruct`).
       let functionType = subType(wasm, func, ref.functionType);
-      let crossesAs = ref.environment;
-      let environment = if (crossesAs != null) subType(wasm, func, crossesAs) else null;
-      let key = sendableConverterKey(functionType, environment);
-      let converter = if (let (true, c) = wasm.sendableConverters.get(key)) c else null;
-      if (converter == null) {
-        throw new ZirUnsupported('open-specialize: sendable function converter not registered');
+      if (openBody.extra[av] != 1 || !(functionType is FunctionType)) {
+        throw new ZirUnsupported('open-specialize: sendable function operands');
       }
-      // The converter takes the id of the function to find in the other
-      // instance, and then the captured values.
-      let args = new Array<i32>();
+      let operand = openBody.extra[av + 1];
+      let lanes = lookupOpenLanes(operand, valMap, multiValMap);
+      if (lanes.length != 1) {
+        throw new ZirUnsupported('open-specialize: sendable function shape');
+      }
       let {node} = ref;
-      if (node is FunctionExpression) {
-        let impl = closureFunctionOf(wasm, func, node);
-        let number = wasm.functionNumberOf(impl.sendableMaker ?? impl);
-        if (number < 0) {
-          throw new ZirUnsupported('open-specialize: sendable closure without a number');
-        }
-        args.push(b.constI32(number, new ValTypeI32()));
+      let named = if (openBody.op(operand) == IrOp.call) {
+        openBody.refTable[openBody.b[operand]]
+      } else {
+        null
+      };
+      if (!(node is FunctionExpression) && !(named is OpenRefFuncValue)) {
+        throw new ZirUnsupported('open-specialize: sendable function of no function');
       }
-      let argc = openBody.extra[av];
-      for (var i = 0; i < argc; i += 1) {
-        for (let lane in lookupOpenLanes(openBody.extra[av + 1 + i], valMap, multiValMap)) {
-          args.push(lane);
-        }
+      let impl = if (node is FunctionExpression) {
+        closureFunctionOf(wasm, func, node)
+      } else {
+        functionValueWrapperOf(wasm, func, named as OpenRefFuncValue)
+      };
+      let closure = getClosureStruct(wasm, functionType);
+      let held = heldClosureStruct(wasm, functionType);
+      let writeIndex = held.fieldIndexByName(sendableWriteField);
+      if (held === closure || writeIndex < 0 ||
+          !isValSubtype(cx.valueTypeOf(lanes[0]), new ValTypeRef(closure))) {
+        throw new ZirUnsupported('open-specialize: sendable function struct');
       }
-      let sig = converter.signature;
-      if (args.length != sig.params.length || sig.returns.length != 1) {
-        throw new ZirUnsupported('open-specialize: sendable function converter shape');
-      }
-      let coerced = new Array<i32>(args.length);
-      for (var i = 0; i < args.length; i += 1) {
-        coerced.push(cx.conformToSlot(args[i], sig.params[i], 'sendable function argument'));
-      }
-      let made = b.callFunc(b.addRef(new IrRefFunc(converter)), coerced, sig.returns[0]);
+      let target = b.emit(IrOp.struct_get, closure.fields[0].type, lanes[0],
+          b.addRef(new IrRefField(closure, 'func')));
+      let context = b.emit(IrOp.struct_get, closure.fields[1].type, lanes[0],
+          b.addRef(new IrRefField(closure, 'ctx')));
+      // A program without the worker library has no writers.
+      let writer = impl.sendableWriter;
+      let write = if (writer != null) {
+        b.emit(IrOp.ref_func, new ValTypeRef(writer.signature) as ValType, -1,
+            b.addRef(new IrRefFunc(writer)))
+      } else {
+        b.emit(IrOp.ref_null, held.fields[writeIndex].type, -1, -1)
+      };
+      let made = b.emit(IrOp.struct_new, new ValTypeRef(held) as ValType,
+          b.pushArgList(growable<i32>([target, context, write])),
+          b.addRef(new IrRefType(held)));
       return if (vt != null) coerceToExpectedRef(b, cx, made, vt) else made;
     }
     if (ref is OpenRefClosureNew) {
@@ -3334,8 +3345,8 @@ function emitConcreteInst(
         throw new ZirUnsupported('open-specialize: closure call missing callee');
       }
       let callee = lookupVal(openBody.extra[av + 1], valMap);
-      let closureStruct = asWasmStruct(cx.valueTypeOf(callee));
-      if (closureStruct == null || closureStruct.fields.length != 2) {
+      let closureStruct = closureStructHeldAs(asWasmStruct(cx.valueTypeOf(callee)));
+      if (closureStruct == null) {
         throw new ZirUnsupported('open-specialize: closure call callee shape');
       }
       let sig = asWasmSignature(closureStruct.fields[0].type);
