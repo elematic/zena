@@ -281,7 +281,7 @@ describe('wasi-cli: unmodified zena-component CLIs', () => {
       'expected zebra --migrate to write /work/zebra.json',
     );
     const parsed = JSON.parse(migrated);
-    assert.equal(parsed.scripts.build.command, 'echo hi');
+    assert.equal(parsed.tasks.build.command, 'echo hi');
   });
 
   it('compiles a Zena CLI with unmodified zena.wasm and runs the output component', async () => {
