@@ -178,6 +178,23 @@ export final class OpenPresplitContext {
   );
 }
 
+/**
+ * Ensures the enclosing top-level statement or class member of `node` has been
+ * body-checked when `model` deferred body checking on a warm `.zir` cache hit
+ * (e.g. after a `.zir` decode miss or for a body not present in the bundle).
+ */
+export function ensureNodeBodyChecked(model: SemanticModel, node: Node | null): void {
+  let deferred = model.deferredBodies;
+  if (deferred == null) {
+    return;
+  }
+  var cur = node;
+  while (cur != null) {
+    deferred.checkBodyOfNode(cur.id as i32);
+    cur = model.getParent(cur);
+  }
+}
+
 function getOrBuildPresplitOpenBody(
   wasm: WasmModule,
   model: SemanticModel,
@@ -186,6 +203,7 @@ function getOrBuildPresplitOpenBody(
   needSources: boolean,
   label: String,
   build: () => OpenLowerResult,
+  checkNode: Node | null = null,
 ): OpenBody {
   let modelCache = if (modelLocal) openCacheOf(model) else null;
   if (modelCache != null) {
@@ -198,6 +216,7 @@ function getOrBuildPresplitOpenBody(
       return cached;
     }
   }
+  ensureNodeBodyChecked(model, checkNode);
   let res = build();
   let built = res.body;
   if (built != null) {
@@ -249,6 +268,7 @@ export function tryOpenLowerPresplit(
         () => lowerClosureToOpenIrResult(
           node, openLex, func.name ?? '<closure>', func.model.sourcePath, func.model, needSources, openDecl,
         ),
+        node as Node,
       );
     }
   } else if (node is FunctionExpression && !func.isStatic && func.classType == null && func.structType == null &&
@@ -260,6 +280,7 @@ export function tryOpenLowerPresplit(
       () => lowerFunctionToOpenIrResult(
         node, func.name ?? '<anon>', func.model.sourcePath, func.model, needSources,
       ),
+      node as Node,
     );
   } else if (node is MethodDefinition && func.classType != null && allowDeclaring &&
       func.contextStruct == null && !func.capturesThis) {
@@ -280,6 +301,7 @@ export function tryOpenLowerPresplit(
       () => lowerMethodToOpenIrResult(
         node, openCt, func.name ?? '<method>', func.model.sourcePath, func.model, needSources, openDecl,
       ),
+      node as Node,
     );
   }
   if (openBody == null) {
