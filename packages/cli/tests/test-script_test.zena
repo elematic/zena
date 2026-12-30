@@ -341,4 +341,68 @@ printf '%s\\n' '{"scripts":{"build":"echo hi"}}' > "$1/no-test-zebra/zebra.json"
       await scratch.remove();
     }
   });
+
+  test('validates target kinds across build/test/run and resolves default package paths', async (ctx) => {
+    let scratch = await Scratch.create('target-kinds');
+    try {
+      await write(
+        scratch.at('ws/zena-package.json'),
+        '{"workspace":{"packages":["packages/*"]}}\n',
+      );
+      await write(
+        scratch.at('ws/packages/lib/zena-package.json'),
+        `{
+  "name": "lib",
+  "scripts": {
+    "package": {"type": "zena:package", "target": "core"},
+    "test": {"type": "zena:test", "tests": "test/**/*_test.zena"}
+  }
+}
+`,
+      );
+      await write(
+        scratch.at('ws/packages/lib/src/main.zena'),
+        'export function answer(): i32 { return 42; }\n',
+      );
+      await write(
+        scratch.at('ws/packages/lib/test/lib_test.zena'),
+        passingSuite('lib'),
+      );
+
+      let zena = zenaIn(scratch, 'ws').set('NO_COLOR', '1');
+
+      // `zena build packages/lib` resolves the default `"package"` noun target without leading `./`.
+      let pkgBuild = await zena.run(['build', 'packages/lib']);
+      isTrue(pkgBuild.succeeded(), described(pkgBuild));
+      isTrue(pkgBuild.stdout.contains('packages/lib:package: ran'), pkgBuild.stdout);
+
+      // `zena test packages/lib` resolves `packages/lib:test` without leading `./`.
+      let pkgTest = await zena.run(['test', 'packages/lib']);
+      isTrue(pkgTest.succeeded(), described(pkgTest));
+      isTrue(pkgTest.stdout.contains('packages/lib:test: ran'), pkgTest.stdout);
+
+      // `zena build packages/lib:test` rejects a `zena:test` rule.
+      let buildTest = await zena.run(['build', 'packages/lib:test']);
+      equal(buildTest.exitCode, 1, described(buildTest));
+      isTrue(
+        buildTest.stderr.contains('is a zena:test target; run it with "zena test" or "zena run"'),
+        described(buildTest),
+      );
+
+      // `zena test packages/lib:package` rejects a `zena:package` rule (without `:test`).
+      let testPkg = await zena.run(['test', 'packages/lib:package']);
+      equal(testPkg.exitCode, 1, described(testPkg));
+      isTrue(
+        testPkg.stderr.contains('is a zena:package target; run it with "zena build" or "zena run"'),
+        described(testPkg),
+      );
+
+      // `zena run packages/lib:test` still runs any target.
+      let runTest = await zena.run(['run', '-f', 'packages/lib:test']);
+      isTrue(runTest.succeeded(), described(runTest));
+      isTrue(runTest.stdout.contains('packages/lib:test: ran'), runTest.stdout);
+    } finally {
+      await scratch.remove();
+    }
+  });
 });

@@ -11,7 +11,7 @@
 import { ArgParser, OptionType, ParsedArgs } from 'zena:args';
 import { Future } from 'zena:async';
 import { getArguments } from 'zena:cli';
-import { exists, isFile, readFile, writeFile } from 'zena:fs';
+import { exists, isDirectory, isFile, readFile, writeFile } from 'zena:fs';
 import { JsonArray, JsonObject, parseJson } from 'zena:json';
 import { AbsolutePath, extname } from 'zena:path';
 import { precompileModule } from 'zena:wasm';
@@ -20,7 +20,7 @@ import { format } from 'formatter';
 import { documentPackage, DocumentOptions } from 'zenadoc';
 import { packageToJson } from 'zenadoc/json';
 import { loadPackage } from 'zenadoc/package';
-import { BuildOutcome, buildTarget, reportBuild, reportMigration, watchTarget } from 'zebra/runner';
+import { BuildOutcome, TargetAction, buildTarget, reportBuild, reportMigration, watchTarget } from 'zebra/runner';
 import { ScriptRef } from 'zebra/wireit-config';
 import { migrateWorkspaceToZebra } from 'zebra/zebra-config';
 import { benchCommand } from './bench-run.zena';
@@ -586,7 +586,7 @@ async function build(
     console.error('Error: build takes one file or target');
     return 2;
   }
-  var argument = 'build';
+  var argument = '';
   if (positional.length == 1) {
     argument = positional[0];
     let path = resolveUserPath(argument);
@@ -616,6 +616,8 @@ async function build(
     useCache: !args.getFlag('no-cache'),
     verbose: options.verbose || args.getFlag('verbose'),
     extraArgs,
+    defaultScript: 'build',
+    action: TargetAction.Build,
   });
 }
 
@@ -703,6 +705,8 @@ async function run(args: ParsedArgs, options: Options): Future<i32> {
     useCache: !args.getFlag('no-cache'),
     verbose: options.verbose || args.getFlag('verbose'),
     extraArgs,
+    defaultScript: 'build',
+    action: TargetAction.Any,
   });
 }
 
@@ -737,14 +741,31 @@ async function test(
   let hasFilterOrExclude =
     args.hasOption('filter') || args.getMultiOption('exclude').length > 0;
   if (positional.length == 0 && !hasFilterOrExclude) {
-    return await buildScript('test', options, {
+    return await buildScript('', options, {
       jobs,
       watch: args.getFlag('watch'),
       force: args.getFlag('force'),
       useCache: !args.getFlag('no-cache'),
       verbose: options.verbose || args.getFlag('verbose'),
       extraArgs,
+      defaultScript: 'test',
+      action: TargetAction.Test,
     });
+  }
+  if (positional.length == 1 && !hasFilterOrExclude) {
+    let arg = positional[0];
+    if (await isZebraTestTargetArg(arg)) {
+      return await buildScript(arg, options, {
+        jobs,
+        watch: args.getFlag('watch'),
+        force: args.getFlag('force'),
+        useCache: !args.getFlag('no-cache'),
+        verbose: options.verbose || args.getFlag('verbose'),
+        extraArgs,
+        defaultScript: 'test',
+        action: TargetAction.Test,
+      });
+    }
   }
   if (extraArgs.length > 0) {
     console.error('Error: extra arguments after -- are only supported when running the test target');
@@ -885,45 +906,202 @@ type BuildScriptOptions = {
   useCache: boolean,
   verbose: boolean,
   extraArgs: Array<String>,
+  defaultScript: String,
+  action: TargetAction,
 };
+
+function firstColonIndex(text: String) {
+  for (var i = 0; i < text.length; i += 1) {
+    if (text.getByteAt(i) == 58) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+async function readJsonObjectOrNull(path: String): Future<JsonObject | null> {
+  if (!(await isFile(path))) {
+    return null;
+  }
+  try {
+    let parsed = parseJson(await readFile(path), {allowComments: true, trackLocations: false});
+    return if (parsed is JsonObject) parsed else null;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function readPackageScripts(packageDir: AbsolutePath): Future<(JsonObject | null, String | null)> {
+  let zenaObj = await readJsonObjectOrNull(`${packageDir.value}/zena-package.json`);
+  var bareName: String | null = null;
+  if (zenaObj != null) {
+    let rawName = zenaObj['name'];
+    if (rawName is String && rawName != '') {
+      let colon = firstColonIndex(rawName);
+      bareName = if (colon < 0) rawName else rawName.sliceBytes(colon + 1, rawName.length);
+    }
+  }
+  let zebraObj = await readJsonObjectOrNull(`${packageDir.value}/zebra.json`);
+  if (zebraObj != null) {
+    let rawScripts = zebraObj['scripts'];
+    if (rawScripts is JsonObject) {
+      return (rawScripts, bareName);
+    }
+  }
+  if (zenaObj != null) {
+    let rawScripts = zenaObj['scripts'];
+    if (rawScripts is JsonObject) {
+      return (rawScripts, bareName);
+    }
+  }
+  let pkgObj = await readJsonObjectOrNull(`${packageDir.value}/package.json`);
+  if (pkgObj != null) {
+    let rawScripts = pkgObj['scripts'];
+    if (rawScripts is JsonObject) {
+      return (rawScripts, bareName);
+    }
+  }
+  return (null, bareName);
+}
+
+function isZenaPackageScriptEntry(scripts: JsonObject, name: String) {
+  let entry = scripts[name];
+  if (entry is JsonObject) {
+    let t = entry['type'];
+    return t is String && t == 'zena:package';
+  }
+  return false;
+}
+
+/**
+ * Resolves the default Zebra script name in `packageDir` for `defaultScript`
+ * (`'build'`, `'test'`, or `'check'`), preferring a `zena:package` noun target
+ * named `'package'`, `'default'`, or the package manifest's bare name.
+ */
+async function resolveDefaultTargetScript(
+  packageDir: AbsolutePath,
+  defaultScript: String,
+): Future<String> {
+  let (scripts, bareName) = await readPackageScripts(packageDir);
+  if (scripts == null) {
+    return defaultScript;
+  }
+  let candidates = new GrowableArray<String>();
+  candidates.push('package');
+  candidates.push('default');
+  if (bareName != null && bareName != '' && bareName != 'package' && bareName != 'default') {
+    candidates.push(bareName);
+  }
+  for (let noun in candidates) {
+    if (!isZenaPackageScriptEntry(scripts, noun)) {
+      continue;
+    }
+    if (defaultScript == 'build') {
+      return noun;
+    }
+    let derived = `${noun}:${defaultScript}`;
+    if (scripts.has(derived)) {
+      return derived;
+    }
+    // In multi-action `zena:package` rules, `<noun>:check` is always expanded
+    // and `<noun>:test` is expanded whenever `"tests"` is configured.
+    let entry = scripts[noun] as JsonObject;
+    if (defaultScript == 'check') {
+      return derived;
+    }
+    if (defaultScript == 'test' && entry['tests'] != null) {
+      return derived;
+    }
+  }
+  return defaultScript;
+}
+
+/**
+ * Whether `arg` passed to `zena test <arg>` names a Zebra target rather than
+ * a filesystem test file/glob/directory without a Zebra test target.
+ */
+async function hasPackageManifest(dir: AbsolutePath): Future<boolean> {
+  return await isFile(`${dir.value}/zebra.json`) ||
+    await isFile(`${dir.value}/zena-package.json`) ||
+    await isFile(`${dir.value}/package.json`);
+}
+
+async function isZebraTestTargetArg(arg: String): Future<boolean> {
+  if (arg == '' || arg == '.' || arg.endsWith('.zena')) {
+    return false;
+  }
+  let colon = firstColonIndex(arg);
+  if (colon > 0) {
+    let left = arg.sliceBytes(0, colon);
+    let leftDir = resolveUserPath(left);
+    if (left.startsWith('.') || left.startsWith('/') || await isDirectory(leftDir.value)) {
+      return await hasPackageManifest(leftDir);
+    }
+    return false;
+  }
+  let dir = resolveUserPath(arg);
+  if (!(await isDirectory(dir.value)) || !(await hasPackageManifest(dir))) {
+    return false;
+  }
+  let (scripts, _) = await readPackageScripts(dir);
+  if (scripts == null) {
+    return false;
+  }
+  let resolved = await resolveDefaultTargetScript(dir, 'test');
+  if (scripts.has(resolved)) {
+    return true;
+  }
+  // Also recognize `<noun>:test` when `<noun>` is a `zena:package` with `tests`.
+  if (resolved.endsWith(':test')) {
+    let noun = resolved.sliceBytes(0, resolved.length - 5);
+    if (isZenaPackageScriptEntry(scripts, noun)) {
+      let entry = scripts[noun] as JsonObject;
+      return entry['tests'] != null;
+    }
+  }
+  return false;
+}
 
 /**
  * Runs a build target with zebra: `test` is a script of the package the
- * user is in, and `./packages/zebra:test` a script of another package, in
- * the form wireit dependencies use. The workspace is the nearest
- * directory, from where the user is, whose package.json declares
- * `workspaces`.
+ * user is in, `packages/zebra:test` or `./packages/zebra:test` a script of
+ * another package, and `packages/zebra` the default target of that package.
  */
 async function buildScript(
   argument: String,
   cliOptions: Options,
   options: BuildScriptOptions,
 ) {
-  let {jobs, watch, force, useCache, verbose, extraArgs} = options;
+  let {jobs, watch, force, useCache, verbose, extraArgs, defaultScript, action} = options;
   var packagePath = '.';
   var script = argument;
-  if (argument.startsWith('.')) {
-    var colon = -1;
-    for (var i = 0; i < argument.length; i += 1) {
-      if (argument.getByteAt(i) == 58) {
-        colon = i;
-        break;
+  if (argument == '') {
+    packagePath = '.';
+    script = '';
+  } else {
+    let colon = firstColonIndex(argument);
+    if (colon > 0) {
+      let left = argument.sliceBytes(0, colon);
+      let leftDir = resolveUserPath(left);
+      if (left.startsWith('.') || left.startsWith('/') ||
+          (await isDirectory(leftDir.value) && await hasPackageManifest(leftDir))) {
+        packagePath = left;
+        script = argument.sliceBytes(colon + 1, argument.length);
       }
-    }
-    if (colon < 0) {
+    } else if (argument.startsWith('.') ||
+        (await isDirectory(resolveUserPath(argument).value) &&
+         await hasPackageManifest(resolveUserPath(argument)))) {
       packagePath = argument;
-      script = 'build';
-    } else {
-      packagePath = argument.sliceBytes(0, colon);
-      script = argument.sliceBytes(colon + 1, argument.length);
+      script = '';
     }
   }
   let packageDir = resolveUserPath(packagePath);
-  if (!(await isFile(`${packageDir.value}/zebra.json`)) &&
-      !(await isFile(`${packageDir.value}/zena-package.json`)) &&
-      !(await isFile(`${packageDir.value}/package.json`))) {
+  if (!(await hasPackageManifest(packageDir))) {
     console.error(`Error: no zebra.json, zena-package.json, or package.json in ${packageDir.value}`);
     return 2;
+  }
+  if (script == '') {
+    script = await resolveDefaultTargetScript(packageDir, defaultScript);
   }
   let root = await workspaceRoot(packageDir);
   let relative = packageDir.stripPrefix(root);
@@ -944,6 +1122,7 @@ async function buildScript(
         testRunner,
         buildRunner,
         packageRunner,
+        action,
       })
     else
       await buildTarget(root.value, entry, {
@@ -954,6 +1133,7 @@ async function buildScript(
         testRunner,
         buildRunner,
         packageRunner,
+        action,
       });
   } catch (e) {
     console.error(`Error: ${e.message}`);
