@@ -1174,6 +1174,13 @@ function resolveMemberType(
       // Check fields first.
       if (members.has(propName) && members[propName] is FieldInfo) {
         let fi = members[propName] as FieldInfo;
+        if (fi.isSpec && !ctx.inSpecContext) {
+          ctx.error(
+            `Field '${displayMemberName(propName)}' is declared 'spec' and can only be read inside 'spec' code or 'spec' clauses.`,
+            DiagnosticCode.TypeMismatch,
+            loc
+          );
+        }
         settleFieldType(fi);
         let fieldType = fi.type;
         // Substitute type parameters if this is an instantiated generic class.
@@ -1271,7 +1278,15 @@ function resolveMemberType(
         deps.referencedSymbols.add((it.genericSource ?? it).symbolId);
       }
       if (it.members.has(propName) && it.members[propName] is FieldInfo) {
-        let fieldType = it.members[propName].type;
+        let fi = it.members[propName] as FieldInfo;
+        if (fi.isSpec && !ctx.inSpecContext) {
+          ctx.error(
+            `Field '${displayMemberName(propName)}' is declared 'spec' and can only be read inside 'spec' code or 'spec' clauses.`,
+            DiagnosticCode.TypeMismatch,
+            loc
+          );
+        }
+        let fieldType = fi.type;
         let subField = substituteTypeParams(it.typeParameters, it.typeArguments, fieldType);
         let resolved = substituteThisType(it as Type, subField);
         if (fieldReadsAsTake(fieldType)) {

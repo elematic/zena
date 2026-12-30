@@ -1,0 +1,52 @@
+// @mode: run
+// @result: 14
+// `spec` model fields (derived and `spec var` ghost fields, plus interface
+// `spec` fields) are erased completely from Wasm structs and runtime code.
+
+import { ImmutableList, ImmutableMap } from 'zena:collections';
+
+interface HasModel {
+  static symbol model;
+  spec [HasModel.model]: ImmutableList<i32>;
+  getTotal(): i32;
+}
+
+function boom(): i32 {
+  let zero = 0;
+  return 1 % zero;
+}
+
+final class Ledger implements HasModel {
+  var #sum: i32 = 0;
+  spec [HasModel.model] = ImmutableList.empty<i32>().push(boom());
+  spec var history = ImmutableMap.empty<i32, i32>().set(0, boom());
+  spec var steps: i32 = boom();
+
+  new(initial: i32) : #sum = initial {
+    spec {
+      this.steps = boom();
+      this.history = this.history.set(1, boom());
+    }
+  }
+
+  add(x: i32): void
+    spec ensures (this.steps == old(this.steps) + 1)
+  {
+    this.#sum += x;
+    spec {
+      this.steps += 1;
+      this.history = this.history.set(this.steps, x);
+    }
+  }
+
+  getTotal(): i32 {
+    return this.#sum;
+  }
+}
+
+export function main(): i32 {
+  let ledger = new Ledger(10);
+  ledger.add(4);
+  let h: HasModel = ledger;
+  return h.getTotal();
+}

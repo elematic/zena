@@ -4895,10 +4895,10 @@ export final class Parser {
         throw this.#error("A constructor cannot be 'spec'.");
       }
       if (isDeclare) {
-        throw this.#error("A 'declare' method cannot be 'spec'.");
+        throw this.#error("A 'declare' member cannot be 'spec'.");
       }
-      if (this.#peek2().kind == TokenType.Colon) {
-        throw this.#error("'spec' is for methods, not fields or accessors.");
+      if (isAbstract) {
+        throw this.#error("An 'abstract' member cannot be 'spec'.");
       }
     }
     // `readonly` is contextual, as `shared` is: a modifier when a member
@@ -5134,12 +5134,18 @@ export final class Parser {
         throw this.#error("Expected '(' after generator/async method name");
       }
 
-      // Symbol-keyed field: [name]: Type; or :name: Type;
-      this.#consume(TokenType.Colon, "Expected ':' after symbol field name");
-      let symTypeAnnotation = this.#parseTypeAnnotation();
+      // Symbol-keyed field: [name]: Type; or [name]: Type = expr; or [name] = expr;
+      let symTypeAnnotation: TypeAnnotation | null = if (this.#match(TokenType.Colon)) {
+        this.#parseTypeAnnotation()
+      } else {
+        null
+      };
       
       // Check for accessor block
-      if (this.#check(TokenType.LBrace)) {
+      if (symTypeAnnotation != null && this.#check(TokenType.LBrace)) {
+        if (isSpec) {
+          throw this.#error("'spec' is not allowed on accessors.");
+        }
         return this.#parseAccessorBlock(symPropName, symTypeAnnotation, isFinal, isStatic, decorators, startToken);
       }
       
@@ -5148,8 +5154,14 @@ export final class Parser {
       } else {
         null
       };
+      if (symTypeAnnotation == null && symFieldValue == null) {
+        throw this.#error("Expected ':' for type annotation or '=' for initializer after symbol field name");
+      }
+      if (isSpec && isStatic) {
+        throw this.#error("'spec' fields cannot be 'static'.");
+      }
       this.#consume(TokenType.Semi, "Expected ';' after field declaration");
-      return new FieldDefinition(symPropName, symTypeAnnotation, symFieldValue, isFinal, false, isStatic, false, mutability, decorators, null, isShared, this.#takeLocal(isStatic), this.#makeLocation(startToken));
+      return new FieldDefinition(symPropName, symTypeAnnotation, symFieldValue, isFinal, false, isStatic, false, mutability, decorators, null, isShared, this.#takeLocal(isStatic), this.#makeLocation(startToken), isSpec);
     }
     
     let name = this.#parseIdentifier();
@@ -5198,6 +5210,9 @@ export final class Parser {
     
     // Check for accessor block
     if (typeAnnotation != null && this.#check(TokenType.LBrace)) {
+      if (isSpec) {
+        throw this.#error("'spec' is not allowed on accessors.");
+      }
       return this.#parseAccessorBlock(name, typeAnnotation, isFinal, isStatic, decorators, startToken);
     }
     
@@ -5210,9 +5225,12 @@ export final class Parser {
     if (typeAnnotation == null && fieldValue == null) {
       throw this.#error("Expected ':' for type annotation or '=' for initializer after field name");
     }
+    if (isSpec && isStatic) {
+      throw this.#error("'spec' fields cannot be 'static'.");
+    }
     
     this.#consume(TokenType.Semi, "Expected ';' after field declaration");
-    return new FieldDefinition(name, typeAnnotation, fieldValue, isFinal, false, isStatic, false, mutability, decorators, setterName, isShared, this.#takeLocal(isStatic), this.#makeLocation(startToken));
+    return new FieldDefinition(name, typeAnnotation, fieldValue, isFinal, false, isStatic, false, mutability, decorators, setterName, isShared, this.#takeLocal(isStatic), this.#makeLocation(startToken), isSpec);
   }
   
   // Check if < starts a generic method (vs a comparison expression)
@@ -5796,7 +5814,7 @@ export final class Parser {
       return new MethodSignature(operatorName, null, params, returnType, isReadonly, contracts, decorators, this.#makeLocation(startToken), isSpec);
     }
     
-    // Symbol-keyed method: [symbolName](params): ReturnType;
+    // Symbol-keyed method or field: [symbolName](params): ReturnType; or [symbolName]: Type;
     if (this.#match(TokenType.LBracket)) {
       let symStart = this.#previous();
       var symbolExpr: Expression = this.#parseIdentifier();
@@ -5806,6 +5824,14 @@ export final class Parser {
       }
       this.#consume(TokenType.RBracket, "Expected ']' after symbol name");
       let symPropName = new SymbolPropertyName(symbolExpr, this.#makeLocation(symStart));
+      if (this.#match(TokenType.Colon)) {
+        if (isReadonly) {
+          throw this.#error("'readonly' is for a method. A getter is read-only unless it is 'mutating get'.");
+        }
+        let symFieldType = this.#parseTypeAnnotation();
+        this.#consume(TokenType.Semi, "Expected ';' after symbol field declaration");
+        return new FieldDefinition(symPropName, symFieldType, null, false, false, false, false, if (mutableField) { "var" } else { null }, decorators ?? new Array<Decorator>(0), null, false, false, this.#makeLocation(startToken), isSpec);
+      }
       this.#consume(TokenType.LParen, "Expected '(' after symbol method name");
       let symParams = this.#parseParameters();
       this.#consume(TokenType.RParen, "Expected ')' after parameters");
@@ -5852,9 +5878,6 @@ export final class Parser {
     if (typeParameters != null) {
       throw this.#error("Fields cannot have type parameters.");
     }
-    if (isSpec) {
-      throw this.#error("'spec' is for methods, not fields or accessors.");
-    }
     if (isReadonly) {
       throw this.#error("'readonly' is for a method. A getter is read-only unless it is 'mutating get'.");
     }
@@ -5866,6 +5889,9 @@ export final class Parser {
     
     // Check for accessor signature: { get; set; }
     if (this.#match(TokenType.LBrace)) {
+      if (isSpec) {
+        throw this.#error("'spec' is not allowed on accessors.");
+      }
       if (mutableField) {
         throw this.#error("'var' modifier is not allowed on accessor signatures.");
       }
@@ -5895,7 +5921,7 @@ export final class Parser {
     
     this.#consume(TokenType.Semi, "Expected ';' after field declaration");
     
-    return new FieldDefinition(name, typeAnnotation, null, false, false, false, false, if (mutableField) { "var" } else { null }, decorators ?? new Array<Decorator>(0), null, false, false, this.#makeLocation(startToken));
+    return new FieldDefinition(name, typeAnnotation, null, false, false, false, false, if (mutableField) { "var" } else { null }, decorators ?? new Array<Decorator>(0), null, false, false, this.#makeLocation(startToken), isSpec);
   }
   
   // ==========================================================================

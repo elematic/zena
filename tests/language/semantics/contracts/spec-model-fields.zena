@@ -1,0 +1,90 @@
+// @mode: check
+
+import { ImmutableList, ImmutableMap } from 'zena:collections';
+
+interface ModelView<T> {
+  static symbol contents;
+  spec [ModelView.contents]: ImmutableList<T>;
+  spec sizeModel: i32;
+}
+
+class ValidBox<T> implements ModelView<T> {
+  var #buffer: FixedArray<T>;
+  var #length = 0;
+
+  // Derived `spec` model fields (explicit and inferred types, named and symbol-keyed).
+  spec [ModelView.contents] = ImmutableList.of<T>(this.#buffer, this.#length);
+  spec sizeModel: i32 = this.#length;
+  // Derived field can reference fields declared after it.
+  spec doubled: i32 = this.#later * 2;
+  #later: i32 = 5;
+
+  // Mutable `spec var` ghost field.
+  spec var entries = ImmutableMap.empty<i32, T>();
+
+  new(init: T) : #buffer = new FixedArray<T>(4, init);
+
+  put(k: i32, v: T): void
+    spec ensures (this.entries == old(this.entries).set(k, v))
+  {
+    spec {
+      this.entries = this.entries.set(k, v);
+    }
+  }
+
+  spec readModels(): i32 {
+    return this.sizeModel + this.doubled + this.[ModelView.contents].length + this.entries.size;
+  }
+}
+
+// Contextual keyword: a regular field named `spec` still works.
+class RegularFieldNamedSpec {
+  spec: i32 = 1;
+  read(): i32 { return this.spec; }
+}
+
+// Errors: reading a `spec` field from runtime code or unmarked clause.
+function badReads(b: ValidBox<i32>, v: ModelView<i32>): i32
+  requires (b.sizeModel >= 0) // @error: is declared 'spec'
+{
+  let x = b.sizeModel; // @error: is declared 'spec'
+  let y = v.sizeModel; // @error: is declared 'spec'
+  return x + y;
+}
+
+// Errors: assigning a `spec var` field from runtime code or a `spec` function.
+function badWriteRuntime(b: ValidBox<i32>): void {
+  b.entries = ImmutableMap.empty<i32, i32>(); // @error: can only be assigned inside 'spec' statements
+}
+
+spec function badWriteInSpecFn(b: ValidBox<i32>): void {
+  b.entries = ImmutableMap.empty<i32, i32>(); // @error: can only be assigned inside 'spec' statements
+}
+
+// Errors: assigning a derived (non-`var`) `spec` field, or a non-`spec` field inside `spec`.
+class MutationErrors {
+  var real: i32 = 0;
+  spec derived: i32 = this.real;
+  spec var ghost: i32 = 0;
+
+  badAssigns(): void {
+    spec {
+      this.derived = 1; // @error: Cannot assign to read-only property
+      this.real = 2; // @error: Cannot mutate fields or array elements inside 'spec' code
+      this.ghost = 3;
+    }
+  }
+}
+
+// Errors: non-`var` `spec` field without definition, or initialized in constructor initializer list.
+class BadDecls {
+  spec missingDef: i32; // @error: must have a definition
+  spec var ghost: i32 = 0;
+  new() : ghost = 1 {} // @error: cannot be initialized in a constructor initializer list
+}
+
+// Errors: missing or mismatched interface `spec` field.
+class MissingSpecField implements ModelView<i32> { // @error: 'spec' field
+  sizeModel: i32 = 0;
+  spec [ModelView.contents] = ImmutableList.empty<i32>();
+}

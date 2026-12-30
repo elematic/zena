@@ -475,8 +475,10 @@ function checkExpressionInner(
       }
     }
 
-    // Disallow mutating fields or array elements inside `spec` functions/statements.
-    if ((ctx.inSpecFunction || ctx.inSpecStatement) && (left is MemberExpression || left is IndexExpression)) {
+    // Disallow mutating array elements inside `spec` functions/statements.
+    // Field mutations are checked below so `spec var` fields can be assigned
+    // inside `spec` statements while non-`spec` fields remain rejected.
+    if ((ctx.inSpecFunction || ctx.inSpecStatement) && left is IndexExpression) {
       checkExpression(ctx, value, null);
       ctx.error(
         "Cannot mutate fields or array elements inside 'spec' code.",
@@ -580,34 +582,95 @@ function checkExpressionInner(
               );
               return new ErrorType();
             }
-          } else if (!members.has(setterName) || (!isStatic && !classMemberIsActive(ctx, objectType, setterName))) {
-            if (!isStatic && members.has(setterName)) {
-              let unsat = findUnsatisfiedMemberConstraint(ctx, objectType, setterName);
-              if (unsat != null) {
+            if (fi.isSpec) {
+              if (!ctx.inSpecStatement) {
                 ctx.error(
-                  `Member '${displayMemberName(propName)}' on '${typeToString(objectType)}' requires '${unsat.param.name} extends ${typeToString(unsat.constraint)}'.`,
+                  `Field '${displayMemberName(propName)}' is declared 'spec' and can only be assigned inside 'spec' statements.`,
                   DiagnosticCode.InvalidAssignment,
                   loc
                 );
                 return new ErrorType();
               }
-            }
-            if (members.has(getterName)) {
+            } else if (ctx.inSpecFunction || ctx.inSpecStatement) {
               ctx.error(
-                `Cannot assign to read-only property '${displayMemberName(propName)}'.`,
+                "Cannot mutate fields or array elements inside 'spec' code.",
                 DiagnosticCode.InvalidAssignment,
                 loc
               );
               return new ErrorType();
             }
-            if ((otherMembers.has(propName) && otherMembers[propName] is FieldInfo) ||
-                otherMembers.has(setterName) ||
-                otherMembers.has(getterName)) {
-              staticAccessMismatch(ctx, isStatic, propName, objectType.name,
-                  DiagnosticCode.InvalidAssignment, loc);
+          } else {
+            if (ctx.inSpecFunction || ctx.inSpecStatement) {
+              ctx.error(
+                "Cannot mutate fields or array elements inside 'spec' code.",
+                DiagnosticCode.InvalidAssignment,
+                loc
+              );
               return new ErrorType();
             }
+            if (!members.has(setterName) || (!isStatic && !classMemberIsActive(ctx, objectType, setterName))) {
+              if (!isStatic && members.has(setterName)) {
+                let unsat = findUnsatisfiedMemberConstraint(ctx, objectType, setterName);
+                if (unsat != null) {
+                  ctx.error(
+                    `Member '${displayMemberName(propName)}' on '${typeToString(objectType)}' requires '${unsat.param.name} extends ${typeToString(unsat.constraint)}'.`,
+                    DiagnosticCode.InvalidAssignment,
+                    loc
+                  );
+                  return new ErrorType();
+                }
+              }
+              if (members.has(getterName)) {
+                ctx.error(
+                  `Cannot assign to read-only property '${displayMemberName(propName)}'.`,
+                  DiagnosticCode.InvalidAssignment,
+                  loc
+                );
+                return new ErrorType();
+              }
+              if ((otherMembers.has(propName) && otherMembers[propName] is FieldInfo) ||
+                  otherMembers.has(setterName) ||
+                  otherMembers.has(getterName)) {
+                staticAccessMismatch(ctx, isStatic, propName, objectType.name,
+                    DiagnosticCode.InvalidAssignment, loc);
+                return new ErrorType();
+              }
+            }
           }
+        } else if (objectType is InterfaceType) {
+          if (objectType.members.has(propName) && objectType.members[propName] is FieldInfo) {
+            let fi = objectType.members[propName] as FieldInfo;
+            if (fi.isSpec && !ctx.inSpecStatement) {
+              ctx.error(
+                `Field '${displayMemberName(propName)}' is declared 'spec' and can only be assigned inside 'spec' statements.`,
+                DiagnosticCode.InvalidAssignment,
+                loc
+              );
+              return new ErrorType();
+            }
+            if (!fi.isSpec && (ctx.inSpecFunction || ctx.inSpecStatement)) {
+              ctx.error(
+                "Cannot mutate fields or array elements inside 'spec' code.",
+                DiagnosticCode.InvalidAssignment,
+                loc
+              );
+              return new ErrorType();
+            }
+          } else if (ctx.inSpecFunction || ctx.inSpecStatement) {
+            ctx.error(
+              "Cannot mutate fields or array elements inside 'spec' code.",
+              DiagnosticCode.InvalidAssignment,
+              loc
+            );
+            return new ErrorType();
+          }
+        } else if (ctx.inSpecFunction || ctx.inSpecStatement) {
+          ctx.error(
+            "Cannot mutate fields or array elements inside 'spec' code.",
+            DiagnosticCode.InvalidAssignment,
+            loc
+          );
+          return new ErrorType();
         }
       }
       case _: {}

@@ -618,7 +618,7 @@ export final class Specializer implements SpecializerInterface {
     let typeLowerer = this.pass.typeLowerer;
     let cha = this.pass.cha;
     for (let pair in ct.members) {
-      if (pair.value is FieldInfo) {
+      if (pair.value is FieldInfo && !(pair.value as FieldInfo).isSpec) {
         let resolvedType = substituteTypeParamsInCodegen(this.pass.wasm, ctParams, ct.typeArguments, pair.value.type);
         typeLowerer.discoverType(resolvedType, sourceModel);
       }
@@ -784,7 +784,7 @@ export final class Specializer implements SpecializerInterface {
           }
         }
       } else if (ms is FieldDefinition) {
-        if (ms.isStatic) { continue; }
+        if (ms.isStatic || ms.isSpec) { continue; }
         let fieldName = memberKeyOf(sourceModel, ms.name as Node);
         if (this.#isDecoratedField(ct, fieldName)) { continue; }
         if (ms.setterName != null && fieldName != "") {
@@ -888,7 +888,7 @@ export final class Specializer implements SpecializerInterface {
           applyMixinPrivateScope(regS, setter, msScope);
         }
       } else if (ms is FieldDefinition) {
-        if (ms.isStatic) { continue; }
+        if (ms.isStatic || ms.isSpec) { continue; }
         let declNode = allDecls[msIdx];
         let fieldName = memberKeyOf(sourceModel, ms.name as Node);
         if (fieldName != "" && !this.#isDecoratedField(ct, fieldName)) {
@@ -965,7 +965,7 @@ export final class Specializer implements SpecializerInterface {
         let keys = iface.members.keys();
         for (let key in keys) {
           let member = iface.members[key];
-          if (member is FieldInfo) {
+          if (member is FieldInfo && !member.isSpec) {
             let getterName = "get#" + key;
             getInterfaceKey(iface.genericSource ?? iface);
             let hasGetter = this.pass.wasm.classMethodMap.has(getClassMethodKey(cKey, getterName));
@@ -2076,7 +2076,7 @@ export final class Specializer implements SpecializerInterface {
             applyMixinPrivateScope(regS, setter, msScope);
           }
         } else if (ms is FieldDefinition) {
-          if (ms.isStatic) { continue; }
+          if (ms.isStatic || ms.isSpec) { continue; }
           let declNode = allDecls[msIdx];
           let fieldName = memberKeyOf(sourceModel, ms.name as Node);
           if (fieldName != "" && !this.#isDecoratedField(ct, fieldName)) {
@@ -2231,7 +2231,7 @@ export final class Specializer implements SpecializerInterface {
       if (pair.value.isAbstract) {
         continue;
       }
-      if (pair.value is FieldInfo && (pair.value as FieldInfo).isStatic) {
+      if (pair.value is FieldInfo && ((pair.value as FieldInfo).isStatic || (pair.value as FieldInfo).isSpec)) {
         continue;
       }
       var isInherited = false;
