@@ -8,7 +8,9 @@
  *   `i32`: the return type goes. Not on exported top-level functions,
  *   whose signature is documentation, not on a function referenced
  *   before its declaration or by itself (the checker needs the
- *   signature then), and not on `async` or `gen` functions.
+ *   signature then), not on `async` or `gen` functions, and not a
+ *   return type that is a refinement type, which no body gives a
+ *   function.
  * - A callback argument whose parameters repeat the types the callee
  *   expects: `xs.forEach((x: String): void => …)` becomes
  *   `xs.forEach((x) => …)`.
@@ -133,6 +135,11 @@ function returnAnnotation(ctx: RuleContext, fe: FunctionExpression): void {
 
 /** Whether a function's body alone gives it the return type `declared`. */
 function bodyInfers(ctx: RuleContext, fe: FunctionExpression, declared: Type): boolean {
+  // A result type that is inferred is never a refinement type: a body
+  // that returns a `NonNegative` gives the function the result `i32`.
+  if (ctx.isRefinement(declared)) {
+    return false;
+  }
   let body = fe.body;
   if (body is Expression) {
     if (ctx.isContextuallyTyped(body)) {
