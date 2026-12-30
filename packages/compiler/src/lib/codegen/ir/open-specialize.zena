@@ -2692,7 +2692,13 @@ function emitConcreteInst(
               definite = true;
             }
           } else if (prop is SpreadElement) {
-            let spT = cx.substitutedNodeType(prop.argument);
+            let spreadOv = openBody.extra[av + 1 + pi];
+            let spreadOt = openBody.resultType(spreadOv);
+            let spT: Type | null = match (spreadOt) {
+              case OpenSemantic {type}: subType(wasm, func, type)
+              case OpenInlineSlots {inlineType}: subType(wasm, func, inlineType)
+              case _: cx.substitutedNodeType(prop.argument)
+            };
             if (spT != null) {
               let sv = propVals[pi];
               let nn = unwrapAliases(getNonNullableType(spT));
@@ -3670,6 +3676,7 @@ function emitConcreteInst(
       return specializeOpenAwait(openBody, oi, av, vt, resIsMulti, ref, valMap, multiValMap, b, cx, wasm, func, presplit);
     }
     if (ref is OpenRefIntrinsic) {
+      ensureNodeBodyChecked(func.model, ref.call as Node);
       var intrName = ref.name;
       if (ref.sym != null) {
         let intrDecl = findDeclaration(wasm, ref.sym, ref.expectedType);
