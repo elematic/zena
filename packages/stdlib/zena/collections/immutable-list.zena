@@ -1,0 +1,237 @@
+// Immutable value-equality list behind 'zena:collections'.
+
+import { IterableUtils, NonNegative, Sendable, equals } from 'zena:core';
+
+/**
+ * An immutable, value-equality sequence of elements.
+ *
+ * Unlike `FixedArray` and `GrowableArray`, `ImmutableList` cannot be mutated
+ * after construction: update operations (`set`, `push`, `pop`, `slice`,
+ * `concat`) return a new list, and `==` compares length and elements rather
+ * than object identity.
+ */
+export final class ImmutableList<T> with IterableUtils<T> implements Array<T> {
+  #elements: FixedArray<T>;
+
+  // An immutable list can be sent to a worker when its elements can.
+  when (T extends Sendable) implements Sendable {}
+
+  /**
+   * Creates an empty list, or adopts an already-owned backing array.
+   *
+   * Callers that pass `adopting` must not mutate it afterward; prefer
+   * `ImmutableList.empty()`, `ImmutableList.of(items, length)`, or
+   * `ImmutableList.from(items)`.
+   */
+  new(adopting: FixedArray<T> | null = null)
+    : #elements = adopting ?? (__array_new_empty<T>(0) as FixedArray<T>);
+
+  /** An empty `ImmutableList<A>`. */
+  static readonly empty<A>(): ImmutableList<A> {
+    return new ImmutableList<A>();
+  }
+
+  /**
+   * An `ImmutableList<A>` holding the first `length` elements of `items`.
+   *
+   * Copies the elements into private storage so later writes to `items` do not
+   * affect the returned list. `length` is clamped to `0..items.length`.
+   */
+  static readonly of<A>(items: Array<A>, length: i32): ImmutableList<A> {
+    let n = if (length < 0) {
+      0
+    } else if (length > items.length) {
+      items.length
+    } else {
+      length
+    };
+    let copy = __array_new_empty<A>(n) as FixedArray<A>;
+    var i = 0;
+    while (i < n) {
+      copy[i] = items[i];
+      i += 1;
+    }
+    return new ImmutableList<A>(copy);
+  }
+
+  /** An `ImmutableList<A>` holding all elements of `items`. */
+  static from<A>(items: Iterable<A> | Iterator<A>): ImmutableList<A> {
+    if (items is ImmutableList<A>) {
+      return items;
+    }
+    if (items is Array<A>) {
+      return ImmutableList.of<A>(items, items.length);
+    }
+    let collected = GrowableArray.from<A>(items);
+    return ImmutableList.of<A>(collected, collected.length);
+  }
+
+  /** The number of elements in the list. */
+  length: NonNegative {
+    get {
+      return this.#elements.length as NonNegative;
+    }
+  }
+
+  /** Returns the element at `index`. Throws `IndexOutOfBoundsError` if out of bounds. */
+  readonly operator [](index: i32): T {
+    if (index < 0 || index >= this.#elements.length) {
+      throw new IndexOutOfBoundsError(index, this.#elements.length);
+    }
+    return this.#elements[index];
+  }
+
+  /** Returns a sub-list for the range `r` (clamped to the list's bounds). */
+  readonly operator [](r: Range): ImmutableList<T> {
+    let (start, end) = r.bounds(this.#elements.length);
+    return this.slice(start, end);
+  }
+
+  /** Returns a new list with `index` replaced by `value`. */
+  readonly set(index: i32, value: T): ImmutableList<T> {
+    let len = this.#elements.length;
+    if (index < 0 || index >= len) {
+      throw new IndexOutOfBoundsError(index, len);
+    }
+    let copy = __array_new_empty<T>(len) as FixedArray<T>;
+    var i = 0;
+    while (i < len) {
+      copy[i] = if (i == index) value else this.#elements[i];
+      i += 1;
+    }
+    return new ImmutableList<T>(copy);
+  }
+
+  /** Returns a new list with `value` appended at the end. */
+  readonly push(value: T): ImmutableList<T> {
+    let len = this.#elements.length;
+    let copy = __array_new_empty<T>(len + 1) as FixedArray<T>;
+    var i = 0;
+    while (i < len) {
+      copy[i] = this.#elements[i];
+      i += 1;
+    }
+    copy[len] = value;
+    return new ImmutableList<T>(copy);
+  }
+
+  /** Returns a new list with the last element removed. Throws if empty. */
+  readonly pop(): ImmutableList<T> {
+    let len = this.#elements.length;
+    if (len == 0) {
+      throw new IndexOutOfBoundsError(-1, 0);
+    }
+    let nextLen = len - 1;
+    let copy = __array_new_empty<T>(nextLen) as FixedArray<T>;
+    var i = 0;
+    while (i < nextLen) {
+      copy[i] = this.#elements[i];
+      i += 1;
+    }
+    return new ImmutableList<T>(copy);
+  }
+
+  /** Returns a sub-list from `start` (inclusive) to `end` (exclusive), clamped to bounds. */
+  readonly slice(start: i32, end: i32): ImmutableList<T> {
+    let len = this.#elements.length;
+    let s = if (start < 0) 0 else if (start > len) len else start;
+    let e = if (end < s) s else if (end > len) len else end;
+    let nextLen = e - s;
+    let copy = __array_new_empty<T>(nextLen) as FixedArray<T>;
+    var i = 0;
+    while (i < nextLen) {
+      copy[i] = this.#elements[s + i];
+      i += 1;
+    }
+    return new ImmutableList<T>(copy);
+  }
+
+  /** Returns a new list containing this list's elements followed by `other`'s elements. */
+  readonly concat(other: Array<T>): ImmutableList<T> {
+    let lenA = this.#elements.length;
+    let lenB = other.length;
+    let copy = __array_new_empty<T>(lenA + lenB) as FixedArray<T>;
+    var i = 0;
+    while (i < lenA) {
+      copy[i] = this.#elements[i];
+      i += 1;
+    }
+    var j = 0;
+    while (j < lenB) {
+      copy[lenA + j] = other[j];
+      j += 1;
+    }
+    return new ImmutableList<T>(copy);
+  }
+
+  map<U>(f: (item: T, index: i32, seq: ImmutableList<T>) => U): ImmutableList<U> {
+    let len = this.#elements.length;
+    let copy = __array_new_empty<U>(len) as FixedArray<U>;
+    var i = 0;
+    while (i < len) {
+      copy[i] = f(this.#elements[i], i, this);
+      i += 1;
+    }
+    return new ImmutableList<U>(copy);
+  }
+
+  filterMap<U>(f: (item: T) => inline (true, U) | inline (false, _)): GrowableArray<U> {
+    let len = this.#elements.length;
+    let result = new GrowableArray<U>();
+    var i = 0;
+    while (i < len) {
+      if (let (true, value) = f(this.#elements[i])) {
+        result.push(value);
+      }
+      i += 1;
+    }
+    return result;
+  }
+
+  sorted(compare: (a: T, b: T) => i32): ImmutableList<T> {
+    return new ImmutableList<T>(this.#elements.sorted(compare));
+  }
+
+  readonly contentEquals(other: Array<T>): boolean {
+    let len = this.#elements.length;
+    if (other.length != len) {
+      return false;
+    }
+    var i = 0;
+    while (i < len) {
+      if (!equals(this.#elements[i], other[i])) {
+        return false;
+      }
+      i += 1;
+    }
+    return true;
+  }
+
+  /** Extensional equality: same length and equal elements at every index. */
+  readonly operator ==(other: ImmutableList<T>): boolean {
+    if (this === other) {
+      return true;
+    }
+    let len = this.#elements.length;
+    if (other.#elements.length != len) {
+      return false;
+    }
+    var i = 0;
+    while (i < len) {
+      if (!equals(this.#elements[i], other.#elements[i])) {
+        return false;
+      }
+      i += 1;
+    }
+    return true;
+  }
+
+  gen [Iterable.iterator](): Iterator<T> {
+    let len = this.#elements.length;
+    var i = 0;
+    while (i < len) {
+      yield this.#elements[i];
+      i += 1;
+    }
+  }
+}

@@ -1,0 +1,169 @@
+import { equal, isFalse, isTrue, throws } from 'zena:assert';
+import {
+  Array,
+  FixedArray,
+  ImmutableList,
+  ImmutableMap,
+  ImmutableSet,
+  MapEntry,
+} from 'zena:collections';
+import { suite, test } from 'zena:test';
+
+export let tests = suite('immutable collections', () => {
+  test('ImmutableList empty, push, set, pop, slice, concat, and extensional equality', () => {
+    let empty = ImmutableList.empty<i32>();
+    equal(empty.length, 0);
+    isTrue(empty == new ImmutableList<i32>());
+
+    let a = empty.push(10).push(20).push(30);
+    equal(empty.length, 0);
+    equal(a.length, 3);
+    equal(a[0], 10);
+    equal(a[1], 20);
+    equal(a[2], 30);
+
+    let b = a.set(1, 99);
+    equal(a[1], 20);
+    equal(b[1], 99);
+    isFalse(a == b);
+    isTrue(b == ImmutableList.from<i32>([10, 99, 30]));
+
+    let popped = a.pop();
+    equal(popped.length, 2);
+    isTrue(popped == ImmutableList.from<i32>([10, 20]));
+
+    let sliced = a.slice(1, 3);
+    isTrue(sliced == ImmutableList.from<i32>([20, 30]));
+    isTrue(a[1..3] == sliced);
+
+    let joined = popped.concat([30, 40]);
+    isTrue(joined == ImmutableList.from<i32>([10, 20, 30, 40]));
+
+    // `of` copies from mutable FixedArray so later mutations do not leak.
+    let buf = new FixedArray<i32>(4, 0);
+    buf[0] = 7;
+    buf[1] = 8;
+    buf[2] = 9;
+    let snap = ImmutableList.of<i32>(buf, 2);
+    buf[0] = 123;
+    equal(snap.length, 2);
+    equal(snap[0], 7);
+    equal(snap[1], 8);
+
+    // Interop with read-only Array<T> interface and iteration.
+    let view: Array<i32> = a;
+    equal(view.length, 3);
+    equal(view[2], 30);
+    var sum = 0;
+    for (let x in a) {
+      sum += x;
+    }
+    equal(sum, 60);
+
+    // Bounds checks throw.
+    throws(() => {
+      let _ = empty[0];
+    });
+    throws(() => {
+      let _ = empty.pop();
+    });
+    throws(() => {
+      let _ = a.set(3, 1);
+    });
+  });
+
+  test('ImmutableMap empty, set, get, has, remove, iteration, and extensional equality', () => {
+    let empty = ImmutableMap.empty<String, i32>();
+    equal(empty.size, 0);
+    isFalse(empty.has('a'));
+
+    let m1 = empty.set('a', 1).set('b', 2);
+    equal(empty.size, 0);
+    equal(m1.size, 2);
+    isTrue(m1.has('a'));
+    equal(m1['a'], 1);
+    equal(m1['b'], 2);
+
+    if (let (true, v) = m1.get('b')) {
+      equal(v, 2);
+    } else {
+      isTrue(false, 'expected key b');
+    }
+    if (let (true, _) = m1.get('c')) {
+      isTrue(false, 'unexpected key c');
+    }
+
+    // Overwriting an existing key keeps size and leaves original unchanged.
+    let m2 = m1.set('a', 42);
+    equal(m1['a'], 1);
+    equal(m2['a'], 42);
+    equal(m2.size, 2);
+    isFalse(m1 == m2);
+
+    // Order-independent extensional equality.
+    let m1Rev = ImmutableMap.empty<String, i32>().set('b', 2).set('a', 1);
+    isTrue(m1 == m1Rev);
+
+    // Removing keys.
+    let m3 = m1.remove('a');
+    equal(m3.size, 1);
+    isFalse(m3.has('a'));
+    isTrue(m3.has('b'));
+    isTrue(m1.has('a'));
+    isTrue(m3.remove('missing') == m3);
+
+    // Iteration over entries.
+    var total = 0;
+    for (let entry in m1) {
+      total += entry.value;
+    }
+    equal(total, 3);
+
+    let fromEntries = ImmutableMap.from<String, i32>([
+      new MapEntry<String, i32>('x', 5, null),
+      new MapEntry<String, i32>('y', 6, null),
+    ]);
+    equal(fromEntries.size, 2);
+    equal(fromEntries['x'], 5);
+    equal(fromEntries['y'], 6);
+
+    throws(() => {
+      let _ = empty['nope'];
+    });
+  });
+
+  test('ImmutableSet empty, add, remove, set ops, and extensional equality', () => {
+    let empty = ImmutableSet.empty<i32>();
+    equal(empty.size, 0);
+    isFalse(empty.has(1));
+
+    let s1 = empty.add(1).add(2).add(2);
+    equal(empty.size, 0);
+    equal(s1.size, 2);
+    isTrue(s1.has(1));
+    isTrue(s1[2]);
+    isFalse(s1.has(3));
+
+    // Order-independent extensional equality.
+    let s1Rev = ImmutableSet.empty<i32>().add(2).add(1);
+    isTrue(s1 == s1Rev);
+
+    let s2 = ImmutableSet.from<i32>([2, 3, 4]);
+    isTrue(s1.union(s2) == ImmutableSet.from<i32>([1, 2, 3, 4]));
+    isTrue(s1.intersect(s2) == ImmutableSet.from<i32>([2]));
+    isTrue(s1.difference(s2) == ImmutableSet.from<i32>([1]));
+    isTrue(ImmutableSet.from<i32>([2]).isSubsetOf(s1));
+    isFalse(s1.isSubsetOf(s2));
+
+    let s3 = s1.remove(1);
+    equal(s3.size, 1);
+    isFalse(s3.has(1));
+    isTrue(s1.has(1));
+
+    var sum = 0;
+    for (let x in s1) {
+      sum += x;
+    }
+    equal(sum, 3);
+  });
+});

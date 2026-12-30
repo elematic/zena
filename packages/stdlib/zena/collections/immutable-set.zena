@@ -1,0 +1,189 @@
+// Immutable value-equality set behind 'zena:collections'.
+
+import { IterableUtils, NonNegative, Sendable, equals } from 'zena:core';
+
+/**
+ * An immutable, value-equality set of unique elements.
+ *
+ * Update operations (`add`, `remove`, `union`, `intersect`, `difference`)
+ * return a new `ImmutableSet` without modifying the receiver, and `==`
+ * compares membership extensionally rather than object identity.
+ */
+export final class ImmutableSet<T> with IterableUtils<T> implements Iterable<T> {
+  #items: FixedArray<T>;
+
+  // An immutable set can be sent to a worker when its elements can.
+  when (T extends Sendable) implements Sendable {}
+
+  /**
+   * Creates an empty set, or adopts an already-owned deduplicated array.
+   *
+   * Prefer `ImmutableSet.empty<T>()` or `ImmutableSet.from(items)`.
+   */
+  new(adopting: FixedArray<T> | null = null)
+    : #items = adopting ?? (__array_new_empty<T>(0) as FixedArray<T>);
+
+  /** An empty `ImmutableSet<T>`. */
+  static readonly empty<T>(): ImmutableSet<T> {
+    return new ImmutableSet<T>();
+  }
+
+  /** Builds an `ImmutableSet<T>` from an iterable or iterator of values. */
+  static from<T>(items: Iterable<T> | Iterator<T>): ImmutableSet<T> {
+    if (items is ImmutableSet<T>) {
+      return items;
+    }
+    var result = ImmutableSet.empty<T>();
+    if (items is Iterator<T>) {
+      for (let item in items) {
+        result = result.add(item);
+      }
+      return result;
+    }
+    for (let item in items) {
+      result = result.add(item);
+    }
+    return result;
+  }
+
+  /** Number of unique elements in the set. */
+  size: NonNegative {
+    get {
+      return this.#items.length as NonNegative;
+    }
+  }
+
+  readonly #indexOf(value: T): i32 {
+    let len = this.#items.length;
+    var i = 0;
+    while (i < len) {
+      if (equals(this.#items[i], value)) {
+        return i;
+      }
+      i += 1;
+    }
+    return -1;
+  }
+
+  /** Whether `value` is a member of the set. */
+  readonly has(value: T): boolean {
+    return this.#indexOf(value) >= 0;
+  }
+
+  /** Alias for `has(value)`. */
+  readonly operator [](value: T): boolean {
+    return this.has(value);
+  }
+
+  /** Returns a set containing all elements of `this` plus `value`. */
+  readonly add(value: T): ImmutableSet<T> {
+    if (this.#indexOf(value) >= 0) {
+      return this;
+    }
+    let len = this.#items.length;
+    let next = __array_new_empty<T>(len + 1) as FixedArray<T>;
+    var i = 0;
+    while (i < len) {
+      next[i] = this.#items[i];
+      i += 1;
+    }
+    next[len] = value;
+    return new ImmutableSet<T>(next);
+  }
+
+  /** Returns a set with `value` removed (or `this` if absent). */
+  readonly remove(value: T): ImmutableSet<T> {
+    let idx = this.#indexOf(value);
+    if (idx < 0) {
+      return this;
+    }
+    let len = this.#items.length;
+    let nextLen = len - 1;
+    let next = __array_new_empty<T>(nextLen) as FixedArray<T>;
+    var src = 0;
+    var dst = 0;
+    while (src < len) {
+      if (src != idx) {
+        next[dst] = this.#items[src];
+        dst += 1;
+      }
+      src += 1;
+    }
+    return new ImmutableSet<T>(next);
+  }
+
+  /** Returns the union of `this` and `other`. */
+  readonly union(other: ImmutableSet<T>): ImmutableSet<T> {
+    var result = this;
+    let len = other.#items.length;
+    var i = 0;
+    while (i < len) {
+      result = result.add(other.#items[i]);
+      i += 1;
+    }
+    return result;
+  }
+
+  /** Returns the intersection of `this` and `other`. */
+  readonly intersect(other: ImmutableSet<T>): ImmutableSet<T> {
+    var result = ImmutableSet.empty<T>();
+    let len = this.#items.length;
+    var i = 0;
+    while (i < len) {
+      let item = this.#items[i];
+      if (other.has(item)) {
+        result = result.add(item);
+      }
+      i += 1;
+    }
+    return result;
+  }
+
+  /** Returns elements in `this` that are not in `other`. */
+  readonly difference(other: ImmutableSet<T>): ImmutableSet<T> {
+    var result = ImmutableSet.empty<T>();
+    let len = this.#items.length;
+    var i = 0;
+    while (i < len) {
+      let item = this.#items[i];
+      if (!other.has(item)) {
+        result = result.add(item);
+      }
+      i += 1;
+    }
+    return result;
+  }
+
+  /** Whether every element of `this` is also in `other`. */
+  readonly isSubsetOf(other: ImmutableSet<T>): boolean {
+    let len = this.#items.length;
+    var i = 0;
+    while (i < len) {
+      if (!other.has(this.#items[i])) {
+        return false;
+      }
+      i += 1;
+    }
+    return true;
+  }
+
+  /** Extensional equality: identical membership. */
+  readonly operator ==(other: ImmutableSet<T>): boolean {
+    if (this === other) {
+      return true;
+    }
+    if (this.#items.length != other.#items.length) {
+      return false;
+    }
+    return this.isSubsetOf(other);
+  }
+
+  gen [Iterable.iterator](): Iterator<T> {
+    let len = this.#items.length;
+    var i = 0;
+    while (i < len) {
+      yield this.#items[i];
+      i += 1;
+    }
+  }
+}
