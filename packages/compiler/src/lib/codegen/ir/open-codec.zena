@@ -16,7 +16,7 @@
  *   current compilation unit without pointer fixups inside the instruction stream.
  */
 import { HashMap, HashSet } from 'zena:collections';
-import { ByteBuffer, StringBuilder, growable, i32ToString } from 'zena:core';
+import { ByteBuffer, StringBuilder, i32ToString } from 'zena:core';
 import { f64_reinterpret_i64, i64_reinterpret_f64 } from 'zena:math';
 import {
   AsExpression, BooleanLiteral, CallExpression, ClassDeclaration, ContractClause, ContractKind,
@@ -24,7 +24,7 @@ import {
   FunctionExpression, IdentifierPattern, InterfaceDeclaration, MethodDefinition, MethodSignature,
   MixinDeclaration, Module, ModuleAccessorDeclaration, Node, NodeId, Parameter,
   QuantifierExpression, RecordLiteral, TaggedTemplateExpression, TypeAliasDeclaration,
-  VariableDeclaration,
+  TypeParameter, VariableDeclaration,
 } from '../../ast.zena';
 import { walkEnter } from '../../visitor.zena';
 import {
@@ -390,13 +390,35 @@ export final class OpenZirTypeResolver {
     return null;
   }
 
-  #registerTypeParam(tp: TypeParameterType, unitPath: String, tpNext: GrowableArray<i32>): void {
-    if (this.#tpKeyByType.has(tp)) { return; }
-    let ord = tpNext[0];
-    tpNext[0] = ord + 1;
-    let key = `${unitPath}#tp:${ord}`;
-    this.#tpKeyByType[tp] = key;
-    this.#tpByKey[key] = tp;
+  /**
+   * Gives each type parameter that `parameters` declares its key: the
+   * library and the place of its declaration there, which is how the
+   * checker identifies it (`CheckerContext.getOrCreateTypeParameter`).
+   *
+   * The key of a parameter must not depend on any other declaration. A
+   * function with no return type has no type before its body is
+   * checked, and in a dependency that is when reachability asks for
+   * the body. A resolver made to write a bundle sees that function and
+   * a resolver made to read one does not, so a number counted over the
+   * library's declarations would name another parameter to each.
+   */
+  #nameTypeParameters(
+    parameters: GrowableArray<TypeParameter> | null,
+    model: SemanticModel,
+    unitPath: String,
+  ): void {
+    if (parameters == null) { return; }
+    for (let parameter in parameters) {
+      let location = parameter.loc;
+      let declaration = model.resolveDeclaration(parameter as Node);
+      if (location == null || declaration == null) { continue; }
+      let type = model.getBindingType(declaration);
+      if (type is TypeParameterType && !this.#tpKeyByType.has(type)) {
+        let key = `${unitPath}#tp@${location.start}`;
+        this.#tpKeyByType[type] = key;
+        this.#tpByKey[key] = type;
+      }
+    }
   }
 
   #registerNominal(t: Type, baseKey: String): void {
@@ -416,11 +438,8 @@ export final class OpenZirTypeResolver {
     }
   }
 
-  register(t: Type, unitPath: String = '', tpNext: GrowableArray<i32> | null = null): void {
+  register(t: Type, unitPath: String = ''): void {
     if (!this.#visited.add(t)) { return; }
-    if (t is TypeParameterType && tpNext != null) {
-      this.#registerTypeParam(t, unitPath, tpNext);
-    }
     let key = getTypeUniqueKey(t);
     let hasTp = typeContainsTypeParameter(t);
     if (!hasTp) {
@@ -429,38 +448,38 @@ export final class OpenZirTypeResolver {
       }
     }
     match (t) {
-      case ArrayType {elementType}: this.register(elementType, unitPath, tpNext)
+      case ArrayType {elementType}: this.register(elementType, unitPath)
       case TupleType {elementTypes, row}: {
-        for (let et in elementTypes) { this.register(et, unitPath, tpNext); }
-        if (row != null) { this.register(row, unitPath, tpNext); }
+        for (let et in elementTypes) { this.register(et, unitPath); }
+        if (row != null) { this.register(row, unitPath); }
       }
       case InlineTupleType {elementTypes}: {
-        for (let et in elementTypes) { this.register(et, unitPath, tpNext); }
+        for (let et in elementTypes) { this.register(et, unitPath); }
       }
       case InlineParamType {param}: {
-        this.register(param, unitPath, tpNext);
+        this.register(param, unitPath);
       }
       case InlineRecordType {record}: {
-        this.register(record, unitPath, tpNext);
+        this.register(record, unitPath);
       }
       case TemplateLiteralType {types}: {
-        for (let et in types) { this.register(et, unitPath, tpNext); }
+        for (let et in types) { this.register(et, unitPath); }
       }
       case UnionType {types}: {
-        for (let ut in types) { this.register(ut, unitPath, tpNext); }
+        for (let ut in types) { this.register(ut, unitPath); }
       }
       case RecordType {properties, row}: {
-        for (let {value as pt} in properties) { this.register(pt, unitPath, tpNext); }
-        if (row != null) { this.register(row, unitPath, tpNext); }
+        for (let {value as pt} in properties) { this.register(pt, unitPath); }
+        if (row != null) { this.register(row, unitPath); }
       }
       case FunctionType {parameters, returnType, typeParameters, overloads}: {
-        for (let pt in parameters) { this.register(pt, unitPath, tpNext); }
-        this.register(returnType, unitPath, tpNext);
+        for (let pt in parameters) { this.register(pt, unitPath); }
+        this.register(returnType, unitPath);
         if (typeParameters != null) {
-          for (let tp in typeParameters) { this.register(tp, unitPath, tpNext); }
+          for (let tp in typeParameters) { this.register(tp, unitPath); }
         }
         if (overloads != null) {
-          for (let ov in overloads) { this.register(ov as Type, unitPath, tpNext); }
+          for (let ov in overloads) { this.register(ov as Type, unitPath); }
         }
       }
       case ClassType as ct: {
@@ -468,33 +487,33 @@ export final class OpenZirTypeResolver {
           this.#registerNominal(ct as Type, `cls:${ct.sourcePath}::${ct.name}`);
         }
         let gs = ct.genericSource;
-        if (gs != null) { this.register(gs as Type, unitPath, tpNext); }
+        if (gs != null) { this.register(gs as Type, unitPath); }
         let tas = ct.typeArguments;
         if (tas != null) {
-          for (let ta in tas) { this.register(ta, unitPath, tpNext); }
+          for (let ta in tas) { this.register(ta, unitPath); }
         }
         let tps = ct.typeParameters;
         if (tps != null) {
-          for (let tp in tps) { this.register(tp, unitPath, tpNext); }
+          for (let tp in tps) { this.register(tp, unitPath); }
         }
         let st = ct.superType;
-        if (st != null) { this.register(st as Type, unitPath, tpNext); }
-        for (let it in ct.implementsList) { this.register(it, unitPath, tpNext); }
+        if (st != null) { this.register(st as Type, unitPath); }
+        for (let it in ct.implementsList) { this.register(it, unitPath); }
         // Register method/field/constructor signatures so generic method type
         // parameters are indexed deterministically from signatures alone
         // (before any deferred bodies are checked).
         if (ct.genericSource == null) {
           if (ct.constructorType != null) {
-            this.register(ct.constructorType as Type, unitPath, tpNext);
+            this.register(ct.constructorType as Type, unitPath);
           }
           for (let {value as cft} in ct.constructors) {
-            this.register(cft as Type, unitPath, tpNext);
+            this.register(cft as Type, unitPath);
           }
           for (let {value as m} in ct.members) {
-            this.register(m.type, unitPath, tpNext);
+            this.register(m.type, unitPath);
           }
           for (let {value as sym} in ct.staticSymbols) {
-            this.register(sym, unitPath, tpNext);
+            this.register(sym, unitPath);
           }
         }
       }
@@ -503,30 +522,30 @@ export final class OpenZirTypeResolver {
           this.#registerNominal(it as Type, `iface:${it.sourcePath}::${it.name}`);
         }
         let gs = it.genericSource;
-        if (gs != null) { this.register(gs as Type, unitPath, tpNext); }
+        if (gs != null) { this.register(gs as Type, unitPath); }
         let tas = it.typeArguments;
         if (tas != null) {
-          for (let ta in tas) { this.register(ta, unitPath, tpNext); }
+          for (let ta in tas) { this.register(ta, unitPath); }
         }
         let tps = it.typeParameters;
         if (tps != null) {
-          for (let tp in tps) { this.register(tp, unitPath, tpNext); }
+          for (let tp in tps) { this.register(tp, unitPath); }
         }
         if (it.genericSource == null) {
           for (let {value as cft} in it.constructors) {
-            this.register(cft as Type, unitPath, tpNext);
+            this.register(cft as Type, unitPath);
           }
           for (let {value as m} in it.members) {
-            this.register(m.type, unitPath, tpNext);
+            this.register(m.type, unitPath);
           }
           for (let {value as sym} in it.staticSymbols) {
-            this.register(sym, unitPath, tpNext);
+            this.register(sym, unitPath);
           }
         }
       }
       case MixinType as mt: {
         for (let {value as sym} in mt.staticSymbols) {
-          this.register(sym, unitPath, tpNext);
+          this.register(sym, unitPath);
         }
       }
       case SymbolType as sym: {
@@ -560,17 +579,17 @@ export final class OpenZirTypeResolver {
         }
         let decl = ta.declaration;
         if (decl != null) {
-          this.register(decl as Type, unitPath, tpNext);
+          this.register(decl as Type, unitPath);
         }
         let tas = ta.typeArguments;
         if (tas != null) {
-          for (let a in tas) { this.register(a, unitPath, tpNext); }
+          for (let a in tas) { this.register(a, unitPath); }
         }
-        this.register(ta.target, unitPath, tpNext);
+        this.register(ta.target, unitPath);
       }
       case TypeParameterType as tp: {
-        if (tp.constraint != null) { this.register(tp.constraint as Type, unitPath, tpNext); }
-        if (tp.defaultType != null) { this.register(tp.defaultType as Type, unitPath, tpNext); }
+        if (tp.constraint != null) { this.register(tp.constraint as Type, unitPath); }
+        if (tp.defaultType != null) { this.register(tp.defaultType as Type, unitPath); }
       }
       case _: {}
     }
@@ -578,61 +597,83 @@ export final class OpenZirTypeResolver {
 
   /**
    * Indexes all declaration/signature types visible in `(ast, model)` in
-   * deterministic AST declaration order without walking function/method bodies.
-   * Because only signature-level declarations are inspected, type-parameter
-   * ordinals are identical before and after deferred body checking.
+   * deterministic AST declaration order without walking function/method bodies,
+   * and names the type parameters of those declarations
+   * (`#nameTypeParameters`). A type parameter that a function body
+   * declares has no key, so a library with a body that mentions one
+   * gets no bundle.
    */
   addModule(ast: Module, model: SemanticModel): void {
-    let tpNext = growable<i32>([0]);
     let unitPath = ast.path;
     let visitDecl = (n: Node) => {
       let nt = model.getNodeType(n);
-      if (nt != null) { this.register(nt, unitPath, tpNext); }
+      if (nt != null) { this.register(nt, unitPath); }
       let d = model.resolveDeclaration(n);
       if (d != null) {
         let bt = model.getBindingType(d);
-        if (bt != null) { this.register(bt, unitPath, tpNext); }
+        if (bt != null) { this.register(bt, unitPath); }
       }
     };
     for (let stmt in ast.body) {
       visitDecl(stmt as Node);
       if (stmt is TypeAliasDeclaration) {
+        this.#nameTypeParameters(stmt.typeParameters, model, unitPath);
         if (stmt.predicate != null) {
           this.sharedNodes.register(stmt.predicate as Node);
         }
       } else if (stmt is FunctionDeclaration) {
+        this.#nameTypeParameters(stmt.func.typeParameters, model, unitPath);
         visitDecl(stmt.func as Node);
         if (stmt.func.contracts != null) {
           for (let c in stmt.func.contracts) {
             this.sharedNodes.register(c as Node);
           }
         }
+      } else if (stmt is DeclareFunction) {
+        this.#nameTypeParameters(stmt.typeParameters, model, unitPath);
+      } else if (stmt is VariableDeclaration) {
+        let init = stmt.init;
+        if (init is FunctionExpression) {
+          this.#nameTypeParameters(init.typeParameters, model, unitPath);
+        }
       } else if (stmt is ClassDeclaration) {
+        this.#nameTypeParameters(stmt.typeParameters, model, unitPath);
         for (let member in stmt.body) {
           visitDecl(member);
           if (member is ContractClause) {
             this.sharedNodes.register(member as Node);
-          } else if (member is MethodDefinition && member.contracts != null) {
-            for (let c in member.contracts) {
-              this.sharedNodes.register(c as Node);
+          } else if (member is MethodDefinition) {
+            this.#nameTypeParameters(member.typeParameters, model, unitPath);
+            if (member.contracts != null) {
+              for (let c in member.contracts) {
+                this.sharedNodes.register(c as Node);
+              }
             }
           }
         }
       } else if (stmt is InterfaceDeclaration) {
+        this.#nameTypeParameters(stmt.typeParameters, model, unitPath);
         for (let member in stmt.body) {
           visitDecl(member);
-          if (member is MethodSignature && member.contracts != null) {
-            for (let c in member.contracts) {
-              this.sharedNodes.register(c as Node);
+          if (member is MethodSignature) {
+            this.#nameTypeParameters(member.typeParameters, model, unitPath);
+            if (member.contracts != null) {
+              for (let c in member.contracts) {
+                this.sharedNodes.register(c as Node);
+              }
             }
           }
         }
       } else if (stmt is MixinDeclaration) {
+        this.#nameTypeParameters(stmt.typeParameters, model, unitPath);
         for (let member in stmt.body) {
           visitDecl(member);
-          if (member is MethodDefinition && member.contracts != null) {
-            for (let c in member.contracts) {
-              this.sharedNodes.register(c as Node);
+          if (member is MethodDefinition) {
+            this.#nameTypeParameters(member.typeParameters, model, unitPath);
+            if (member.contracts != null) {
+              for (let c in member.contracts) {
+                this.sharedNodes.register(c as Node);
+              }
             }
           }
         }
@@ -642,7 +683,7 @@ export final class OpenZirTypeResolver {
     for (let {key as en} in model.exportTypes) { expNames.push(en); }
     sortStrings(expNames);
     for (let en in expNames) {
-      this.register(model.exportTypes[en], unitPath, tpNext);
+      this.register(model.exportTypes[en], unitPath);
     }
     for (let {key as sid, value as decl} in model.globalDeclarations) {
       let declName = match (decl) {

@@ -39,8 +39,9 @@ import {
   lowerFunctionToOpenIrResult, lowerMethodToOpenIrResult,
   lowerModuleAccessorToOpenIrResult,
 } from '../lib/codegen/ir/open-lower.zena';
+import { PackageConfig } from '../lib/module-resolver.zena';
 import { CompilationUnit, Program } from '../lib/program.zena';
-import { ClassType, TypeInterner } from '../lib/types.zena';
+import { ClassType, FunctionType, TypeInterner, TypeParameterType } from '../lib/types.zena';
 import {
   MockHost, PlainHost, errorDiagnostics, makeCompiler, makeStdlibCompiler,
 } from './test-utils.zena';
@@ -73,6 +74,42 @@ async function checkedProgram(source: String, withStdlib: boolean = false): Futu
       let unit = {ast: file.ast, model: res.model};
       units.push(unit);
       if (file.ast.path == comp.entry.ast.path) {
+        entryUnit = unit;
+      }
+    }
+  }
+  return (new Program(units, entryUnit), checked.sharedState.interner);
+}
+
+/**
+ * `source` checked as the entry `test.zena`, with `dependency` as the
+ * library `dep/mod` of a package. A body of a package is checked when
+ * reachability asks for it, and not before.
+ */
+async function checkedProgramWithDependency(
+  dependency: String,
+  source: String
+): Future<(Program, TypeInterner)> {
+  let host = new PlainHost();
+  host.addFile('/dep/mod.zena', dependency);
+  host.addFile('test.zena', source);
+  let packages: HashMap<String, PackageConfig> = {
+    'dep' => new PackageConfig('/dep', null),
+  };
+  let compilation = await makeStdlibCompiler(host, packages).compile({entry: 'test.zena', target: 'core'});
+  let checked = checkCompilation(compilation);
+  let errors = errorDiagnostics(checked.diagnostics);
+  if (errors.length > 0) {
+    throw new Error(`fixture failed to compile: ${errors[0].message}`);
+  }
+  let units = new Array<CompilationUnit>();
+  var entryUnit: CompilationUnit | null = null;
+  for (let file in compilation.files) {
+    let result = checked.results[file.path];
+    if (result != null) {
+      let unit = {ast: file.ast, model: result.model};
+      units.push(unit);
+      if (file.ast.path == compilation.entry.ast.path) {
         entryUnit = unit;
       }
     }
@@ -2602,6 +2639,123 @@ export function run(n: i32): i32 {
     equal(wasmWarm.length, wasmCold.length, 'warm .zir compile Wasm length must match cold compile');
     for (var i = 0; i < wasmCold.length; i += 1) {
       equal(wasmWarm[i], wasmCold[i], 'warm .zir compile Wasm must be byte-identical to cold compile');
+    }
+  });
+
+  test('a .zir bundle names a type parameter the same in a program that reaches other functions', async () => {
+    // `pick` has no return type, so in a dependency it has no type until
+    // something checks its body. The first program never does. The
+    // second calls `isPositive` in a condition, and the checker checks
+    // the body of a function with an `ensures` clause there, before a
+    // bundle is read.
+    let dependency = `
+function pick<T>(value: T) {
+  return value;
+}
+
+export function isPositive(n: i32): boolean
+  ensures (result == (n > 0))
+{
+  return pick<i32>(n) > 0;
+}
+
+export class Holder<T>(value: T)
+
+export function wrap<R>(value: R): Holder<R> {
+  return new Holder<R>(value);
+}
+
+export function other<Q>(value: Q): Q {
+  return value;
+}
+`;
+    let writer = `
+import { wrap } from 'dep/mod';
+
+export function run(n: i32): i32 {
+  return wrap<i32>(n).value;
+}
+`;
+    let reader = `
+import { isPositive, wrap } from 'dep/mod';
+
+export function run(n: i32): i32 {
+  if (isPositive(n)) {
+    return wrap<i32>(n).value;
+  }
+  return 0;
+}
+`;
+    let resolverFor = (program: Program) => {
+      let resolver = new OpenZirTypeResolver();
+      for (let unit in program.units) {
+        resolver.addModule(unit.ast, unit.model);
+      }
+      return resolver;
+    };
+    let typeParameterOf = (unit: CompilationUnit, name: String) => {
+      for (let statement in unit.ast.body) {
+        if (statement is FunctionDeclaration && statement.name.name == name) {
+          let type = unit.model.getNodeType(statement.func as Node) as FunctionType;
+          return (type.typeParameters as Array<TypeParameterType>)[0];
+        }
+      }
+      throw new Error(`no function ${name}`);
+    };
+
+    let generate = (program: Program, interner: TypeInterner) => {
+      let generator = new BinaryGenerator('core', false, false);
+      generator.interner = interner;
+      return generator.generate(program).toByteArray();
+    };
+
+    // 1. The first program is compiled, and the dependency's bundle is
+    //    written with the resolver made after it.
+    let (programWriter, internerWriter) = await checkedProgramWithDependency(dependency, writer);
+    let dependencyWriter = programWriter.unitFor('/dep/mod.zena') as CompilationUnit;
+    generate(programWriter, internerWriter);
+    let written = resolverFor(programWriter);
+    let bundle = encodeOpenZirModuleBundle(
+      openCacheOf(dependencyWriter.model),
+      extractOpenZirModuleSummary(dependencyWriter.ast, dependencyWriter.model),
+      'src-hash-1', 'dep-hash-1', '0.1.0', true, written,
+      OpenZirNodeTable.fromModule(dependencyWriter.ast, dependencyWriter.model),
+      OpenZirSymbolTable.fromModule(dependencyWriter.ast, dependencyWriter.model),
+    );
+    isTrue(bundle != null, 'the bundle encodes');
+
+    // 2. The second program reads the bundle before it is compiled. Its
+    //    resolver gives each type parameter the name the bundle has.
+    let (programReader, internerReader) = await checkedProgramWithDependency(dependency, reader);
+    let dependencyReader = programReader.unitFor('/dep/mod.zena') as CompilationUnit;
+    let read = resolverFor(programReader);
+    for (let name in ['wrap', 'other']) {
+      let key = written.typeParamKey(typeParameterOf(dependencyWriter, name));
+      isTrue(key != null, `${name}'s type parameter has a name`);
+      equal(read.typeParamKey(typeParameterOf(dependencyReader, name)), key, `${name}'s type parameter`);
+    }
+    let decoded = decodeOpenZirModuleBundle(
+      bundle as ByteArray,
+      read,
+      OpenZirNodeTable.fromModule(dependencyReader.ast, dependencyReader.model),
+      OpenZirSymbolTable.fromModule(dependencyReader.ast, dependencyReader.model),
+    );
+    isTrue(decoded != null, 'the bundle decodes');
+    let cacheReader = openCacheOf(dependencyReader.model);
+    for (let {key, value as body} in (decoded as DecodedOpenZirModule).bodies) {
+      cacheReader.putBody(key, body);
+    }
+    for (let {key, value as summary} in (decoded as DecodedOpenZirModule).summaries) {
+      cacheReader.putSummary(key, summary);
+    }
+    let withBundle = generate(programReader, internerReader);
+
+    // 3. The second program compiles to the same module without the bundle.
+    let (programAlone, internerAlone) = await checkedProgramWithDependency(dependency, reader);
+    let alone = generate(programAlone, internerAlone);
+    equal(withBundle.length, alone.length, 'the module has the same length with the bundle');
+    for (let i in 0..alone.length) {
+      equal(withBundle[i], alone[i], 'the module has the same bytes with the bundle');
     }
   });
 });
