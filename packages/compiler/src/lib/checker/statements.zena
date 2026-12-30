@@ -390,8 +390,22 @@ export function checkStatement(ctx: CheckerContext, stmt: Statement): void {
           ctx.addInferredReturnType(argType, argument, loc);
         } else if (expectedReturn != null) {
           if (expectedReturn is VoidType) {
-            // Explicit void return type (or void method).
-            ctx.addInferredReturnType(argType, argument, loc);
+            // Nothing takes the value, so an owner in it would never be
+            // released, and a future's failure would never be seen. A
+            // `tail return` of one is reported above.
+            if (!isTail && !isAssignableTo(ctx, argType, expectedReturn)) {
+              let futureType = ctx.asyncFutureType;
+              let hint = if (futureType != null && isAssignableTo(ctx, argType, futureType)) {
+                " 'await' the future to wait for it."
+              } else {
+                ''
+              };
+              ctx.error(
+                `Type mismatch: cannot return '${typeToString(argType)}' from function expecting 'void'.${hint}`,
+                DiagnosticCode.TypeMismatch,
+                loc
+              );
+            }
           } else if (!isAssignableTo(ctx, argType, expectedReturn)) {
             // Async return-adoption (async.md §2): `return e` in an
             // annotated async body also accepts the declared Future<T>

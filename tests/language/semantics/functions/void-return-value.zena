@@ -1,0 +1,105 @@
+// @mode: check
+// A block body that returns nothing cannot return a value, in the forms
+// that have no expression body to be checked as one. What it returned was
+// dropped: an owner without its release, and a future without its error.
+
+import {Disposable} from 'zena:core';
+
+resource class Handle {
+  new();
+  [Disposable.dispose](this: Own<this>): void {}
+}
+
+function nothing(): void {}
+
+function stop(): never {
+  throw new Error('stop');
+}
+
+function declared(): void {
+  return 1; // @error: Type mismatch: cannot return 'i32' from function expecting 'void'.
+}
+
+function owner(): void {
+  let handle = new Handle();
+  return handle; // @error: Type mismatch: cannot return 'Own<Handle>' from function expecting 'void'.
+}
+
+function branch(flag: boolean): void {
+  if (flag) {
+    return null; // @error: Type mismatch: cannot return 'null' from function expecting 'void'.
+  }
+}
+
+function ofParameter<T>(value: T): void {
+  return value; // @error: Type mismatch: cannot return 'T' from function expecting 'void'.
+}
+
+let arrow = (): void => {
+  return 'text'; // @error: Type mismatch: cannot return 'String' from function expecting 'void'.
+};
+
+class Counter {
+  var #count: i32 = 0;
+
+  // A method without a return type returns nothing.
+  next() {
+    return this.#count; // @error: Type mismatch: cannot return 'i32' from function expecting 'void'.
+  }
+
+  count: i32 {
+    get {
+      return this.#count;
+    }
+    set(value) {
+      this.#count = value;
+      return value; // @error: Type mismatch: cannot return 'i32' from function expecting 'void'.
+    }
+  }
+
+  static reset(): void {
+    return true; // @error: Type mismatch: cannot return 'true' from function expecting 'void'.
+  }
+}
+
+async function work(): Future<void> {
+  await Future.of(1);
+}
+
+async function notAwaited(): Future<void> {
+  return work(); // @error: Type mismatch: cannot return 'Future<void>' from function expecting 'void'. 'await' the future to wait for it.
+}
+
+async function value(): Future<void> {
+  return 1; // @error: Type mismatch: cannot return 'i32' from function expecting 'void'.
+}
+
+// The value of a call that returns nothing is nothing.
+function ofCall(): void {
+  return nothing();
+}
+
+function ofNever(): void {
+  return stop();
+}
+
+function bare(flag: boolean): void {
+  if (flag) {
+    return;
+  }
+  nothing();
+}
+
+async function awaited(): Future<void> {
+  return await work();
+}
+
+async function forwarded(): Future<void> {
+  tail return work();
+}
+
+// A body without a declared type still infers it.
+let inferred = () => {
+  return 1;
+};
+let one: i32 = inferred();
