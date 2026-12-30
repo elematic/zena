@@ -208,6 +208,15 @@ export function collectTryRegions(body: IrBody): GrowableArray<TryRegion> {
   return regions;
 }
 
+/** Whether `block` runs inside `region`, under its handler. */
+function regionEncloses(cfg: IrCfg, region: TryRegion, block: i32) {
+  // The join's subtree is dominated by the body target when the
+  // catch diverges, but it is AFTER the region — a dispatch target
+  // there must not re-enter this region's handler (issue #426).
+  return cfg.dominates(region.bodyTarget, block) &&
+      !(region.joinTarget >= 0 && cfg.dominates(region.joinTarget, block));
+}
+
 /**
  * The regions enclosing `block`, outermost first.
  *
@@ -222,16 +231,9 @@ export function enclosingRegionsOf(
 ): GrowableArray<TryRegion> {
   let hits = new Array<TryRegion>();
   for (let r in regions) {
-    if (!cfg.dominates(r.bodyTarget, block)) {
-      continue;
+    if (regionEncloses(cfg, r, block)) {
+      hits.push(r);
     }
-    // The join's subtree is dominated by the body target when the
-    // catch diverges, but it is AFTER the region — a dispatch target
-    // there must not re-enter this region's handler (issue #426).
-    if (r.joinTarget >= 0 && cfg.dominates(r.joinTarget, block)) {
-      continue;
-    }
-    hits.push(r);
   }
   // Insertion sort, outermost (most-dominating) first.
   var i = 1;
@@ -958,10 +960,11 @@ function prepareOne(
   }
   var nextPc = STATE_FIRST_SUSPEND + resumeOf.length;
   // Headers of natural loops containing a yield, ascending block id.
+  let regions = collectTryRegions(presplit);
   var hb = 0;
   while (hb < presplit.blocks.length) {
     if (cfg.isReachable(hb) && !pcOfBlock.has(hb) && hb != 0 &&
-        loopContainsSuspend(presplit, cfg, hb, yieldBlocks)) {
+        loopContainsSuspend(regions, cfg, hb, yieldBlocks)) {
       pcOfBlock[hb] = nextPc;
       nextPc += 1;
     }
@@ -1091,10 +1094,11 @@ function prepareOne(
  * Does the natural loop of header h (any backedge into h) contain a
  * suspension, or a `try` around one whose handler is in the loop?
  * Shared by both split passes — `suspendBlocks` holds the
- * yield_ blocks for generators and the await_ blocks for async.
+ * yield_ blocks for generators and the await_ blocks for async, and
+ * `regions` the body's `try` regions (`collectTryRegions`).
  */
 export function loopContainsSuspend(
-  body: IrBody,
+  regions: GrowableArray<TryRegion>,
   cfg: IrCfg,
   h: i32,
   suspendBlocks: GrowableArray<i32>
@@ -1138,11 +1142,10 @@ export function loopContainsSuspend(
   // (`while (true) { try { await f(); return; } catch (e) {} }`) reaches
   // no backedge itself; the handler does. A resumption enters the region
   // again, so its throw edge would lead into the loop past the header.
-  for (let r in collectTryRegions(body)) {
+  for (let r in regions) {
     if (inLoop.has(r.catchTarget)) {
-      let region = growable([r]);
       for (let sb in suspendBlocks) {
-        if (enclosingRegionsOf(cfg, region, sb).length > 0) {
+        if (regionEncloses(cfg, r, sb)) {
           return true;
         }
       }
