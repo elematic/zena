@@ -1,0 +1,133 @@
+// @mode: check
+
+// A closure that crosses may not write to an object that it reaches
+// from a variable it captured, in its body or in what the body calls
+// (docs/design/sendable-functions.md, "What the function writes"). The
+// other instance writes to its copy, and the object here stays as it
+// was. `captured_reads.zena` has what a closure may do.
+
+import {HashMap} from 'zena:collections';
+import {Sendable} from 'zena:core';
+
+interface Resettable extends Sendable {
+  reset(): void;
+}
+
+class Counter implements Resettable {
+  var count = 0;
+
+  bump(): void {
+    this.count += 1;
+  }
+
+  reset(): void {
+    this.count = 0;
+  }
+}
+
+class Team implements Sendable {
+  lead = new Counter();
+  members = new GrowableArray<Counter>();
+}
+
+class Drain {
+  var taken: i32;
+
+  new(from: Counter) : taken = from.count {
+    from.count = 0;
+  }
+}
+
+function later<R>(work: sendable () => R): void {}
+
+function bump(counter: Counter): void {
+  counter.count += 1;
+}
+
+function bumpLead(team: Team): void {
+  bump(team.lead);
+}
+
+function leadOf(team: Team): Counter {
+  return team.lead;
+}
+
+function drain(counter: Counter, steps: i32): void {
+  if (steps > 0) {
+    drain(counter, steps - 1);
+  } else {
+    counter.count = 0;
+  }
+}
+
+export function main(): void {
+  let counter = new Counter();
+  let other = new Counter();
+  let team = new Team();
+  let sizes = new FixedArray<i32>(4, 0);
+  let names = new GrowableArray<String>();
+  let seen = new HashMap<String, i32>();
+
+  later(() => { counter.count = 1; }); // @error: This closure crosses to another instance, and it assigns the field 'count'. That writes to an object the closure reached from 'counter', which it captured. The other instance has a copy of the object, so the write does not show here. Return the value from the closure, and write it here.
+  later(() => { counter.bump(); }); // @error: This closure crosses to another instance, and it calls 'bump', which assigns the field 'count'. That writes to an object the closure reached from 'counter', which it captured.
+  later(() => { bump(counter); }); // @error: This closure crosses to another instance, and it calls 'bump', which assigns the field 'count'. That writes to an object the closure reached from 'counter', which it captured.
+  later(() => { sizes[0] = 1; }); // @error: This closure crosses to another instance, and it writes an element of an array. That writes to an object the closure reached from 'sizes', which it captured.
+  later(() => { names.push('a'); }); // @error: That writes to an object the closure reached from 'names', which it captured.
+  later(() => { seen['a'] = 1; }); // @error: That writes to an object the closure reached from 'seen', which it captured.
+
+  later(() => new Drain(counter).taken); // @error: This closure crosses to another instance, and it constructs 'Drain', which assigns the field 'count'. That writes to an object the closure reached from 'counter', which it captured.
+
+  // Through any number of fields, here and in a function it calls.
+  later(() => { team.lead.count = 1; }); // @error: This closure crosses to another instance, and it assigns the field 'count'. That writes to an object the closure reached from 'team', which it captured.
+  later(() => { bumpLead(team); }); // @error: This closure crosses to another instance, and it calls 'bumpLead', which calls 'bump', which assigns the field 'count'. That writes to an object the closure reached from 'team', which it captured.
+  later(() => { leadOf(team).bump(); }); // @error: This closure crosses to another instance, and it calls 'bump', which assigns the field 'count'. That writes to an object the closure reached from 'team', which it captured.
+  later(() => { team.members[0].count = 1; }); // @error: That writes to an object the closure reached from 'team', which it captured.
+  later(() => { // @error: That writes to an object the closure reached from 'team', which it captured.
+    for (let member in team.members) {
+      member.bump();
+    }
+  });
+
+  // Through a variable of the closure, for each object it can hold.
+  // @error: That writes to an object the closure reached from 'counter', which it captured.
+  later(() => { // @error: That writes to an object the closure reached from 'other', which it captured.
+    let chosen = if (sizes[0] > 0) counter else other;
+    chosen.count = 1;
+  });
+
+  // In a closure that the closure creates.
+  later(() => { // @error: This closure crosses to another instance, and it creates a closure, which calls 'bump', which assigns the field 'count'. That writes to an object the closure reached from 'counter', which it captured.
+    let again = () => { counter.bump(); };
+    again();
+  });
+
+  // In a function that calls itself.
+  later(() => { drain(counter, 3); }); // @error: This closure crosses to another instance, and it calls 'drain', which assigns the field 'count'. That writes to an object the closure reached from 'counter', which it captured.
+
+  // Through an interface, to a class that implements it.
+  let resettable: Resettable = counter;
+  later(() => { resettable.reset(); }); // @error: This closure crosses to another instance, and it calls 'reset', which assigns the field 'count'. That writes to an object the closure reached from 'resettable', which it captured.
+
+  // To a value that a lookup found.
+  let byName = new HashMap<String, Counter>();
+  later(() => { // @error: That writes to an object the closure reached from 'byName', which it captured.
+    if (let (true, found) = byName.get('a')) {
+      found.bump();
+    }
+  });
+
+  // Two writes the compiler does not follow yet: in a callback, through
+  // the callback's parameter, and to an object read back out of an
+  // object the closure made.
+  later(() => { // @missing-error: That writes to an object the closure reached from 'team', which it captured.
+    team.members.map((member) => {
+      member.bump();
+      return member.count;
+    });
+  });
+  later(() => { // @missing-error: That writes to an object the closure reached from 'counter', which it captured.
+    let held = new GrowableArray<Counter>();
+    held.push(counter);
+    held[0].bump();
+  });
+}

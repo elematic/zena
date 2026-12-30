@@ -2034,6 +2034,27 @@ assignment compile, when the arrow passes these checks:
 - Neither the function nor anything it calls reads or assigns a library
   variable or `static` field whose value can change, unless the declaration
   is [`local`](#local-variables).
+- Neither the arrow nor anything it calls writes to an object that the
+  arrow reached from a variable it captured.
+
+The last check is about writes that would be lost. The other instance has
+a copy of each captured value, so a write there changes the copy:
+
+```zena
+let totals = new GrowableArray<i32>();
+let counted = sendable () => {
+  totals.push(1); // Error: a write to an object reached from 'totals'
+  return totals.length;
+};
+```
+
+The compiler follows an object from the captured variable through fields,
+array elements and the calls the arrow makes, into the functions it calls.
+A write it cannot follow that far is not reported: for example a write
+through the parameter of a callback, as in
+`items.map((item) => { item.count += 1; return item; })` for a captured
+`items`. An arrow may write to the objects it makes, and to the objects
+it is handed as arguments.
 
 A `sendable` function is a function: it can be called, and it can be used
 wherever the same type without `sendable` is expected.

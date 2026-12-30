@@ -107,6 +107,24 @@ type check before it. A build pays less than that: the bodies are
 lowered into the libraries' `OpenZirCache`, where reachability and code
 generation find them.
 
+`checkWorkerReach` settles a second rule at the same crossing points
+(`workerCrossings`): a closure that crosses may not write to an object
+it reached from a variable it captured, because the worker has a copy
+of the variable's value. `workerCapturedWrites` asks
+`OpenCapturedWrites`
+(`src/lib/codegen/ir/open-captured-writes.zena`) about each closure
+that captured something, and reports
+`DiagnosticCode.WorkerCapturedWrite` at the closure. The analysis
+follows an object from the captured variable to the write, through
+reads, calls and the closures a body creates, and reports only a write
+it followed the whole way. The header of the file lists the writes it
+does not see, and
+`tests/language/semantics/sendable-functions/captured_writes.zena`
+marks two of them `@missing-error:`. It reads only the bodies that
+those closures lead to, which the walk before it has lowered, and on a
+program with such closures it is a small part of the time of the walk
+(the phase `captured-writes` of `--time`).
+
 `tests/language/semantics/workers/` has the programs. They have
 `// @compileTarget: zena-component`, which the ones that import
 `zena:worker` need: the library is for the component targets only.
