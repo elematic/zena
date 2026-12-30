@@ -1,0 +1,50 @@
+// @mode: check
+
+// A function of a `sendable` type is a Sendable value: it satisfies the
+// bound, and a record, a tuple, an array and a class that declares
+// `Sendable` can hold one. A function of an ordinary type is not.
+
+import { Sendable } from 'zena:core';
+
+type Count = sendable () => i32;
+
+function send<T extends Sendable>(value: T): void {}
+
+function seven(): i32 {
+  return 7;
+}
+
+final class Job implements Sendable {
+  name: String;
+  work: Count;
+  var next: Count | null = null;
+  new(this.name, this.work);
+}
+
+final class Plain implements Sendable {
+  work: () => i32; // @error: Class 'Plain' is declared 'Sendable', but its field 'work' cannot be sent to a worker: '() => i32' is a function whose type is not 'sendable'.
+  new(this.work);
+}
+
+class Step(label: String, work: Count)
+
+export function main(counts: FixedArray<Count>): void {
+  let limit = 3;
+  let work: Count = () => limit;
+  send(work);
+  send<Count>(seven);
+  send(sendable () => limit);
+  send((1, work));
+  send({name: 'a', work});
+  send(counts);
+  send<Count | null>(null);
+  send(new Job('b', work));
+  send(new Step('c', work));
+
+  let ordinary = () => limit;
+  send(ordinary); // @error: '() => i32' is a function whose type is not 'sendable'
+  send((1, ordinary)); // @error: '() => i32' is a function whose type is not 'sendable'
+
+  // The value itself is not an instance of the interface.
+  let held: Sendable = work; // @error: Type mismatch
+}

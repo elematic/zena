@@ -2027,8 +2027,9 @@ assignment compile, when the arrow passes these checks:
 - Each variable the arrow captures is a `let` of a
   [Sendable](#the-sendable-interface) type. The other instance gets a copy
   of its value. A captured `var` is an error, since an assignment in one
-  instance would not reach the other. A captured function is an error too,
-  a `sendable` one included.
+  instance would not reach the other. A captured function of an ordinary
+  function type is an error too, and a captured `sendable` function is
+  copied as the other values are.
 - The arrow does not use `this` and is not written in a generic function or
   class. Both are limits of the compiler today.
 - Neither the function nor anything it calls reads or assigns a library
@@ -2086,10 +2087,38 @@ to one with `as`: a function value records whether it can be sent, and
 not which `sendable` type it has.
 
 `pool.run` and `pool.map` of `zena:worker` take a `sendable` function
-and send it to a worker, with copies of the values it captured. Nothing
-else sends one yet: a `sendable` function is not a `Sendable` value, so
-a channel cannot carry one and a closure that crosses cannot capture
-one.
+and send it to a worker, with copies of the values it captured.
+
+A function of a `sendable` type is also a
+[Sendable](#the-sendable-interface) value. A channel can carry one, and
+a record, a tuple, an array or a field of a Sendable class can hold one:
+
+```zena
+type Step = sendable (value: i32) => i32;
+
+class Job implements Sendable {
+  name: String;
+  step: Step;
+  new(this.name, this.step);
+}
+
+async function runJobs(jobs: Own<Receiver<Job>>, results: Own<Sender<i32>>): Future<void> {
+  while (let (true, job) = await jobs.receive()) {
+    await results.send(job.step(10));
+  }
+}
+
+using worker = spawn(runJobs);
+await worker.send(new Job('add', (value) => value + amount));
+```
+
+The receiver gets a new function with its own copies of the captured
+values. A function value that a message holds in two places arrives as one
+function, as a class instance does, so `===` on the two is true for the
+receiver as it was for the sender. When the function captured a class
+instance that the same message also holds in another place, the receiver
+gets one instance: after `(counter, () => counter.count)` arrives, the
+function reads the `counter` beside it.
 
 `sendable` is a contextual keyword: it is a word of the language only
 before a function type and before an arrow function, and a name anywhere
@@ -7330,7 +7359,8 @@ its superclasses count:
 class Button extends Shape {
   onClick: () => void; // Error: Class 'Button' is declared 'Sendable', but
                        // its field 'onClick' cannot be sent to a worker:
-                       // '() => void' is a function.
+                       // '() => void' is a function whose type is not
+                       // 'sendable'.
   new(name: String, this.onClick) : super(name);
 }
 ```
@@ -7347,6 +7377,9 @@ it:
   case class with a `var` field declares `Sendable` as any class does:
   `class Counter(name: String, var count: i32) implements Sendable`.
 - A sealed class each of whose variants is Sendable.
+- A function of a [`sendable` type](#sendable-function-types), such as
+  `sendable () => i32`. Its code is in every instance of the program, so
+  what is copied is the values it captured.
 - `Error`, and a class under it whose fields are all Sendable, whether or
   not other classes can extend it. A value of the type `Error` can be an
   instance of a class with a field that is not Sendable, such as a
@@ -7396,7 +7429,8 @@ A class of the standard library is Sendable when it declares it, as the
 collections, `Box`, `BigInt`, `Decimal` and the date and time classes of
 `zena:time` without a time zone do.
 
-These types never satisfy the bound: a function, `Borrow<T>`, an `Own<T>` of
+These types never satisfy the bound: a function of a type that is not
+`sendable`, `Borrow<T>`, an `Own<T>` of
 any resource class other than a channel's ends, a resource class itself,
 `anyref`, `eqref`, `externref` and a symbol.
 

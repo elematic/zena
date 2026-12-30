@@ -90,6 +90,20 @@ function definitions(wat: String, prefix: String) {
   return count;
 }
 
+/**
+ * The name of the first function the module defines whose name starts
+ * with `prefix`, for a function that is named after its type
+ * arguments. `prefix` itself when there is none.
+ */
+function nameStarting(wat: String, prefix: String) {
+  for (let chunk in wat.split('(func ')) {
+    if (chunk.startsWith(prefix)) {
+      return chunk.split(' ')[0];
+    }
+  }
+  return prefix;
+}
+
 export let tests = suite('worker message encoders, as emitted', () => {
   test('a type gets one encoder and one decoder, whatever the number of calls', async () => {
     let wat = await watOf(`${fixtures}/numbers.zena`);
@@ -333,6 +347,37 @@ export let tests = suite('worker message encoders, as emitted', () => {
     equal(definitions(wat, '$$messageWriteStack'), 1);
     assertFunctionUses(wat, '$$messageEncode', ['call $$messageWriteStack'],
       'the stack trace is written as text');
+  });
+
+  test('a function is written by its own writer, and its captures by an encoder', async () => {
+    let wat = await watOf(`${fixtures}/function-in-message.zena`);
+    // `Counter.next` can be assigned and can be null, so it is late.
+    assertFunctionUses(wat, '$$messageEncodeLate', ['struct.get', 'call_ref'],
+      'the function value holds its writer, which the encoder calls');
+    assertFunctionUses(wat, '$$messageDecodeLate', ['call $$messageReadFunction'],
+      'a function is read by the standard library function for its type');
+    // A function value has a number in the message, as an instance has.
+    assertFunctionUses(wat, '$$messageEncodeLate',
+      ['call $$messageEnter', 'struct.set', 'call $$messageLeave'],
+      'the writer is asked whether it has written the function value');
+    assertFunctionUses(wat, '$$messageDecodeLate',
+      ['call $$messageOpen', 'call $$messageObject', 'call $$messageDefine'],
+      'a function value the message already gave is looked up, and a new one recorded');
+    // The captured `Counter` is a part of the message that holds the
+    // function. A writer that drained the late fields itself would
+    // write `next` in the middle of the value around it.
+    let write = nameStarting(wat, '$$writeSendableClosure_');
+    let rebuild = nameStarting(wat, '$rebuildClosure_');
+    assertFunctionUses(wat, write, ['call $$messageEncode'],
+      'the captured value is written by the encoder of its type');
+    assertFunctionOmits(wat, write, ['call $$messageEncodeDrain'],
+      'the late fields are left to the call that writes the whole message');
+    assertFunctionUses(wat, rebuild, ['call $$messageDecode'],
+      'the captured value is read by the decoder of its type');
+    assertFunctionOmits(wat, rebuild, ['call $$messageDecodeDrain'],
+      'the late fields are left to the call that reads the whole message');
+    assertFunctionUses(wat, '$main', ['call $$messageEncodeDrain', 'call $$messageDecodeDrain'],
+      'which are the calls of encode and decode');
   });
 
   test('reading an error class with an array that no decoder makes is an error', async () => {

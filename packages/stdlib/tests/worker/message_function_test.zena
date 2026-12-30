@@ -1,0 +1,262 @@
+// Functions in worker messages. A function of a `sendable` type is a
+// Sendable value: a message holds the number of its code and the
+// values it captured, and the reader gets a function it can call
+// (docs/design/sendable-functions.md, "How a value of the type is
+// used"). `sendable_function_test.zena` has the functions a pool runs.
+import { suite, test } from 'zena:test';
+import { equal, isTrue } from 'zena:assert';
+import { Own, fixed } from 'zena:core';
+import {
+  MessageReader,
+  MessageWriter,
+  Receiver,
+  Sendable,
+  Sender,
+  WorkerPool,
+  byteChannel,
+  decode,
+  encode,
+  spawn,
+} from 'zena:worker';
+
+type Count = sendable () => i32;
+type Scale = sendable (value: i32) => i32;
+
+function seven() {
+  return 7;
+}
+
+function double(value: i32) {
+  return value * 2;
+}
+
+function triple(value: i32) {
+  return value * 3;
+}
+
+/** An object a function can capture. */
+final class Counter implements Sendable {
+  var count: i32;
+  new(this.count);
+}
+
+/** Holds a function in a field that cannot be assigned. */
+final class Job implements Sendable {
+  name: String;
+  work: Scale;
+  new(this.name, this.work);
+}
+
+/** Holds a function in a field that can be assigned and can be null. */
+final class Button implements Sendable {
+  label: String;
+  var pressed: Count | null = null;
+  new(this.label);
+}
+
+/** Writes `value`, sends the message through a channel, and reads it back. */
+async function crossing<T extends Sendable>(value: T): Future<T> {
+  let (sender, receiver) = byteChannel(1);
+  using writer = new MessageWriter();
+  encode<T>(writer, value);
+  await sender.sendMessage(writer);
+  using reader = new MessageReader();
+  await receiver.receiveMessage(reader);
+  let result = decode<T>(reader);
+  equal(reader.remaining, 0);
+  return result;
+}
+
+/** Makes the functions from values a test passes, so nothing is known where they are made. */
+function adder(amounts: FixedArray<i32>, index: i32): Scale {
+  let amount = amounts[index];
+  return (value) => value + amount;
+}
+
+/** Answers each function it is sent with what the function gives for 10. */
+async function apply(works: Own<Receiver<Scale>>, results: Own<Sender<i32>>): Future<void> {
+  while (let (true, work) = await works.receive()) {
+    await results.send(work(10));
+  }
+}
+
+/** Answers each job with its name and what its function gives for the job's number. */
+async function runJobs(
+  jobs: Own<Receiver<(i32, Job)>>,
+  results: Own<Sender<(String, i32)>>
+): Future<void> {
+  while (let (true, (input, job)) = await jobs.receive()) {
+    await results.send((job.name, job.work(input)));
+  }
+}
+
+export let tests = suite('functions in worker messages', () => {
+  test('a top-level function crosses', async () => {
+    let work: Count = seven;
+    let received = await crossing(work);
+    equal(received(), 7);
+  });
+
+  test('a closure crosses with the values it captured', async () => {
+    let amounts = fixed([5, 40]);
+    let received = await crossing(adder(amounts, 1));
+    equal(received(2), 42);
+  });
+
+  test('a function in a tuple, a record and an array', async () => {
+    let amounts = fixed([1, 2, 3]);
+    let (name, work) = await crossing(('double', double as Scale));
+    equal(name, 'double');
+    equal(work(4), 8);
+    let record = await crossing({first: adder(amounts, 0), second: adder(amounts, 2)});
+    equal(record.first(10), 11);
+    equal(record.second(10), 13);
+    let works = fixed<Scale>([double, triple, adder(amounts, 1)]);
+    let received = await crossing(works);
+    equal(received.length, 3);
+    equal(received[0](5), 10);
+    equal(received[1](5), 15);
+    equal(received[2](5), 7);
+  });
+
+  test('a function that is null or absent', async () => {
+    let none: Scale | null = null;
+    isTrue(await crossing(none) == null);
+    let some: Scale | null = triple;
+    let received = await crossing(some);
+    if (received != null) {
+      equal(received(3), 9);
+    } else {
+      isTrue(false, 'the function is missing');
+    }
+  });
+
+  test('a class instance with a function in a field', async () => {
+    let received = await crossing(new Job('tripled', triple));
+    equal(received.name, 'tripled');
+    equal(received.work(7), 21);
+  });
+
+  test('a function in a field that is written late', async () => {
+    let button = new Button('ok');
+    let presses = new Counter(3);
+    button.pressed = () => presses.count;
+    let received = await crossing(button);
+    equal(received.label, 'ok');
+    let pressed = received.pressed;
+    if (pressed != null) {
+      equal(pressed(), 3);
+    } else {
+      isTrue(false, 'the function is missing');
+    }
+  });
+
+  test('a captured instance is the instance the value reaches another way', async () => {
+    let counter = new Counter(5);
+    let read: Count = () => counter.count;
+    let (received, work) = await crossing((counter, read));
+    equal(work(), 5);
+    received.count = 9;
+    equal(work(), 9);
+    isTrue(received !== counter);
+    equal(counter.count, 5);
+  });
+
+  test('a function that a message reaches twice arrives as one function', async () => {
+    let amounts = fixed([4]);
+    let shared = adder(amounts, 0);
+    let jobs = fixed<Job>([new Job('a', shared), new Job('b', shared), new Job('c', triple)]);
+    let received = await crossing(jobs);
+    isTrue(received[0].work === received[1].work);
+    isTrue(received[0].work !== received[2].work);
+    isTrue(received[0].work !== shared);
+    equal(received[1].work(1), 5);
+    equal(received[2].work(1), 3);
+    let (first, second) = await crossing((shared, shared));
+    isTrue(first === second);
+    equal(second(2), 6);
+    // A second message has its own copy.
+    let again = await crossing(shared);
+    isTrue(again !== first);
+    equal(again(3), 7);
+  });
+
+  test('two functions that captured one instance share it', async () => {
+    let counter = new Counter(1);
+    let read: Count = () => counter.count;
+    let twice: Count = () => counter.count * 2;
+    let (received, first, second) = await crossing((counter, read, twice));
+    received.count = 10;
+    equal(first(), 10);
+    equal(second(), 20);
+  });
+
+  test('a function that captured a function', async () => {
+    let amounts = fixed([100]);
+    let inner = adder(amounts, 0);
+    let outer: Scale = (value) => inner(value) * 2;
+    let received = await crossing(outer);
+    equal(received(1), 202);
+  });
+
+  test('a function that captured an instance which points back at its holder', async () => {
+    let button = new Button('loop');
+    let read: Count = () => button.label.utf8.length;
+    button.pressed = read;
+    let received = await crossing(button);
+    let pressed = received.pressed;
+    if (pressed != null) {
+      equal(pressed(), 4);
+    } else {
+      isTrue(false, 'the function is missing');
+    }
+  });
+
+  test('a channel carries functions to a worker', async () => {
+    let amounts = fixed([1, 2]);
+    using worker = spawn(apply);
+    await worker.send(double);
+    await worker.send(adder(amounts, 1));
+    // A closure written as the argument gets the `sendable` type there.
+    let amount = amounts[0];
+    await worker.send((value) => value + amount);
+    if (let (true, first) = await worker.receive()) {
+      equal(first, 20);
+    } else {
+      isTrue(false, 'the first answer is missing');
+    }
+    if (let (true, second) = await worker.receive()) {
+      equal(second, 12);
+    } else {
+      isTrue(false, 'the second answer is missing');
+    }
+    if (let (true, third) = await worker.receive()) {
+      equal(third, 11);
+    } else {
+      isTrue(false, 'the third answer is missing');
+    }
+    worker.close();
+    await worker.join();
+  });
+
+  test('a worker calls a function that a class instance holds', async () => {
+    let amounts = fixed([30]);
+    using worker = spawn(runJobs);
+    await worker.send((12, new Job('added', adder(amounts, 0))));
+    if (let (true, (name, result)) = await worker.receive()) {
+      equal(name, 'added');
+      equal(result, 42);
+    } else {
+      isTrue(false, 'the answer is missing');
+    }
+    worker.close();
+    await worker.join();
+  });
+
+  test('a closure that a pool runs captured a function', async () => {
+    using pool = WorkerPool.create(1);
+    let amounts = fixed([6]);
+    let add = adder(amounts, 0);
+    equal(await pool.run(() => add(double(3))), 12);
+  });
+});

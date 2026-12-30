@@ -21,6 +21,7 @@ import {
   Disposable, Encoding, Sendable, StackRef, formatStackTrace, newByteArray, stackTraceOfText,
 } from 'zena:core';
 import { Memory, defaultAllocator } from 'zena:memory';
+import { FunctionId, functionHeldAs, functionId, functionOf } from './function-id.zena';
 
 let mem = Memory.default;
 
@@ -737,10 +738,19 @@ export final class MessageReader implements Disposable {
  * tuples, unions of tuples such as `Option<T>` and `Result<T, E>`,
  * records, arrays, the classes and interfaces that a program declares,
  * the standard library's collections and `Box`, owned ends of channels,
- * and `T | null` of these. Any other type is an error where the program
- * is compiled. An optional field of a record that is absent arrives
- * absent. A value whose type is `Sendable` itself arrives as an instance
- * of the class it had, which is a class that declares `Sendable`.
+ * functions of a `sendable` type, and `T | null` of these. Any other
+ * type is an error where the program is compiled. An optional field of
+ * a record that is absent arrives absent. A value whose type is
+ * `Sendable` itself arrives as an instance of the class it had, which
+ * is a class that declares `Sendable`.
+ *
+ * A function of a `sendable` type is written as two numbers, from
+ * which the reader finds its code, and the values it captured, which
+ * are copied as they are when `encode` is called. A function value
+ * that the value reaches twice is written once, and the reader gets
+ * one function in both places, as for an instance of a class. An
+ * instance that the function captured and that the value reaches in
+ * another way too is one instance for the reader.
  *
  * An instance of a class that the value reaches twice is written once,
  * and the reader gets one instance in both places. An array reached
@@ -774,6 +784,125 @@ export declare function encode<scoped T extends Sendable>(writer: MessageWriter,
  */
 @intrinsic('message.decode')
 export declare function decode<scoped T extends Sendable>(reader: MessageReader): T;
+
+/**
+ * `encode` for a value that is a part of the value that a call of
+ * `encode` is writing: the fields and elements that are written after
+ * every instance (`encode`, "Instances can point at each other") stay
+ * for that call to write. The writer of a function writes the captured
+ * values with it, so that a function inside a value is one of the
+ * value's parts.
+ */
+@intrinsic('message.encode_part')
+declare function encodePart<scoped T extends Sendable>(writer: MessageWriter, value: T): void;
+
+/** Reads what `encodePart` wrote, inside a call of `decode`. */
+@intrinsic('message.decode_part')
+declare function decodePart<scoped T extends Sendable>(reader: MessageReader): T;
+
+// Functions in a message (docs/design/sendable-functions.md,
+// "Representation").
+//
+// A function that can be put in a message has a `sendable` function
+// type:
+//
+//     function later(work: sendable () => i32): void { ... }
+//
+//     let limit = 4096;
+//     later(() => countLinesOver(path, limit));
+//     later(countAll);
+//
+// The first argument is a closure, and the second the name of a
+// top-level function. For each function that gets such a type, the
+// compiler makes two functions that no source names. The function's
+// maker builds the function value again: it takes the values a closure
+// captured, as one tuple when there are several, and nothing for a
+// function that captured nothing. The function's writer writes a value
+// of it to a message, by calling `$writeSendableClosure` or
+// `$writeSendableFunction` with the maker's id. A value of a `sendable`
+// type holds a reference to its writer, which `encode` calls, and
+// `decode` calls `$messageReadFunction`.
+
+/**
+ * `rebuildClosure<E, F>` as a function type. `E` is in it only as the
+ * type of a function id, which is a number, so the values of every
+ * specialization for one `F` are held the same way: as a
+ * `HeldRebuilder<F>`'s.
+ */
+type ClosureRebuilder<E extends Sendable, F> = (
+  make: FunctionId<(captured: E) => F>,
+  message: MessageReader
+) => F;
+
+/** `rebuildFunction<F>` as a function type, held as `ClosureRebuilder<E, F>` is. */
+type FunctionRebuilder<F> = (make: FunctionId<() => F>, message: MessageReader) => F;
+
+/**
+ * What a reader calls a `rebuildClosure<E, F>` or a `rebuildFunction<F>`
+ * as, whatever `E` is.
+ */
+type HeldRebuilder<F> = (make: i32, message: MessageReader) => F;
+
+/**
+ * Reads the captured values of a closure from `message` and builds the
+ * closure again with its maker. A reader cannot do this itself,
+ * because it does not know the type of the captured values.
+ */
+function rebuildClosure<E extends Sendable, F>(
+  make: FunctionId<(captured: E) => F>,
+  message: MessageReader
+) {
+  return functionOf(make)(decodePart<E>(message));
+}
+
+/**
+ * `rebuildClosure` for a function that captured nothing. It reads
+ * nothing from `message`.
+ */
+function rebuildFunction<F>(make: FunctionId<() => F>, message: MessageReader) {
+  return functionOf(make)();
+}
+
+/**
+ * Reads a function that was written as the `sendable` type `F`: two
+ * numbers, and then what the function's rebuilder reads. `decode` calls
+ * this for a function in a value. Nothing checks that `F` is the type
+ * the function was written as: the call traps when no function was
+ * written as an `F`.
+ */
+export function $messageReadFunction<F>(message: MessageReader): F {
+  let rebuilder = message.readI32();
+  let make = message.readI32();
+  return functionHeldAs<HeldRebuilder<F>>(rebuilder)(make, message);
+}
+
+/**
+ * Writes a closure of the type `F` that captured `captured`, whose
+ * maker has the id `make`. The writer that the compiler makes for such
+ * a closure calls this.
+ */
+export function $writeSendableClosure<E extends Sendable, F>(
+  make: FunctionId<(captured: E) => F>,
+  captured: E,
+  message: MessageWriter
+): void {
+  let rebuilder = functionId<ClosureRebuilder<E, F>>(rebuildClosure);
+  message.writeI32(rebuilder as i32);
+  message.writeI32(make as i32);
+  encodePart<E>(message, captured);
+}
+
+/**
+ * Writes a function of the type `F` that captured nothing, whose maker
+ * has the id `make`: a top-level function, or a closure that uses no
+ * variable from around it. The writer that the compiler makes for such
+ * a function calls this.
+ */
+export function $writeSendableFunction<F>(make: FunctionId<() => F>, message: MessageWriter): void {
+  let rebuilder = functionId<FunctionRebuilder<F>>(rebuildFunction);
+  message.writeI32(rebuilder as i32);
+  message.writeI32(make as i32);
+}
 
 // The compiler finds these by name (codegen/message-codec.zena).
 

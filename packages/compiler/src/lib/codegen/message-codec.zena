@@ -10,7 +10,7 @@
  */
 import {
   ArrayType, BooleanType, BoolLiteralType, ClassType, EnumType, F32Type, F64Type,
-  FieldInfo, HoleType, I16Type, I32Type, I64Type, I8Type, InterfaceType, NullType,
+  FieldInfo, FunctionType, HoleType, I16Type, I32Type, I64Type, I8Type, InterfaceType, NullType,
   NumLiteralType, RecordType,
   StringLiteralType, TemplateLiteralType, TupleType, Type, U16Type, U32Type, U64Type,
   U8Type, UnionType, baseType, isStackRef, isVoidOrNeverType, typeToString,
@@ -123,6 +123,14 @@ export function messageEndFunction(end: ClassType, encodes: boolean): String {
   let verb = if (encodes) 'Move' else 'Take';
   return `$message${verb}${end.name}`;
 }
+
+/**
+ * `$messageReadFunction<F>(reader)`: reads a function of the `sendable`
+ * type `F` (`FunctionPart`). Reachability makes the specialization for
+ * each `F` that a decoder reads and keeps it under the type's
+ * `messageKey`, in `WasmModule.messageDecoders`.
+ */
+export let messageReadFunctionFunction = '$messageReadFunction';
 
 /** Whether `messageEndFunction` of `end` is generic: `end` is a typed end. */
 export function messageEndIsTyped(end: ClassType): boolean {
@@ -243,6 +251,18 @@ export sealed class MessagePart {
    * stack trace (docs/design/concurrency.md, "Errors").
    */
   case StackPart
+  /**
+   * A function of the `sendable` type `type`: the number of a function
+   * of the standard library that reads the rest, the number of the
+   * function's maker, and the values the function captured, as the
+   * parts their own types are (docs/design/sendable-functions.md,
+   * "Representation"). The value holds the function that writes these
+   * (its writer), and `messageReadFunction` of the standard library
+   * reads them. The captured values can be class instances, which the
+   * type does not say, so a call of `encode` or `decode` with one in
+   * its type ends with the drain function (`messageHoldsObject`).
+   */
+  case FunctionPart(type: FunctionType)
   /** A Sendable type that has no encoder yet. */
   case NotBuiltPart(what: String)
 }
@@ -350,6 +370,13 @@ export function messagePartOf(wasm: WasmModule, t: Type): MessagePart {
         new NotBuiltPart(`the standard library's interface '${typeToString(declared)}'`)
       } else {
         new OpenPart(declared)
+      }
+    }
+    case FunctionType as functionType: {
+      if (functionType.isSendable) {
+        new FunctionPart(functionType)
+      } else {
+        new NotBuiltPart(`'${typeToString(cur)}'`)
       }
     }
     case _: new NotBuiltPart(`'${typeToString(cur)}'`)
@@ -521,6 +548,10 @@ function writtenAlike(wasm: WasmModule, a: Type, b: Type): boolean {
   }
   if (let EndPart {end} = partA) {
     return if (let EndPart {end as other} = partB) messageKey(end) == messageKey(other) else false;
+  }
+  if (let FunctionPart {type} = partA) {
+    return if (let FunctionPart {type as other} = partB) messageKey(type) == messageKey(other)
+        else false;
   }
   let madeA = messageFunctionType(wasm, a);
   let madeB = messageFunctionType(wasm, b);
@@ -816,7 +847,8 @@ function absentAsNull(wasm: WasmModule, t: Type): Type {
 
 /**
  * Whether a value of type `t` can hold a class instance: it is one, or
- * a tuple, record, array or `T | null` with one inside. The fields of a
+ * a `sendable` function, which can have captured one, or a tuple,
+ * record, array or `T | null` with either inside. The fields of a
  * class are not looked into.
  */
 export function messageHoldsObject(wasm: WasmModule, t: Type): boolean {
@@ -824,6 +856,8 @@ export function messageHoldsObject(wasm: WasmModule, t: Type): boolean {
     case ObjectPart: true
     case OpenPart: true
     case ClassUnionPart: true
+    // The values a function captured can be instances.
+    case FunctionPart: true
     case NullablePart {inner}: messageHoldsObject(wasm, inner)
     case ElementsPart {element}: messageHoldsObject(wasm, element)
     case TuplePart {tuple}: {

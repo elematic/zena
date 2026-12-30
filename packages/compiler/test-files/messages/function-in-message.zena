@@ -1,0 +1,37 @@
+// Writes and reads functions of a `sendable` type: a top-level
+// function, and a closure that captured an instance the message also
+// holds in a field that is written late.
+import { MessageReader, MessageWriter, Sendable, decode, encode } from 'zena:worker';
+
+type Count = sendable () => i32;
+
+final class Counter implements Sendable {
+  start: i32;
+  var next: Count | null = null;
+  new(this.start);
+}
+
+function seven() {
+  return 7;
+}
+
+function countFrom(counter: Counter): Count {
+  return () => counter.start + 1;
+}
+
+export function main(): i32 {
+  using writer = new MessageWriter();
+  let counter = new Counter(3);
+  counter.next = countFrom(counter);
+  encode<Count>(writer, seven);
+  encode(writer, counter);
+  using reader = new MessageReader();
+  var total = writer.length;
+  if (reader.remaining > 0) {
+    total += decode<Count>(reader)();
+    if (let next = decode<Counter>(reader).next) {
+      total += next();
+    }
+  }
+  return total;
+}

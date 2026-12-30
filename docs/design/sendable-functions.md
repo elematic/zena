@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposal. Steps 1 to 5 of its
+Proposal. All six steps of its
 [implementation order](#implementation-order) are built. A module
 variable and a
 `static` field can be declared `local`
@@ -23,20 +23,23 @@ error today. `run` and `map` of a `WorkerPool` take a function of a
 they took before, is removed. The error for a closure that changes an
 object it captured is built too, for the writes the compiler can
 trace back to the captured variable
-([What the compiler checks](#what-the-compiler-checks)).
+([What the compiler checks](#what-the-compiler-checks)). A function of
+a `sendable` type is a Sendable value: a channel carries one, and it
+can be anywhere in a message that a value can be
+([How a value of the type is used](#how-a-value-of-the-type-is-used)).
 
-Five things in this document are decided.
+Six things in this document are decided.
 [Decision 4 of concurrency.md](./concurrency.md#decisions) records two
 rules. A function that runs in a worker may not use a module variable
 whose value can change, in its own body or in a function it calls,
 unless the variable is declared as one that each instance has for
 itself. And a closure that runs in a worker may not write to an object
-it captured. The other three are rows of [Decisions](#decisions): the
+it captured. The other four are rows of [Decisions](#decisions): the
 word that declares such a variable is `local`, the compiler finds the
 functions a worker calls by following calls from the places where a
-function crosses ([Reach](#reach)), and the type of a function that can
-be sent is written `sendable (item: A) => R`. The rest is proposed:
-whether a `sendable` function is a Sendable value, whether a function
+function crosses ([Reach](#reach)), the type of a function that can
+be sent is written `sendable (item: A) => R`, and a function of that
+type is a Sendable value. The rest is proposed: whether a function
 that crosses may write to an object it was handed as a parameter,
 which `let`s count as module state, and when `readonly` function types
 are built. [Decisions](#decisions) lists each choice with a
@@ -207,13 +210,59 @@ called, and it can be passed to any function that takes a
 `() => Hash`. A call runs it in the calling instance, as for any
 function value.
 
-Only `zena:worker` sends a value of the type today. `run` and `map`
-write the function to a message, and the other instance reads it back
-as a function ([Representation](#representation)). `serve`, which is
-planned ([concurrency.md](./concurrency.md#stage-5-worker-apis)), will
-do the same. A `sendable` function is not Sendable, so a channel
-cannot carry one and a closure that crosses cannot capture one.
-[Decision 5](#decisions) is whether that changes later.
+A function of a `sendable` type is a Sendable value
+([row 5 of Decisions](#decisions)). It can be anywhere in a message
+that a value can be: the message itself, a part of a tuple, a record
+or an array, or a field of a class that declares `Sendable`. So a
+channel can carry functions to a worker that is already running:
+
+```zena
+type Step = sendable (value: i32) => i32;
+
+async function apply(steps: Own<Receiver<Step>>, results: Own<Sender<i32>>): Future<void> {
+  while (let (true, step) = await steps.receive()) {
+    await results.send(step(10));
+  }
+}
+
+let amount = 5;
+using worker = spawn(apply);
+await worker.send((value) => value + amount); // `amount` is copied with the function
+```
+
+The worker sends 15 back, and the program reads it with
+`worker.receive()`. The closure at `send` is a crossing point like one
+at `run`, with the same three checks
+([What the compiler checks](#what-the-compiler-checks)). A closure
+that crosses can also capture a `sendable` function, which is copied
+with the other captured values. An ordinary function type is still not
+Sendable, and the error says so: "'() => i32' is a function whose type
+is not 'sendable'".
+
+The receiver gets a new function, with copies of the values the
+function captured. Three things are worth knowing about those copies:
+
+- A function value that a message reaches twice is copied once, as a
+  class object is. An array of a hundred settings that all hold the
+  same callback arrives as a hundred settings with one callback, and
+  `===` on two of those callbacks is true as it was for the sender.
+  The values the callback captured are written once too. The same
+  function sent in two messages arrives as two functions.
+- A class object is copied once for a message
+  ([concurrency.md](./concurrency.md#sendable-types)), and that holds
+  for a captured object too. After the message
+  `(counter, () => counter.count)` is read, the function reads the
+  count of the `counter` that arrived beside it. Two functions that
+  captured the same object share one copy of it.
+- An object can hold a function that captured the object, as a button
+  that holds its own handler does, and both arrive that way. Such an
+  object holds the function in a field that can be assigned and can be
+  null, because the function is created after the object.
+
+`run` and `map` of a pool send their function this way too, with
+`encode`. `serve`, which is planned
+([concurrency.md](./concurrency.md#stage-5-worker-apis)), will do the
+same.
 
 A value of one `sendable` type cannot be used as a value of another
 `sendable` type: a `sendable () => Dog` is not a
@@ -242,9 +291,12 @@ and these rules are built today:
 - Each captured variable is a `let` of a Sendable type. The other
   instance gets a copy of its value.
 - A captured `var` is an error.
-- A captured function value is an error, because a function is not
-  Sendable. So a closure that crosses cannot call a second closure
-  that captured a `var`.
+- A captured function value of an ordinary function type is an error,
+  because only a function of a `sendable` type is Sendable. A closure
+  that captured a `var` cannot get a `sendable` type, so a closure
+  that crosses cannot capture and call one. It can capture and call a
+  `sendable` function, whose own captures were checked where it got
+  the type.
 - Three kinds of closure are errors today, and each waits for more
   work in the compiler: one that captures `this`, one that captures an
   `Own<T>`, and one written in a generic function.
@@ -687,9 +739,9 @@ in time is not measured.
 A function value is a closure: a struct with a function reference and
 a context that holds the captured values
 ([closure-dispatch.md](./closure-dispatch.md)). A value of a
-`sendable` type is a struct with a third field, and its struct type is
-a subtype of the closure's. The third field is a reference to the
-function's **writer**, a function that the compiler makes for each
+`sendable` type is a struct with two more fields, and its struct type
+is a subtype of the closure's. The fourth field is a number, described
+below. The third field is a reference to the function's **writer**, a function that the compiler makes for each
 closure and each top-level function that gets a `sendable` type. The
 writer takes the context and a message, and writes three things to the
 message ([concurrency.md](./concurrency.md#closures-that-cross)):
@@ -703,11 +755,44 @@ message ([concurrency.md](./concurrency.md#closures-that-cross)):
 
 A call reads the function reference and the context, as for any
 closure. Code that holds the value as an ordinary function type does
-not know about the third field. `zena:worker` writes a `sendable`
-function to a message by calling the writer, and reads one from a
-message as a `sendable F`, with two functions that only it can call
-(`writeSendableFunction` and `readSendableFunction` in
-[sendable-function.zena](../../packages/stdlib/zena/worker/sendable-function.zena)).
+not know about the two fields after them.
+
+`encode<T>` writes a function that is somewhere in a `T` by calling
+the function's writer. `decode<T>` reads one with
+`$messageReadFunction<F>` of
+[message.zena](../../packages/stdlib/zena/worker/message.zena). That
+function reads the two ids and calls the function that the first id
+names, with the second id and the message. The called function reads
+the captured values and calls the maker, which it finds by the second
+id. The compiler makes one
+copy of `$messageReadFunction` for each `sendable` type that the
+program reads from a message.
+
+The captured values are not written with `encode` and read with
+`decode`, because of what those two do last. A message with class
+objects in it has **late parts**: fields and array elements that are
+left out where they occur and written after the value, so that objects
+which point at each other can cross
+([concurrency.md](./concurrency.md#cycles)). `encode` writes a value
+and then every late part that waits, and `decode` reads in the same
+order. Take a message with a folder in it, whose late field `parent`
+waits to be written, and after the folder a button with a field that
+holds a function. The function captured a counter. If the function's
+writer called `encode` for the counter, that call would write the
+counter and then the folder's `parent`, in the middle of the button's
+fields. The reader makes an object when it has read the object's
+fields, so it would read `parent` before it has made the button, and
+`parent` may point at the button.
+
+So message.zena has `encodePart` and `decodePart`, which write and
+read one value and leave the late parts to the `encode` or `decode`
+that the program called. Only message.zena can call them. The writer
+does its writing in a function of message.zena, which calls
+`encodePart`, and the function that the first id names calls
+`decodePart`. Written this way, the captured values belong to the
+message around the function. An object is copied once for a message,
+so a captured object that the message holds in another place is copied
+once.
 
 A top-level function passed by name becomes a closure with an empty
 context. It has a maker too, which takes no values, and its writer
@@ -716,6 +801,16 @@ writes none.
 The captured values are stored once, in the context. They are copied
 when the function is written to a message, and not when the closure
 is created.
+
+A function value that a message reaches twice is written once, in the
+way a class object is ([concurrency.md](./concurrency.md#sendable-types)).
+The writer of the message gives each function value it writes a
+number, and the value keeps the number in its fourth field. When
+`encode` comes to a value whose number the message already has, it
+writes the number and nothing else, and `decode` gives the function it
+made for that number. The field costs no memory on Wasmtime, which
+rounds the size of an object up to 16 bytes: the struct is 32 bytes
+with it and without it.
 
 Three things differ from the sketch this section had before the type
 was built:
@@ -893,7 +988,7 @@ closure in every program.
 ## Decisions
 
 The first option of each row is the decision where the row is decided,
-and the recommendation where it is not. Rows 1 to 4 are decided.
+and the recommendation where it is not. Rows 1 to 5 are decided.
 The others are open, and the sections above describe the first option
 of each.
 The decided rule for a write through a captured value has no row here:
@@ -906,7 +1001,7 @@ it the compiler enforces.
 | 2   | How the check treats a call whose target the body does not name | **By reach: every function value and object in a worker was made by code in the reach or came in a message.** No modifier on declarations or interface members. / A declared promise, `sendable` on interface members and on the types of function parameters: errors at the class that breaks it, and a modifier on most interface members.                                                                                                                                                                                                                                                                                |
 | 3   | How a program writes the type of a function that can be sent    | **A modifier of a function type, `sendable (item: A) => R`,** a subtype of the ordinary type, with `sendable` before an arrow for a value that has no annotation. / The library type `SendableFunction<F>` that `run` took before. / Only the generic type `Isolated<Worker, F>` of isolated-functions.md, with no modifier.                                                                                                                                                                                                                                                                                                |
 | 4   | The word for module state that each instance has its own of     | **`local`**, after "thread-local": `local var`, `local let`, `static local var`. It can be misread as a variable inside a function. / `worker var`: the first instance has one too, and it is not called a worker. / A decorator, `@local`.                                                                                                                                                                                                                                                                                                                                                                                 |
-| 5   | Whether a `sendable` function is a Sendable value               | **Yes, in a later step.** A channel could then carry one, a record could hold one, and a closure that crosses could capture one. / No: a function crosses only through `zena:worker`'s own functions, as today.                                                                                                                                                                                                                                                                                                                                                                                                             |
+| 5   | Whether a `sendable` function is a Sendable value               | **Yes.** A channel carries one, a record or a class holds one, and a closure that crosses captures one. / No: a function crosses only through `zena:worker`'s own functions, `run` and `map`.                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | 6   | A write through a parameter of a function that crosses          | **Allowed.** A parameter is a new name for a value the function was handed, and a top-level function that writes to its parameter can be passed by name. / An error, as a write through a captured value is: the write is lost in the same way.                                                                                                                                                                                                                                                                                                                                                                             |
 | 7   | A module `let` whose initializer calls a host function          | **It counts as module state,** so worker code reads it only when it is `local`. / It is a constant when its type is: `let started = now()` then has a different value in each instance and nothing says so.                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | 8   | When `readonly` function types are built                        | **After `sendable`, when a contract clause has to pass an arrow function,** with the same syntax and conversion rules. / Together with `sendable`. / Not at all: a read-only function stays unable to call a function value.                                                                                                                                                                                                                                                                                                                                                                                                |
@@ -936,7 +1031,9 @@ it the compiler enforces.
 5. The error for a write through a captured value. This step is built
    for the writes the compiler can trace
    ([What the compiler checks](#what-the-compiler-checks)).
-6. A `sendable` function as a Sendable value, if decision 5 is yes.
+6. A `sendable` function as a Sendable value. This step is built
+   ([How a value of the type is used](#how-a-value-of-the-type-is-used),
+   [Representation](#representation)).
 
-Each step lands with tests under `tests/language/`, and steps 3 to 5
+Each step lands with tests under `tests/language/`, and steps 3 to 6
 with changes to the language reference and the website.

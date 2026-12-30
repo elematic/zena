@@ -436,9 +436,9 @@ A closure or a function's name that gets a `sendable` function type is
 a site the checker recorded (`SemanticModel.getSendableFunction`), and
 lowering puts an `OpenRefSendableFunction` there, around the ordinary
 function value (docs/design/sendable-functions.md, "Representation").
-The value is a struct with a third field
-(`WasmModule.sendableClosureStruct`), which `discoverType` marks
-reached for every `sendable` function type.
+The value is a struct with two more fields, the writer and the value's
+number in a worker message (`WasmModule.sendableClosureStruct`), which
+`discoverType` marks reached for every `sendable` function type.
 
 `noteSendableFunction` is called with the function a value of the site
 runs: a closure's function where `analysis.zena` registers it ("3.
@@ -508,6 +508,24 @@ queues the two for a byte end by name, and for a typed end specializes
 the generic one at the end's type argument and stores it in
 `messageEncoders` or `messageDecoders` under the end's key, where
 lowering finds it.
+
+A function of a `sendable` type (`FunctionPart`) has no function of
+its own kind either. Its encoder is the writer that the value holds
+("A Function That Gets a `sendable` Type Gets a Maker and a Writer"
+above), which is registered where the function gets the type. Its
+decoder is the standard library's `$messageReadFunction<F>`, which
+`#noteMessageFunctionValue` specializes at the type and stores in
+`messageDecoders` under the type's key. A function value has a number
+in a message as a class instance has, so the visitor also queues the
+functions of the standard library that give and look up numbers
+(`$messageEnter` and the others). A function can have captured a
+class instance, so `messageHoldsObject` is true for the type: the
+drain functions are registered, and a field or an element of the type
+is late where one of a class type would be. The writers and
+`rebuildClosure` call `encodePart<E>` and `decodePart<E>` for the
+captured values (the intrinsics `message.encode_part` and
+`message.decode_part`), which the visitor treats as `encode` and
+`decode`.
 
 A union of tuples (`TupleUnionPart`: `Option<T>`, `Result<T, E>`) gets
 a function as a tuple does. Its parts are the slots of the union's
