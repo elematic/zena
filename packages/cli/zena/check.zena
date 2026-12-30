@@ -17,6 +17,7 @@
 
 import { ParsedArgs } from 'zena:args';
 import { getEnv } from 'zena:cli';
+import { HashSet } from 'zena:collections';
 import { exists } from 'zena:fs';
 import { RelativePath, isAbsolute } from 'zena:path';
 import { CompileSession, defaultTarget, openCompileSession } from 'compiler/compile-file';
@@ -57,6 +58,10 @@ export async function checkCommand(args: ParsedArgs, options: Options): Future<i
   }
   let files = new GrowableArray<String>();
   for (let argument in args.rest) {
+    if (argument.startsWith('zena:')) {
+      files.push(argument);
+      continue;
+    }
     let path = resolveUserPath(argument);
     if (!(await exists(path.value))) {
       console.error(`Error: no such path: ${argument}`);
@@ -92,7 +97,29 @@ export async function checkCommand(args: ParsedArgs, options: Options): Future<i
     return specCode;
   }
   if (emitZir) {
-    await session.warmOpenZir(check, files);
+    let warmPaths = new GrowableArray<String>();
+    let seenWarm = new HashSet<String>();
+    let prefixes = new GrowableArray<String>();
+    for (let f in files) {
+      if (seenWarm.add(f)) {
+        warmPaths.push(f);
+      }
+      if (f.startsWith('zena:')) {
+        prefixes.push(`${f}/`);
+      }
+    }
+    if (prefixes.length > 0) {
+      for (let unit in check.program().units) {
+        let up = unit.ast.path;
+        for (let pref in prefixes) {
+          if (up.startsWith(pref) && seenWarm.add(up)) {
+            warmPaths.push(up);
+            break;
+          }
+        }
+      }
+    }
+    await session.warmOpenZir(check, warmPaths);
   }
   if (verbose) {
     let noun = if (files.length == 1) 'file' else 'files';
