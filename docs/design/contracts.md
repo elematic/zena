@@ -136,9 +136,10 @@ where its construct can stand:
   never overlap. This is why a loop with clauses takes a block.
 - `forall` and `exists` start a quantifier expression only when followed
   by `(let <ident> in <domain>) (<body>)`.
-- `spec` starts a proof-only function, method, clause, or statement
-  (`spec function`, `spec { ... }`, `spec let`/`spec var`, or
-  `spec call(...);`) when followed by the corresponding construct.
+- `spec` starts a proof-only function, method, model/ghost field, clause, or
+  statement (`spec function`, `spec name = expr;`, `spec var name = init;`,
+  `spec { ... }`, `spec let`/`spec var`, or `spec call(...);`) when followed
+  by the corresponding construct.
 
 ### Formatting
 

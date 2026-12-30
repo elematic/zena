@@ -46,9 +46,9 @@ import {
 import {
   OpenLowerResult, lowerAccessorToOpenIrResult, lowerClauseOnlyToOpenIrResult,
   lowerClosureToOpenIrResult, lowerConstructorToOpenIrResult,
-  lowerFunctionToOpenIrResult, lowerInterfaceConstructorToOpenIrResult,
-  lowerMethodToOpenIrResult, lowerModuleAccessorToOpenIrResult,
-  lowerSyntheticConstructorToOpenIrResult,
+  lowerExprWithThisToOpenIr, lowerFunctionToOpenIrResult,
+  lowerInterfaceConstructorToOpenIrResult, lowerMethodToOpenIrResult,
+  lowerModuleAccessorToOpenIrResult, lowerSyntheticConstructorToOpenIrResult,
 } from './open-lower.zena';
 import { OpenBodySummary, summarizeOpenBody } from './open-summary.zena';
 
@@ -604,6 +604,7 @@ export final class OpenProgram {
   byNodeId = new HashMap<NodeId, OpenFunction>();
   bodies = new HashMap<String, OpenBody>();
   #collectedUnits = new HashSet<String>();
+  #derivedSpecBodies = new HashMap<String, OpenBody | null>();
   /** When true, resolving a symbolic reference lazily registers and lowers its target. */
   var lazyLoad: boolean = true;
 
@@ -670,6 +671,47 @@ export final class OpenProgram {
   /** Exposes the canonical model-local `OpenZirCache` key for `fn`. */
   cacheKeyForFunction(fn: OpenFunction): String {
     return this.#cacheKeyFor(fn);
+  }
+
+  /**
+   * Returns the lowered Open ZIR body for a derived `spec` model field
+   * (`spec name = expr;`) on `ct` (walking superclasses), or `null` if none.
+   */
+  derivedSpecFieldBody(ct: ClassType, fieldKey: String): OpenBody | null {
+    let canon = ct.canonical();
+    let cacheKey = `${getClassKey(canon)}::${fieldKey}`;
+    if (let (true, cached) = this.#derivedSpecBodies.get(cacheKey)) {
+      return cached;
+    }
+    let decl = this.hierarchy.lookupMember(canon, fieldKey, false);
+    if (decl == null || !(decl.node is FieldDefinition)) {
+      this.#derivedSpecBodies[cacheKey] = null;
+      return null;
+    }
+    let fd = decl.node as FieldDefinition;
+    if (!fd.isSpec || fd.mutability == 'var' || fd.value == null) {
+      this.#derivedSpecBodies[cacheKey] = null;
+      return null;
+    }
+    let deferred = decl.unit.model.deferredBodies;
+    if (deferred != null) {
+      deferred.checkBodyOfNode(fd.id as i32);
+      deferred.checkBodyOfNode(decl.ownerDecl.id as i32);
+    }
+    var expectedType: Type | null = null;
+    if (let (true, m) = decl.ownerClass.members.get(fieldKey)) {
+      expectedType = m.type;
+    }
+    let body = lowerExprWithThisToOpenIr(
+      fd.value as Expression,
+      decl.ownerClass,
+      decl.unit.model,
+      `${decl.ownerClass.name}.spec#${fieldKey}`,
+      this.recordSources,
+      expectedType,
+    );
+    this.#derivedSpecBodies[cacheKey] = body;
+    return body;
   }
 
   #cacheKeyFor(fn: OpenFunction): String {

@@ -80,6 +80,8 @@ import {
   InterfaceCall,
   NotACall,
   OpenArrayKey,
+  OpenCollectionOp,
+  OpenCollectionOpKind,
   OpenFieldSlot,
   OpenGlobalSlot,
   OpenMethodCall,
@@ -98,6 +100,8 @@ import {
   openArrayKeyFromType,
   openArrayKeyOfValue,
   openArrayLenAt,
+  openCollectionOpAt,
+  openDerivedSpecFieldAt,
   openFieldReadAt,
   openFieldSlotFromKey,
   openFieldSlotOf,
@@ -105,6 +109,7 @@ import {
   openGlobalSlotAt,
   openGlobalSlotFromKey,
   openIntegerWidth,
+  openInterfaceSpecFieldAt,
   openRefAt,
   openReturnsAtOnce,
   openTermWidth,
@@ -641,6 +646,181 @@ final class QuantifierRecord {
   );
 }
 
+/** Kind of deferred SMT axiom for `ImmutableList`, `ImmutableMap`, or `ImmutableSet`. */
+enum CollectionAxiomKind {
+  ListCopyFromArray,
+  ListCopy,
+  ListSet,
+  ListSlice,
+  ListConcat,
+  ListEq,
+  MapEmpty,
+  MapSet,
+  MapRemove,
+  MapEq,
+  SetEmpty,
+  SetAdd,
+  SetRemove,
+  SetUnion,
+  SetIntersect,
+  SetDifference,
+  SetIsSubsetOf,
+  SetEq,
+}
+
+final class CollectionAxiom {
+  kind: CollectionAxiomKind;
+  res: Term;
+  src: Term;
+  other: Term;
+  termA: Term;
+  termB: Term;
+  srcElems: Term;
+  elemWidth: i32;
+  eqVar: Term;
+
+  new(
+    this.kind,
+    this.res,
+    this.src = 0 as Term,
+    this.other = 0 as Term,
+    this.termA = 0 as Term,
+    this.termB = 0 as Term,
+    this.srcElems = 0 as Term,
+    this.elemWidth = 0,
+    this.eqVar = 0 as Term,
+  );
+}
+
+/**
+ * Shared SMT arrays, candidate key pools, memo tables, and recorded axioms for
+ * `ImmutableList`, `ImmutableMap`, and `ImmutableSet` across a root `Translator`
+ * and all nested `CalleeView`s.
+ */
+final class CollectionState {
+  var makeStateArray: ((name: String, sort: Sort) => Term) | null = null;
+  listElems = new HashMap<i32, Term>();
+  var mapSizes = 0 as Term;
+  var hasMapSizes = false;
+  var mapHas = 0 as Term;
+  var hasMapHas = false;
+  mapVals = new HashMap<i32, Term>();
+  var setSizes = 0 as Term;
+  var hasSetSizes = false;
+  var setHas = 0 as Term;
+  var hasSetHas = false;
+  axioms = new GrowableArray<CollectionAxiom>();
+  mapKeys = new GrowableArray<Term>();
+  mapKeySet = new HashSet<i32>();
+  setKeys = new GrowableArray<Term>();
+  setKeySet = new HashSet<i32>();
+  listOfMemo = new HashMap<String, Term>();
+  emptyLists = new HashMap<i32, Term>();
+  var emptyMap = 0 as Term;
+  var hasEmptyMap = false;
+  var emptySet = 0 as Term;
+  var hasEmptySet = false;
+  var nextId = 0;
+
+  listElemsOf(width: Width): Term {
+    let w = width as i32;
+    if (let (true, existing) = this.listElems.get(w)) {
+      return existing;
+    }
+    let mk = this.makeStateArray as ((name: String, sort: Sort) => Term);
+    let arr = mk(
+      `list elements (${w})`,
+      Sort.array(Sort.bitVector(ELEMENT_KEY_WIDTH), Sort.bitVector(width)),
+    );
+    this.listElems[w] = arr;
+    return arr;
+  }
+
+  mapSizesArray(): Term {
+    if (this.hasMapSizes) {
+      return this.mapSizes;
+    }
+    let mk = this.makeStateArray as ((name: String, sort: Sort) => Term);
+    let arr = mk(
+      'map sizes',
+      Sort.array(Sort.bitVector(REFERENCE_WIDTH), Sort.bitVector(32)),
+    );
+    this.mapSizes = arr;
+    this.hasMapSizes = true;
+    return arr;
+  }
+
+  mapHasArray(): Term {
+    if (this.hasMapHas) {
+      return this.mapHas;
+    }
+    let mk = this.makeStateArray as ((name: String, sort: Sort) => Term);
+    let arr = mk(
+      'map keys',
+      Sort.array(Sort.bitVector(ELEMENT_KEY_WIDTH), Sort.bitVector(1)),
+    );
+    this.mapHas = arr;
+    this.hasMapHas = true;
+    return arr;
+  }
+
+  mapValsOf(valWidth: Width): Term {
+    let w = valWidth as i32;
+    if (let (true, existing) = this.mapVals.get(w)) {
+      return existing;
+    }
+    let mk = this.makeStateArray as ((name: String, sort: Sort) => Term);
+    let arr = mk(
+      `map values (${w})`,
+      Sort.array(Sort.bitVector(ELEMENT_KEY_WIDTH), Sort.bitVector(valWidth)),
+    );
+    this.mapVals[w] = arr;
+    return arr;
+  }
+
+  setSizesArray(): Term {
+    if (this.hasSetSizes) {
+      return this.setSizes;
+    }
+    let mk = this.makeStateArray as ((name: String, sort: Sort) => Term);
+    let arr = mk(
+      'set sizes',
+      Sort.array(Sort.bitVector(REFERENCE_WIDTH), Sort.bitVector(32)),
+    );
+    this.setSizes = arr;
+    this.hasSetSizes = true;
+    return arr;
+  }
+
+  setHasArray(): Term {
+    if (this.hasSetHas) {
+      return this.setHas;
+    }
+    let mk = this.makeStateArray as ((name: String, sort: Sort) => Term);
+    let arr = mk(
+      'set elements',
+      Sort.array(Sort.bitVector(ELEMENT_KEY_WIDTH), Sort.bitVector(1)),
+    );
+    this.setHas = arr;
+    this.hasSetHas = true;
+    return arr;
+  }
+
+  noteMapKey(key: Term): void {
+    if (!this.mapKeySet.has(key as i32)) {
+      this.mapKeySet.add(key as i32);
+      this.mapKeys.push(key);
+    }
+  }
+
+  noteSetKey(key: Term): void {
+    if (!this.setKeySet.has(key as i32)) {
+      this.setKeySet.add(key as i32);
+      this.setKeys.push(key);
+    }
+  }
+}
+
 final class CalleeView {
   terms: Terms;
   bound: HashMap<i32, Term>;
@@ -664,6 +844,7 @@ final class CalleeView {
   typeSubst: HashMap<TypeParameterType, Type> | null;
   recordQuantifier: ((rec: QuantifierRecord) => void) | null;
   noteQuantifierIndex: ((term: Term) => void) | null;
+  collections: CollectionState | null;
 
   new(
     this.terms,
@@ -688,6 +869,7 @@ final class CalleeView {
     this.typeSubst = null,
     this.recordQuantifier = null,
     this.noteQuantifierIndex = null,
+    this.collections = null,
   );
 }
 
@@ -1326,6 +1508,12 @@ final class Translator {
   #quantifierIndices = new GrowableArray<Term>();
   #quantifierIndexSet = new HashSet<i32>();
   var #nextQuantifierId = 0;
+  /** Shared SMT collection state (lists, maps, sets) across this body and nested views. */
+  #collections: CollectionState;
+  /** Guard against recursive derived `spec` fields during `#collectState`. */
+  #visitedDerivedFields = new HashSet<String>();
+  /** Guard against recursive derived `spec` field evaluation during translation. */
+  #activeDerivedFields = new HashSet<String>();
   /** The block being translated. */
   var #block = 0;
   /** What has been granted so far in the walk (`#grant`). */
@@ -1500,6 +1688,7 @@ final class Translator {
       #isUnrunTrap = new FixedArray<boolean>(body.instCount(), false),
       #fills = view?.fills ?? new GrowableArray<Fill>(),
       #sameResults = view?.sameResults ?? new SameResults(),
+      #collections = view?.collections ?? new CollectionState(),
       #path = if (view == null) new GrowableArray<CallStep>() else null,
       #supposedOfObjects = this.#terms.booleanConstant(true),
       #granted = this.#terms.booleanConstant(true),
@@ -1905,6 +2094,13 @@ final class Translator {
       }
     }
     this.#mutableInvClass = this.#resolveMutableInvClass();
+    if (this.#view == null) {
+      this.#collections.makeStateArray = (name: String, sort: Sort) => {
+        let arr = this.#unknown(name, sort, -1);
+        this.#result.callState.push(arr);
+        return arr;
+      };
+    }
     this.#collectState(body, this.#readsCallees, this.#reading);
     let mutClass = this.#mutableInvClass;
     let constructors = this.#constructors;
@@ -2652,6 +2848,25 @@ final class Translator {
         let (readSlot, _, _) = openFieldReadAt(openProg, openWorld, body, inst);
         if (readSlot != null) {
           this.#addField(readSlot);
+        }
+        let (ifaceSlot, _, _) = openInterfaceSpecFieldAt(body, inst);
+        if (ifaceSlot != null) {
+          this.#addField(ifaceSlot);
+        }
+        let (derivedOwner, derivedKey, _) = openDerivedSpecFieldAt(body, inst);
+        if (derivedOwner != null) {
+          let dk = `${classKeyOf(derivedOwner.canonical())}::${derivedKey}`;
+          if (!this.#visitedDerivedFields.has(dk)) {
+            this.#visitedDerivedFields.add(dk);
+            let derivedBody = openProg.derivedSpecFieldBody(derivedOwner, derivedKey);
+            if (derivedBody != null) {
+              this.#collectState(derivedBody, false, null);
+            }
+          }
+        }
+        let colOp = openCollectionOpAt(body, inst);
+        if (colOp != null && colOp.kind == OpenCollectionOpKind.ListOf && colOp.arg0 >= 0) {
+          this.#addArray(openArrayKeyOfValue(body, colOp.arg0));
         }
         let (writeSlot, _, _, _) = openFieldWriteAt(openProg, openWorld, body, inst);
         if (writeSlot != null) {
@@ -4389,12 +4604,14 @@ final class Translator {
   }
 
   #emitQuantifierAxioms(): void {
-    if (this.#quantifiers.length == 0) {
+    let colAxioms = this.#collections.axioms;
+    if (this.#quantifiers.length == 0 && colAxioms.length == 0) {
       return;
     }
     let terms = this.#terms;
     let zero32 = terms.bitVectorConstant(0, 32);
     let one32 = terms.bitVectorConstant(1, 32);
+    let one1 = terms.bitVectorConstant(1, 1);
 
     // Phase 1: build the candidate index pool (collected indices, bounds, and
     // Skolem witnesses with +-1 neighbors for adjacent-element predicates).
@@ -4417,6 +4634,46 @@ final class Translator {
       this.#addCandidateIndex(indices, seen, terms.add(sk, one32));
     }
 
+    // Pre-allocate Skolem witnesses for collection equality / subset axioms and
+    // gather collection key pools so copy/update axioms instantiate at every witness.
+    let mapKeys = new GrowableArray<Term>();
+    let mapKeySeen = new HashSet<i32>();
+    let setKeys = new GrowableArray<Term>();
+    let setKeySeen = new HashSet<i32>();
+    this.#addCandidateIndex(mapKeys, mapKeySeen, zero32);
+    this.#addCandidateIndex(setKeys, setKeySeen, zero32);
+    for (let mk in this.#collections.mapKeys) {
+      this.#addCandidateIndex(mapKeys, mapKeySeen, mk);
+    }
+    for (let sk in this.#collections.setKeys) {
+      this.#addCandidateIndex(setKeys, setKeySeen, sk);
+    }
+
+    let colSkolems = new GrowableArray<Term>();
+    for (var ci = 0; ci < colAxioms.length; ci += 1) {
+      let ax = colAxioms[ci];
+      if (ax.kind == CollectionAxiomKind.ListEq) {
+        let sk = this.#unknown(`csk_list_${ci}`, Sort.bitVector(32), -1);
+        colSkolems.push(sk);
+        this.#addCandidateIndex(indices, seen, sk);
+        this.#addCandidateIndex(indices, seen, terms.subtract(sk, one32));
+        this.#addCandidateIndex(indices, seen, terms.add(sk, one32));
+      } else if (ax.kind == CollectionAxiomKind.MapEq) {
+        let sk = this.#unknown(`csk_map_${ci}`, Sort.bitVector(32), -1);
+        colSkolems.push(sk);
+        this.#addCandidateIndex(mapKeys, mapKeySeen, sk);
+      } else if (ax.kind == CollectionAxiomKind.SetEq || ax.kind == CollectionAxiomKind.SetIsSubsetOf) {
+        let sk = this.#unknown(`csk_set_${ci}`, Sort.bitVector(32), -1);
+        colSkolems.push(sk);
+        this.#addCandidateIndex(setKeys, setKeySeen, sk);
+      } else {
+        colSkolems.push(0 as Term);
+        if (ax.kind == CollectionAxiomKind.ListSet) {
+          this.#addCandidateIndex(indices, seen, ax.termB);
+        }
+      }
+    }
+
     // For nested quantifiers, pre-allocate one Skolem witness per child at the
     // outer Skolem so sibling nested quantifiers (e.g. requires & ensures)
     // share each other's inner Skolem witnesses in `indices`.
@@ -4434,6 +4691,30 @@ final class Translator {
       childSkolemsByOuter.push(csk);
     }
 
+    // Propagate shifted indices through `ListSlice` (`start + k`) and `ListConcat`
+    // (`k - la`) so chained slice/concat operations instantiate upstream copies.
+    let baseCount = indices.length;
+    for (let ax in colAxioms) {
+      if (ax.kind == CollectionAxiomKind.ListSlice) {
+        for (var i = 0; i < baseCount; i += 1) {
+          this.#addCandidateIndex(indices, seen, terms.add(ax.termA, indices[i]));
+        }
+      } else if (ax.kind == CollectionAxiomKind.ListConcat) {
+        for (var i = 0; i < baseCount; i += 1) {
+          this.#addCandidateIndex(indices, seen, terms.subtract(indices[i], ax.termA));
+        }
+      }
+    }
+
+    // When quantifiers are present, share their 32-bit candidate indices with map/set
+    // key pools so `forall (k in 0..n) (m.has(k))` and `forall (x in 0..n) (s.has(x))` work.
+    if (this.#quantifiers.length > 0) {
+      for (let idx in indices) {
+        this.#addCandidateIndex(mapKeys, mapKeySeen, idx);
+        this.#addCandidateIndex(setKeys, setKeySeen, idx);
+      }
+    }
+
     // Phase 2: emit Skolem + instantiation equivalence axioms for every record.
     let axioms = new GrowableArray<Term>();
     for (var qi = 0; qi < this.#quantifiers.length; qi += 1) {
@@ -4443,7 +4724,7 @@ final class Translator {
     }
 
     // Also instantiate any `FixedArray(n, fillVal)` fill facts at every candidate
-    // index so quantifiers over freshly filled arrays prove immediately.
+    // index so quantifiers and `ImmutableList.of` over freshly filled arrays prove.
     for (let fill in this.#fills) {
       for (let idx in indices) {
         axioms.push(
@@ -4451,6 +4732,9 @@ final class Translator {
         );
       }
     }
+
+    // Emit collection axioms over the collected index/key pools.
+    this.#emitCollectionAxioms(colAxioms, colSkolems, indices, mapKeys, setKeys, axioms, zero32, one1);
 
     if (axioms.length == 0) {
       return;
@@ -4469,6 +4753,310 @@ final class Translator {
       for (let question in fact.questions) {
         question.fails = terms.and(question.fails, combined);
         question.granted = terms.and(question.granted, combined);
+      }
+    }
+  }
+
+  #emitCollectionAxioms(
+    colAxioms: GrowableArray<CollectionAxiom>,
+    colSkolems: GrowableArray<Term>,
+    indices: GrowableArray<Term>,
+    mapKeys: GrowableArray<Term>,
+    setKeys: GrowableArray<Term>,
+    axioms: GrowableArray<Term>,
+    zero32: Term,
+    one1: Term,
+  ): void {
+    let terms = this.#terms;
+    let cols = this.#collections;
+    for (var ci = 0; ci < colAxioms.length; ci += 1) {
+      let ax = colAxioms[ci];
+      match (ax.kind) {
+        case CollectionAxiomKind.ListCopyFromArray: {
+          if (ax.elemWidth is Width) {
+            let elems = cols.listElemsOf(ax.elemWidth);
+            for (let k in indices) {
+              let inRange = terms.and(
+                terms.signedLessOrEqual(zero32, k),
+                terms.signedLess(k, ax.termA),
+              );
+              let lhs = terms.select(elems, this.#elementKey(ax.res, k));
+              let rhs = terms.select(ax.srcElems, this.#elementKey(ax.src, k));
+              axioms.push(terms.implies(inRange, terms.equal(lhs, rhs)));
+            }
+          }
+        }
+        case CollectionAxiomKind.ListCopy: {
+          if (ax.elemWidth is Width) {
+            let elems = cols.listElemsOf(ax.elemWidth);
+            for (let k in indices) {
+              let inRange = terms.and(
+                terms.signedLessOrEqual(zero32, k),
+                terms.signedLess(k, ax.termA),
+              );
+              let lhs = terms.select(elems, this.#elementKey(ax.res, k));
+              let rhs = terms.select(elems, this.#elementKey(ax.src, k));
+              axioms.push(terms.implies(inRange, terms.equal(lhs, rhs)));
+            }
+          }
+        }
+        case CollectionAxiomKind.ListSet: {
+          if (ax.elemWidth is Width) {
+            let elems = cols.listElemsOf(ax.elemWidth);
+            for (let k in indices) {
+              let inRange = terms.and(
+                terms.signedLessOrEqual(zero32, k),
+                terms.signedLess(k, ax.termA),
+              );
+              let otherIdx = terms.distinct(k, ax.termB);
+              let lhs = terms.select(elems, this.#elementKey(ax.res, k));
+              let rhs = terms.select(elems, this.#elementKey(ax.src, k));
+              axioms.push(terms.implies(terms.and(inRange, otherIdx), terms.equal(lhs, rhs)));
+            }
+          }
+        }
+        case CollectionAxiomKind.ListSlice: {
+          if (ax.elemWidth is Width) {
+            let elems = cols.listElemsOf(ax.elemWidth);
+            for (let k in indices) {
+              let inRange = terms.and(
+                terms.signedLessOrEqual(zero32, k),
+                terms.signedLess(k, ax.termB),
+              );
+              let lhs = terms.select(elems, this.#elementKey(ax.res, k));
+              let rhs = terms.select(elems, this.#elementKey(ax.src, terms.add(ax.termA, k)));
+              axioms.push(terms.implies(inRange, terms.equal(lhs, rhs)));
+            }
+          }
+        }
+        case CollectionAxiomKind.ListConcat: {
+          if (ax.elemWidth is Width) {
+            let elems = cols.listElemsOf(ax.elemWidth);
+            let total = terms.add(ax.termA, ax.termB);
+            for (let k in indices) {
+              let inFirst = terms.and(
+                terms.signedLessOrEqual(zero32, k),
+                terms.signedLess(k, ax.termA),
+              );
+              let inSecond = terms.and(
+                terms.signedLessOrEqual(ax.termA, k),
+                terms.signedLess(k, total),
+              );
+              let lhs = terms.select(elems, this.#elementKey(ax.res, k));
+              let rhsA = terms.select(elems, this.#elementKey(ax.src, k));
+              let rhsB = terms.select(elems, this.#elementKey(ax.other, terms.subtract(k, ax.termA)));
+              axioms.push(terms.implies(inFirst, terms.equal(lhs, rhsA)));
+              axioms.push(terms.implies(inSecond, terms.equal(lhs, rhsB)));
+            }
+          }
+        }
+        case CollectionAxiomKind.ListEq: {
+          let lengths = this.#lengthsArray();
+          let lenA = terms.select(lengths, ax.res);
+          let lenB = terms.select(lengths, ax.src);
+          let sameLen = terms.equal(lenA, lenB);
+          axioms.push(terms.implies(ax.eqVar, sameLen));
+          if (ax.elemWidth is Width) {
+            let elems = cols.listElemsOf(ax.elemWidth);
+            let sk = colSkolems[ci];
+            let skInRange = terms.and(
+              terms.signedLessOrEqual(zero32, sk),
+              terms.signedLess(sk, lenA),
+            );
+            let skDiff = terms.distinct(
+              terms.select(elems, this.#elementKey(ax.res, sk)),
+              terms.select(elems, this.#elementKey(ax.src, sk)),
+            );
+            axioms.push(
+              terms.implies(
+                terms.not(ax.eqVar),
+                terms.or(terms.not(sameLen), terms.and(skInRange, skDiff)),
+              )
+            );
+            for (let k in indices) {
+              let inRange = terms.and(
+                terms.signedLessOrEqual(zero32, k),
+                terms.signedLess(k, lenA),
+              );
+              let elemEq = terms.equal(
+                terms.select(elems, this.#elementKey(ax.res, k)),
+                terms.select(elems, this.#elementKey(ax.src, k)),
+              );
+              axioms.push(terms.implies(ax.eqVar, terms.implies(inRange, elemEq)));
+            }
+          } else {
+            axioms.push(terms.implies(terms.equal(ax.res, ax.src), ax.eqVar));
+          }
+        }
+        case CollectionAxiomKind.MapEmpty: {
+          let mHas = cols.mapHasArray();
+          for (let k in mapKeys) {
+            let hasK = terms.equal(terms.select(mHas, this.#elementKey(ax.res, k)), one1);
+            axioms.push(terms.not(hasK));
+          }
+        }
+        case CollectionAxiomKind.MapSet: {
+          let mHas = cols.mapHasArray();
+          let hasVals = ax.elemWidth is Width;
+          let mVals = if (hasVals) cols.mapValsOf(ax.elemWidth as Width) else 0 as Term;
+          for (let k in mapKeys) {
+            let diffKey = terms.distinct(k, ax.termA);
+            let hasEq = terms.equal(
+              terms.select(mHas, this.#elementKey(ax.res, k)),
+              terms.select(mHas, this.#elementKey(ax.src, k)),
+            );
+            axioms.push(terms.implies(diffKey, hasEq));
+            if (hasVals) {
+              let valEq = terms.equal(
+                terms.select(mVals, this.#elementKey(ax.res, k)),
+                terms.select(mVals, this.#elementKey(ax.src, k)),
+              );
+              axioms.push(terms.implies(diffKey, valEq));
+            }
+          }
+        }
+        case CollectionAxiomKind.MapRemove: {
+          let mHas = cols.mapHasArray();
+          let hasVals = ax.elemWidth is Width;
+          let mVals = if (hasVals) cols.mapValsOf(ax.elemWidth as Width) else 0 as Term;
+          for (let k in mapKeys) {
+            let diffKey = terms.distinct(k, ax.termA);
+            let hasEq = terms.equal(
+              terms.select(mHas, this.#elementKey(ax.res, k)),
+              terms.select(mHas, this.#elementKey(ax.src, k)),
+            );
+            axioms.push(terms.implies(diffKey, hasEq));
+            if (hasVals) {
+              let valEq = terms.equal(
+                terms.select(mVals, this.#elementKey(ax.res, k)),
+                terms.select(mVals, this.#elementKey(ax.src, k)),
+              );
+              axioms.push(terms.implies(diffKey, valEq));
+            }
+          }
+        }
+        case CollectionAxiomKind.MapEq: {
+          let sizes = cols.mapSizesArray();
+          let sameSize = terms.equal(terms.select(sizes, ax.res), terms.select(sizes, ax.src));
+          axioms.push(terms.implies(ax.eqVar, sameSize));
+          let mHas = cols.mapHasArray();
+          let hasVals = ax.elemWidth is Width;
+          let mVals = if (hasVals) cols.mapValsOf(ax.elemWidth as Width) else 0 as Term;
+          let sk = colSkolems[ci];
+          let skHasA = terms.equal(terms.select(mHas, this.#elementKey(ax.res, sk)), one1);
+          let skHasB = terms.equal(terms.select(mHas, this.#elementKey(ax.src, sk)), one1);
+          var skAgrees = terms.equal(skHasA, skHasB);
+          if (hasVals) {
+            let skValEq = terms.equal(
+              terms.select(mVals, this.#elementKey(ax.res, sk)),
+              terms.select(mVals, this.#elementKey(ax.src, sk)),
+            );
+            skAgrees = terms.and(skAgrees, terms.implies(skHasA, skValEq));
+          }
+          axioms.push(terms.implies(terms.not(ax.eqVar), terms.not(skAgrees)));
+          for (let k in mapKeys) {
+            let hasA = terms.equal(terms.select(mHas, this.#elementKey(ax.res, k)), one1);
+            let hasB = terms.equal(terms.select(mHas, this.#elementKey(ax.src, k)), one1);
+            var agrees = terms.equal(hasA, hasB);
+            if (hasVals) {
+              let valEq = terms.equal(
+                terms.select(mVals, this.#elementKey(ax.res, k)),
+                terms.select(mVals, this.#elementKey(ax.src, k)),
+              );
+              agrees = terms.and(agrees, terms.implies(hasA, valEq));
+            }
+            axioms.push(terms.implies(ax.eqVar, agrees));
+          }
+        }
+        case CollectionAxiomKind.SetEmpty: {
+          let sHas = cols.setHasArray();
+          for (let k in setKeys) {
+            let hasK = terms.equal(terms.select(sHas, this.#elementKey(ax.res, k)), one1);
+            axioms.push(terms.not(hasK));
+          }
+        }
+        case CollectionAxiomKind.SetAdd: {
+          let sHas = cols.setHasArray();
+          for (let k in setKeys) {
+            let diffKey = terms.distinct(k, ax.termA);
+            let hasEq = terms.equal(
+              terms.select(sHas, this.#elementKey(ax.res, k)),
+              terms.select(sHas, this.#elementKey(ax.src, k)),
+            );
+            axioms.push(terms.implies(diffKey, hasEq));
+          }
+        }
+        case CollectionAxiomKind.SetRemove: {
+          let sHas = cols.setHasArray();
+          for (let k in setKeys) {
+            let diffKey = terms.distinct(k, ax.termA);
+            let hasEq = terms.equal(
+              terms.select(sHas, this.#elementKey(ax.res, k)),
+              terms.select(sHas, this.#elementKey(ax.src, k)),
+            );
+            axioms.push(terms.implies(diffKey, hasEq));
+          }
+        }
+        case CollectionAxiomKind.SetUnion: {
+          let sHas = cols.setHasArray();
+          for (let k in setKeys) {
+            let hasR = terms.equal(terms.select(sHas, this.#elementKey(ax.res, k)), one1);
+            let hasA = terms.equal(terms.select(sHas, this.#elementKey(ax.src, k)), one1);
+            let hasB = terms.equal(terms.select(sHas, this.#elementKey(ax.other, k)), one1);
+            axioms.push(terms.equal(hasR, terms.or(hasA, hasB)));
+          }
+        }
+        case CollectionAxiomKind.SetIntersect: {
+          let sHas = cols.setHasArray();
+          for (let k in setKeys) {
+            let hasR = terms.equal(terms.select(sHas, this.#elementKey(ax.res, k)), one1);
+            let hasA = terms.equal(terms.select(sHas, this.#elementKey(ax.src, k)), one1);
+            let hasB = terms.equal(terms.select(sHas, this.#elementKey(ax.other, k)), one1);
+            axioms.push(terms.equal(hasR, terms.and(hasA, hasB)));
+          }
+        }
+        case CollectionAxiomKind.SetDifference: {
+          let sHas = cols.setHasArray();
+          for (let k in setKeys) {
+            let hasR = terms.equal(terms.select(sHas, this.#elementKey(ax.res, k)), one1);
+            let hasA = terms.equal(terms.select(sHas, this.#elementKey(ax.src, k)), one1);
+            let hasB = terms.equal(terms.select(sHas, this.#elementKey(ax.other, k)), one1);
+            axioms.push(terms.equal(hasR, terms.and(hasA, terms.not(hasB))));
+          }
+        }
+        case CollectionAxiomKind.SetIsSubsetOf: {
+          let sizes = cols.setSizesArray();
+          let sHas = cols.setHasArray();
+          let sizeLe = terms.signedLessOrEqual(
+            terms.select(sizes, ax.res),
+            terms.select(sizes, ax.src),
+          );
+          axioms.push(terms.implies(ax.eqVar, sizeLe));
+          let sk = colSkolems[ci];
+          let skHasA = terms.equal(terms.select(sHas, this.#elementKey(ax.res, sk)), one1);
+          let skHasB = terms.equal(terms.select(sHas, this.#elementKey(ax.src, sk)), one1);
+          axioms.push(terms.implies(terms.not(ax.eqVar), terms.and(skHasA, terms.not(skHasB))));
+          for (let k in setKeys) {
+            let hasA = terms.equal(terms.select(sHas, this.#elementKey(ax.res, k)), one1);
+            let hasB = terms.equal(terms.select(sHas, this.#elementKey(ax.src, k)), one1);
+            axioms.push(terms.implies(ax.eqVar, terms.implies(hasA, hasB)));
+          }
+        }
+        case CollectionAxiomKind.SetEq: {
+          let sizes = cols.setSizesArray();
+          let sameSize = terms.equal(terms.select(sizes, ax.res), terms.select(sizes, ax.src));
+          axioms.push(terms.implies(ax.eqVar, sameSize));
+          let sHas = cols.setHasArray();
+          let sk = colSkolems[ci];
+          let skHasA = terms.equal(terms.select(sHas, this.#elementKey(ax.res, sk)), one1);
+          let skHasB = terms.equal(terms.select(sHas, this.#elementKey(ax.src, sk)), one1);
+          axioms.push(terms.implies(terms.not(ax.eqVar), terms.distinct(skHasA, skHasB)));
+          for (let k in setKeys) {
+            let hasA = terms.equal(terms.select(sHas, this.#elementKey(ax.res, k)), one1);
+            let hasB = terms.equal(terms.select(sHas, this.#elementKey(ax.src, k)), one1);
+            axioms.push(terms.implies(ax.eqVar, terms.equal(hasA, hasB)));
+          }
+        }
       }
     }
   }
@@ -4914,6 +5502,7 @@ final class Translator {
       typeSubst,
       (rec) => this.#recordQuantifier(rec),
       (t) => this.#noteQuantifierIndex(t),
+      this.#collections,
     );
     let seen = new Translator(
       calleeBody,
@@ -5114,6 +5703,7 @@ final class Translator {
       typeSubst,
       (rec) => this.#recordQuantifier(rec),
       (t) => this.#noteQuantifierIndex(t),
+      this.#collections,
     );
     let seen = new Translator(
       calleeBody,
@@ -5408,6 +5998,18 @@ final class Translator {
         this.#translateGlobalWrite(inst, global);
       }
       return reached;
+    }
+    let colOp = openCollectionOpAt(body, inst);
+    if (colOp != null) {
+      return this.#translateCollectionOp(inst, colOp, reached);
+    }
+    let (derivedOwner, derivedKey, derivedRecv) = openDerivedSpecFieldAt(body, inst);
+    if (derivedOwner != null && derivedRecv >= 0) {
+      return this.#translateDerivedSpecFieldRead(inst, derivedOwner, derivedKey, derivedRecv, reached);
+    }
+    let (ifaceSlot, ifaceRecv, ifaceOwner) = openInterfaceSpecFieldAt(body, inst);
+    if (ifaceSlot != null && ifaceRecv >= 0) {
+      return this.#translateFieldRead(inst, ifaceSlot, ifaceRecv, ifaceOwner, reached);
     }
     let (readSlot, readRecv, readOwner) = openFieldReadAt(openProg, openWorld, body, inst);
     if (readSlot != null && readRecv >= 0) {
@@ -6065,6 +6667,841 @@ final class Translator {
     }
   }
 
+  #collectionTypeArgWidth(ct: ClassType, argIndex: i32): i32 {
+    let args = ct.typeArguments;
+    if (args != null && argIndex >= 0 && argIndex < args.length) {
+      let t = substituteTypeParams(args[argIndex], this.#view?.typeSubst ?? null);
+      return semanticTermWidth(t);
+    }
+    let tps = ct.canonical().typeParameters;
+    if (tps != null && argIndex >= 0 && argIndex < tps.length) {
+      let t = substituteTypeParams(tps[argIndex], this.#view?.typeSubst ?? null);
+      return semanticTermWidth(t);
+    }
+    return 0;
+  }
+
+  #translateDerivedSpecFieldRead(
+    inst: i32,
+    ownerClass: ClassType,
+    fieldKey: String,
+    receiver: i32,
+    reached: Term,
+  ): Term {
+    let terms = this.#terms;
+    if (!this.#isReference(receiver)) {
+      return reached;
+    }
+    let object = this.#referenceOf(receiver);
+    let canonOwner = ownerClass.canonical();
+    let after = this.#supposeMade(this.#pastNullCheck(reached, receiver, object), object, canonOwner);
+    let guardKey = `${classKeyOf(canonOwner)}::${fieldKey}`;
+    if (this.#activeDerivedFields.has(guardKey)) {
+      return after;
+    }
+    let derivedBody = this.#openProgram.derivedSpecFieldBody(canonOwner, fieldKey);
+    if (derivedBody == null || derivedBody.blocks.length == 0 || derivedBody.blocks[0].params.length == 0) {
+      return after;
+    }
+    let recvArgs = new GrowableArray<i32>();
+    recvArgs.push(receiver);
+    let typeSubst = collectCallTypeSubst(
+      derivedBody, this.#body, recvArgs, this.#view?.typeSubst ?? null,
+    ) ?? this.#view?.typeSubst ?? null;
+    let stateNow = this.#stateNow();
+    let bound: HashMap<i32, Term> = {derivedBody.blocks[0].params[0] => object};
+    let block = this.#block;
+    let name = `${canonOwner.name}.${fieldKey}`;
+    let view = new CalleeView(
+      terms,
+      bound,
+      -1,
+      (unknown, sort) => this.#unknown(`${unknown} in ${name}`, sort, block),
+      stateNow,
+      stateNow,
+      (field) => this.#immutableArray(field),
+      (global) => this.#immutableGlobal(global),
+      () => this.#lengthsArray(),
+      (width) => this.#immutableElementsOf(width),
+      this.#fills,
+      (key, width) => this.#recordArray(key, width),
+      (node, value) => {},
+      (other, otherCt) => this.#madeBy(other, otherCt),
+      (func) => this.#isVerified(func),
+      this.#callFacts(),
+      this.#olderReferences(),
+      this.#sameResults,
+      (text) => this.#stringConstant(text),
+      typeSubst,
+      (rec) => this.#recordQuantifier(rec),
+      (t) => this.#noteQuantifierIndex(t),
+      this.#collections,
+    );
+    let seen = new Translator(
+      derivedBody,
+      this.#openProgram,
+      view,
+      this.#bounds,
+      false,
+      null,
+      null,
+      null,
+      false,
+      this.#openWorld,
+      false,
+      this.#termination,
+      this.#provedTermination,
+      true,
+    );
+    seen.readForCall(new GrowableArray<CallStep>());
+    this.#activeDerivedFields.add(guardKey);
+    seen.run();
+    this.#activeDerivedFields.delete(guardKey);
+    let granted = seen.granted();
+    let supposed = seen.supposed();
+    let nothing = terms.booleanConstant(true);
+    var resReached = after;
+    if (granted != nothing) {
+      resReached = this.#grant(resReached, granted);
+    }
+    if (supposed != nothing) {
+      this.#suppose(terms.implies(resReached, supposed));
+    }
+    let returned = seen.returnedValues();
+    this.#returnedAt[inst] = returned;
+    if (returned.terms.length == 1 && returned.isKnown[0]) {
+      this.#takeValue(inst, returned.terms[0]);
+    }
+    return resReached;
+  }
+
+  #translateCollectionOp(inst: i32, op: OpenCollectionOp, reached: Term): Term {
+    let body = this.#body;
+    let terms = this.#terms;
+    let cols = this.#collections;
+    let zero32 = terms.bitVectorConstant(0, 32);
+    let one32 = terms.bitVectorConstant(1, 32);
+    let one1 = terms.bitVectorConstant(1, 1);
+    let zero1 = terms.bitVectorConstant(0, 1);
+
+    match (op.kind) {
+      case OpenCollectionOpKind.ListEmpty: {
+        let elemW = this.#collectionTypeArgWidth(op.classType, 0);
+        let lengths = this.#lengthsArray();
+        var res = 0 as Term;
+        if (let (true, cached) = cols.emptyLists.get(elemW)) {
+          res = cached;
+          this.#references[inst] = res;
+        } else {
+          res = this.#referenceOf(inst);
+          cols.emptyLists[elemW] = res;
+        }
+        let after = this.#grant(reached, terms.distinct(res, this.#noObject()));
+        return this.#grant(after, terms.equal(terms.select(lengths, res), zero32));
+      }
+      case OpenCollectionOpKind.ListOf: {
+        if (!this.#isReference(op.arg0) || widthInOpen(body, op.arg1) != 32) {
+          return reached;
+        }
+        let srcRef = this.#referenceOf(op.arg0);
+        let nTerm = this.#bitsOf(op.arg1);
+        let lengths = this.#lengthsArray();
+        let srcLen = terms.select(lengths, srcRef);
+        let clamped = terms.ifThenElse(
+          terms.signedLess(nTerm, zero32),
+          zero32,
+          terms.ifThenElse(terms.signedGreater(nTerm, srcLen), srcLen, nTerm),
+        );
+        this.#noteQuantifierIndex(nTerm);
+        this.#noteQuantifierIndex(clamped);
+        let arrKey = openArrayKeyOfValue(body, op.arg0);
+        var hasElems = false;
+        var srcElems = 0 as Term;
+        var elemW = this.#collectionTypeArgWidth(op.classType, 0);
+        if (arrKey != null) {
+          let srcW = semanticTermWidth(arrKey.elementType);
+          if (srcW is Width) {
+            if (let (true, el) = this.#elementsOf(arrKey, srcW)) {
+              if (elemW == 0 || elemW == (srcW as i32)) {
+                elemW = srcW as i32;
+                srcElems = el;
+                hasElems = true;
+              }
+            }
+          }
+        }
+        let memoKey = if (hasElems) {
+          `${srcRef as i32}:${nTerm as i32}:${srcElems as i32}:${elemW}`
+        } else {
+          `${srcRef as i32}:${nTerm as i32}:none`
+        };
+        var res = 0 as Term;
+        var isNew = false;
+        if (let (true, cached) = cols.listOfMemo.get(memoKey)) {
+          res = cached;
+          this.#references[inst] = res;
+        } else {
+          res = this.#referenceOf(inst);
+          cols.listOfMemo[memoKey] = res;
+          isNew = true;
+        }
+        var after = this.#pastNullCheck(reached, op.arg0, srcRef);
+        after = this.#grant(after, terms.distinct(res, this.#noObject()));
+        after = this.#grant(after, terms.signedGreaterOrEqual(srcLen, zero32));
+        after = this.#grant(after, terms.equal(terms.select(lengths, res), clamped));
+        if (isNew && hasElems) {
+          cols.axioms.push(new CollectionAxiom(
+            CollectionAxiomKind.ListCopyFromArray,
+            res, srcRef, 0 as Term, clamped, 0 as Term, srcElems, elemW,
+          ));
+        }
+        return after;
+      }
+      case OpenCollectionOpKind.ListLength: {
+        if (!this.#isReference(op.arg0)) {
+          return reached;
+        }
+        let listRef = this.#referenceOf(op.arg0);
+        let len = terms.select(this.#lengthsArray(), listRef);
+        this.#bits[inst] = len;
+        this.#noteRead(inst, len);
+        let after = this.#pastNullCheck(reached, op.arg0, listRef);
+        return this.#grant(after, terms.signedGreaterOrEqual(len, zero32));
+      }
+      case OpenCollectionOpKind.ListGet: {
+        if (!this.#isReference(op.arg0) || widthInOpen(body, op.arg1) != 32) {
+          return reached;
+        }
+        let listRef = this.#referenceOf(op.arg0);
+        let idx = this.#bitsOf(op.arg1);
+        this.#noteQuantifierIndex(idx);
+        let resT = this.#resolvedTypeOf(inst);
+        let w = openTermWidth(resT);
+        if (w is Width) {
+          let val = terms.select(cols.listElemsOf(w), this.#elementKey(listRef, idx));
+          this.#takeValue(inst, val);
+        }
+        let len = terms.select(this.#lengthsArray(), listRef);
+        let after = this.#pastNullCheck(reached, op.arg0, listRef);
+        return this.#grant(after, terms.signedGreaterOrEqual(len, zero32));
+      }
+      case OpenCollectionOpKind.ListSet: {
+        if (!this.#isReference(op.arg0) || widthInOpen(body, op.arg1) != 32) {
+          return reached;
+        }
+        let listRef = this.#referenceOf(op.arg0);
+        let idx = this.#bitsOf(op.arg1);
+        this.#noteQuantifierIndex(idx);
+        let lengths = this.#lengthsArray();
+        let oldLen = terms.select(lengths, listRef);
+        let res = this.#referenceOf(inst);
+        var after = this.#pastNullCheck(reached, op.arg0, listRef);
+        after = this.#grant(after, terms.distinct(res, this.#noObject()));
+        after = this.#grant(after, terms.signedGreaterOrEqual(oldLen, zero32));
+        after = this.#grant(after, terms.equal(terms.select(lengths, res), oldLen));
+        let valW = openTermWidth(this.#resolvedTypeOf(op.arg2));
+        if (valW is Width) {
+          let valTerm = this.#termOf(op.arg2);
+          if (terms.width(valTerm) == valW) {
+            let elems = cols.listElemsOf(valW);
+            after = this.#grant(
+              after,
+              terms.equal(terms.select(elems, this.#elementKey(res, idx)), valTerm),
+            );
+            cols.axioms.push(new CollectionAxiom(
+              CollectionAxiomKind.ListSet,
+              res, listRef, 0 as Term, oldLen, idx, 0 as Term, valW as i32,
+            ));
+          }
+        }
+        return after;
+      }
+      case OpenCollectionOpKind.ListPush: {
+        if (!this.#isReference(op.arg0)) {
+          return reached;
+        }
+        let listRef = this.#referenceOf(op.arg0);
+        let lengths = this.#lengthsArray();
+        let oldLen = terms.select(lengths, listRef);
+        this.#noteQuantifierIndex(oldLen);
+        let res = this.#referenceOf(inst);
+        var after = this.#pastNullCheck(reached, op.arg0, listRef);
+        after = this.#grant(after, terms.distinct(res, this.#noObject()));
+        after = this.#grant(after, terms.signedGreaterOrEqual(oldLen, zero32));
+        after = this.#grant(after, terms.equal(terms.select(lengths, res), terms.add(oldLen, one32)));
+        let valW = openTermWidth(this.#resolvedTypeOf(op.arg1));
+        if (valW is Width) {
+          let valTerm = this.#termOf(op.arg1);
+          if (terms.width(valTerm) == valW) {
+            let elems = cols.listElemsOf(valW);
+            after = this.#grant(
+              after,
+              terms.equal(terms.select(elems, this.#elementKey(res, oldLen)), valTerm),
+            );
+            cols.axioms.push(new CollectionAxiom(
+              CollectionAxiomKind.ListCopy,
+              res, listRef, 0 as Term, oldLen, 0 as Term, 0 as Term, valW as i32,
+            ));
+          }
+        }
+        return after;
+      }
+      case OpenCollectionOpKind.ListPop: {
+        if (!this.#isReference(op.arg0)) {
+          return reached;
+        }
+        let listRef = this.#referenceOf(op.arg0);
+        let lengths = this.#lengthsArray();
+        let oldLen = terms.select(lengths, listRef);
+        let newLen = terms.ifThenElse(
+          terms.signedGreater(oldLen, zero32),
+          terms.subtract(oldLen, one32),
+          zero32,
+        );
+        this.#noteQuantifierIndex(newLen);
+        let res = this.#referenceOf(inst);
+        var after = this.#pastNullCheck(reached, op.arg0, listRef);
+        after = this.#grant(after, terms.distinct(res, this.#noObject()));
+        after = this.#grant(after, terms.signedGreaterOrEqual(oldLen, zero32));
+        after = this.#grant(after, terms.equal(terms.select(lengths, res), newLen));
+        let elemW = this.#collectionTypeArgWidth(op.classType, 0);
+        if (elemW is Width) {
+          cols.axioms.push(new CollectionAxiom(
+            CollectionAxiomKind.ListCopy,
+            res, listRef, 0 as Term, newLen, 0 as Term, 0 as Term, elemW as i32,
+          ));
+        }
+        return after;
+      }
+      case OpenCollectionOpKind.ListSlice: {
+        if (!this.#isReference(op.arg0) || widthInOpen(body, op.arg1) != 32 || widthInOpen(body, op.arg2) != 32) {
+          return reached;
+        }
+        let listRef = this.#referenceOf(op.arg0);
+        let startRaw = this.#bitsOf(op.arg1);
+        let endRaw = this.#bitsOf(op.arg2);
+        let lengths = this.#lengthsArray();
+        let oldLen = terms.select(lengths, listRef);
+        let s = terms.ifThenElse(
+          terms.signedLess(startRaw, zero32),
+          zero32,
+          terms.ifThenElse(terms.signedGreater(startRaw, oldLen), oldLen, startRaw),
+        );
+        let e = terms.ifThenElse(
+          terms.signedLess(endRaw, s),
+          s,
+          terms.ifThenElse(terms.signedGreater(endRaw, oldLen), oldLen, endRaw),
+        );
+        let newLen = terms.subtract(e, s);
+        this.#noteQuantifierIndex(s);
+        this.#noteQuantifierIndex(e);
+        this.#noteQuantifierIndex(newLen);
+        let res = this.#referenceOf(inst);
+        var after = this.#pastNullCheck(reached, op.arg0, listRef);
+        after = this.#grant(after, terms.distinct(res, this.#noObject()));
+        after = this.#grant(after, terms.signedGreaterOrEqual(oldLen, zero32));
+        after = this.#grant(after, terms.equal(terms.select(lengths, res), newLen));
+        let elemW = this.#collectionTypeArgWidth(op.classType, 0);
+        if (elemW is Width) {
+          cols.axioms.push(new CollectionAxiom(
+            CollectionAxiomKind.ListSlice,
+            res, listRef, 0 as Term, s, newLen, 0 as Term, elemW as i32,
+          ));
+        }
+        return after;
+      }
+      case OpenCollectionOpKind.ListConcat: {
+        if (!this.#isReference(op.arg0) || !this.#isReference(op.arg1)) {
+          return reached;
+        }
+        let aRef = this.#referenceOf(op.arg0);
+        let bRef = this.#referenceOf(op.arg1);
+        let lengths = this.#lengthsArray();
+        let la = terms.select(lengths, aRef);
+        let lb = terms.select(lengths, bRef);
+        this.#noteQuantifierIndex(la);
+        let res = this.#referenceOf(inst);
+        var after = this.#pastNullCheck(reached, op.arg0, aRef);
+        after = this.#pastNullCheck(after, op.arg1, bRef);
+        after = this.#grant(after, terms.distinct(res, this.#noObject()));
+        after = this.#grant(after, terms.signedGreaterOrEqual(la, zero32));
+        after = this.#grant(after, terms.signedGreaterOrEqual(lb, zero32));
+        after = this.#grant(after, terms.equal(terms.select(lengths, res), terms.add(la, lb)));
+        let elemW = this.#collectionTypeArgWidth(op.classType, 0);
+        if (elemW is Width) {
+          cols.axioms.push(new CollectionAxiom(
+            CollectionAxiomKind.ListConcat,
+            res, aRef, bRef, la, lb, 0 as Term, elemW as i32,
+          ));
+        }
+        return after;
+      }
+      case OpenCollectionOpKind.ListEq: {
+        if (!this.#isReference(op.arg0) || !this.#isReference(op.arg1)) {
+          return reached;
+        }
+        let aRef = this.#referenceOf(op.arg0);
+        let bRef = this.#referenceOf(op.arg1);
+        let lengths = this.#lengthsArray();
+        let id = cols.nextId;
+        cols.nextId += 1;
+        let eqVar = this.#unknown(`list_eq_${id}`, Sort.boolean(), this.#block);
+        this.#truths[inst] = if (op.negated) terms.not(eqVar) else eqVar;
+        let elemW = this.#collectionTypeArgWidth(op.classType, 0);
+        cols.axioms.push(new CollectionAxiom(
+          CollectionAxiomKind.ListEq,
+          aRef, bRef, 0 as Term, 0 as Term, 0 as Term, 0 as Term, elemW, eqVar,
+        ));
+        let after = this.#grant(reached, terms.signedGreaterOrEqual(terms.select(lengths, aRef), zero32));
+        return this.#grant(after, terms.signedGreaterOrEqual(terms.select(lengths, bRef), zero32));
+      }
+      case OpenCollectionOpKind.MapEmpty: {
+        let sizes = cols.mapSizesArray();
+        var res = 0 as Term;
+        if (cols.hasEmptyMap) {
+          res = cols.emptyMap;
+          this.#references[inst] = res;
+        } else {
+          res = this.#referenceOf(inst);
+          cols.emptyMap = res;
+          cols.hasEmptyMap = true;
+          cols.axioms.push(new CollectionAxiom(CollectionAxiomKind.MapEmpty, res));
+        }
+        let after = this.#grant(reached, terms.distinct(res, this.#noObject()));
+        return this.#grant(after, terms.equal(terms.select(sizes, res), zero32));
+      }
+      case OpenCollectionOpKind.MapSize: {
+        if (!this.#isReference(op.arg0)) {
+          return reached;
+        }
+        let mRef = this.#referenceOf(op.arg0);
+        let sz = terms.select(cols.mapSizesArray(), mRef);
+        this.#bits[inst] = sz;
+        this.#noteRead(inst, sz);
+        let after = this.#pastNullCheck(reached, op.arg0, mRef);
+        return this.#grant(after, terms.signedGreaterOrEqual(sz, zero32));
+      }
+      case OpenCollectionOpKind.MapHas: {
+        if (!this.#isReference(op.arg0)) {
+          return reached;
+        }
+        let mRef = this.#referenceOf(op.arg0);
+        let keyW = openTermWidth(this.#resolvedTypeOf(op.arg1));
+        let sz = terms.select(cols.mapSizesArray(), mRef);
+        var after = this.#pastNullCheck(reached, op.arg0, mRef);
+        after = this.#grant(after, terms.signedGreaterOrEqual(sz, zero32));
+        if (keyW == 32) {
+          let kTerm = this.#termOf(op.arg1);
+          if (terms.width(kTerm) == 32) {
+            cols.noteMapKey(kTerm);
+            let hasTerm = terms.equal(
+              terms.select(cols.mapHasArray(), this.#elementKey(mRef, kTerm)),
+              one1,
+            );
+            this.#truths[inst] = hasTerm;
+            after = this.#grant(after, terms.implies(hasTerm, terms.signedGreaterOrEqual(sz, one32)));
+          }
+        }
+        return after;
+      }
+      case OpenCollectionOpKind.MapGet: {
+        if (!this.#isReference(op.arg0)) {
+          return reached;
+        }
+        let mRef = this.#referenceOf(op.arg0);
+        let keyW = openTermWidth(this.#resolvedTypeOf(op.arg1));
+        let sz = terms.select(cols.mapSizesArray(), mRef);
+        var after = this.#pastNullCheck(reached, op.arg0, mRef);
+        after = this.#grant(after, terms.signedGreaterOrEqual(sz, zero32));
+        if (keyW == 32) {
+          let kTerm = this.#termOf(op.arg1);
+          if (terms.width(kTerm) == 32) {
+            cols.noteMapKey(kTerm);
+            let hasTerm = terms.equal(
+              terms.select(cols.mapHasArray(), this.#elementKey(mRef, kTerm)),
+              one1,
+            );
+            after = this.#grant(after, terms.implies(hasTerm, terms.signedGreaterOrEqual(sz, one32)));
+            let rv = new ReturnedValues();
+            rv.terms.push(terms.ifThenElse(hasTerm, one32, zero32));
+            rv.isKnown.push(true);
+            let valW = this.#collectionTypeArgWidth(op.classType, 1);
+            if (valW is Width) {
+              rv.terms.push(terms.select(cols.mapValsOf(valW), this.#elementKey(mRef, kTerm)));
+              rv.isKnown.push(true);
+            } else {
+              rv.terms.push(zero32);
+              rv.isKnown.push(false);
+            }
+            this.#returnedAt[inst] = rv;
+          }
+        }
+        return after;
+      }
+      case OpenCollectionOpKind.MapIndex: {
+        if (!this.#isReference(op.arg0)) {
+          return reached;
+        }
+        let mRef = this.#referenceOf(op.arg0);
+        let keyW = openTermWidth(this.#resolvedTypeOf(op.arg1));
+        let sz = terms.select(cols.mapSizesArray(), mRef);
+        var after = this.#pastNullCheck(reached, op.arg0, mRef);
+        after = this.#grant(after, terms.signedGreaterOrEqual(sz, zero32));
+        if (keyW == 32) {
+          let kTerm = this.#termOf(op.arg1);
+          if (terms.width(kTerm) == 32) {
+            cols.noteMapKey(kTerm);
+            let valW = openTermWidth(this.#resolvedTypeOf(inst));
+            if (valW is Width) {
+              let val = terms.select(cols.mapValsOf(valW), this.#elementKey(mRef, kTerm));
+              this.#takeValue(inst, val);
+            }
+          }
+        }
+        return after;
+      }
+      case OpenCollectionOpKind.MapSet: {
+        if (!this.#isReference(op.arg0)) {
+          return reached;
+        }
+        let mRef = this.#referenceOf(op.arg0);
+        let sizes = cols.mapSizesArray();
+        let oldSz = terms.select(sizes, mRef);
+        let res = this.#referenceOf(inst);
+        var after = this.#pastNullCheck(reached, op.arg0, mRef);
+        after = this.#grant(after, terms.distinct(res, this.#noObject()));
+        after = this.#grant(after, terms.signedGreaterOrEqual(oldSz, zero32));
+        let keyW = openTermWidth(this.#resolvedTypeOf(op.arg1));
+        if (keyW == 32) {
+          let kTerm = this.#termOf(op.arg1);
+          if (terms.width(kTerm) == 32) {
+            cols.noteMapKey(kTerm);
+            let mHas = cols.mapHasArray();
+            let hadK = terms.equal(terms.select(mHas, this.#elementKey(mRef, kTerm)), one1);
+            let newSz = terms.ifThenElse(hadK, oldSz, terms.add(oldSz, one32));
+            after = this.#grant(after, terms.equal(terms.select(sizes, res), newSz));
+            after = this.#grant(
+              after,
+              terms.equal(terms.select(mHas, this.#elementKey(res, kTerm)), one1),
+            );
+            let valW = openTermWidth(this.#resolvedTypeOf(op.arg2));
+            var axValW = 0;
+            if (valW is Width) {
+              let vTerm = this.#termOf(op.arg2);
+              if (terms.width(vTerm) == valW) {
+                axValW = valW as i32;
+                after = this.#grant(
+                  after,
+                  terms.equal(terms.select(cols.mapValsOf(valW), this.#elementKey(res, kTerm)), vTerm),
+                );
+              }
+            }
+            cols.axioms.push(new CollectionAxiom(
+              CollectionAxiomKind.MapSet,
+              res, mRef, 0 as Term, kTerm, 0 as Term, 0 as Term, axValW,
+            ));
+          }
+        }
+        return after;
+      }
+      case OpenCollectionOpKind.MapRemove: {
+        if (!this.#isReference(op.arg0)) {
+          return reached;
+        }
+        let mRef = this.#referenceOf(op.arg0);
+        let sizes = cols.mapSizesArray();
+        let oldSz = terms.select(sizes, mRef);
+        let res = this.#referenceOf(inst);
+        var after = this.#pastNullCheck(reached, op.arg0, mRef);
+        after = this.#grant(after, terms.distinct(res, this.#noObject()));
+        after = this.#grant(after, terms.signedGreaterOrEqual(oldSz, zero32));
+        let keyW = openTermWidth(this.#resolvedTypeOf(op.arg1));
+        if (keyW == 32) {
+          let kTerm = this.#termOf(op.arg1);
+          if (terms.width(kTerm) == 32) {
+            cols.noteMapKey(kTerm);
+            let mHas = cols.mapHasArray();
+            let hadK = terms.equal(terms.select(mHas, this.#elementKey(mRef, kTerm)), one1);
+            after = this.#grant(after, terms.implies(hadK, terms.signedGreaterOrEqual(oldSz, one32)));
+            let newSz = terms.ifThenElse(hadK, terms.subtract(oldSz, one32), oldSz);
+            after = this.#grant(after, terms.equal(terms.select(sizes, res), newSz));
+            after = this.#grant(
+              after,
+              terms.equal(terms.select(mHas, this.#elementKey(res, kTerm)), zero1),
+            );
+            let valW = this.#collectionTypeArgWidth(op.classType, 1);
+            cols.axioms.push(new CollectionAxiom(
+              CollectionAxiomKind.MapRemove,
+              res, mRef, 0 as Term, kTerm, 0 as Term, 0 as Term, valW,
+            ));
+          }
+        }
+        return after;
+      }
+      case OpenCollectionOpKind.MapEq: {
+        if (!this.#isReference(op.arg0) || !this.#isReference(op.arg1)) {
+          return reached;
+        }
+        let aRef = this.#referenceOf(op.arg0);
+        let bRef = this.#referenceOf(op.arg1);
+        let sizes = cols.mapSizesArray();
+        let keyW = this.#collectionTypeArgWidth(op.classType, 0);
+        let valW = this.#collectionTypeArgWidth(op.classType, 1);
+        let id = cols.nextId;
+        cols.nextId += 1;
+        let eqVar = this.#unknown(`map_eq_${id}`, Sort.boolean(), this.#block);
+        this.#truths[inst] = if (op.negated) terms.not(eqVar) else eqVar;
+        var after = this.#grant(reached, terms.signedGreaterOrEqual(terms.select(sizes, aRef), zero32));
+        after = this.#grant(after, terms.signedGreaterOrEqual(terms.select(sizes, bRef), zero32));
+        if (keyW == 32) {
+          cols.axioms.push(new CollectionAxiom(
+            CollectionAxiomKind.MapEq,
+            aRef, bRef, 0 as Term, 0 as Term, 0 as Term, 0 as Term, valW, eqVar,
+          ));
+        } else {
+          after = this.#grant(after, terms.implies(terms.equal(aRef, bRef), eqVar));
+          after = this.#grant(
+            after,
+            terms.implies(eqVar, terms.equal(terms.select(sizes, aRef), terms.select(sizes, bRef))),
+          );
+        }
+        return after;
+      }
+      case OpenCollectionOpKind.SetEmpty: {
+        let sizes = cols.setSizesArray();
+        var res = 0 as Term;
+        if (cols.hasEmptySet) {
+          res = cols.emptySet;
+          this.#references[inst] = res;
+        } else {
+          res = this.#referenceOf(inst);
+          cols.emptySet = res;
+          cols.hasEmptySet = true;
+          cols.axioms.push(new CollectionAxiom(CollectionAxiomKind.SetEmpty, res));
+        }
+        let after = this.#grant(reached, terms.distinct(res, this.#noObject()));
+        return this.#grant(after, terms.equal(terms.select(sizes, res), zero32));
+      }
+      case OpenCollectionOpKind.SetSize: {
+        if (!this.#isReference(op.arg0)) {
+          return reached;
+        }
+        let sRef = this.#referenceOf(op.arg0);
+        let sz = terms.select(cols.setSizesArray(), sRef);
+        this.#bits[inst] = sz;
+        this.#noteRead(inst, sz);
+        let after = this.#pastNullCheck(reached, op.arg0, sRef);
+        return this.#grant(after, terms.signedGreaterOrEqual(sz, zero32));
+      }
+      case OpenCollectionOpKind.SetHas: {
+        if (!this.#isReference(op.arg0)) {
+          return reached;
+        }
+        let sRef = this.#referenceOf(op.arg0);
+        let sz = terms.select(cols.setSizesArray(), sRef);
+        var after = this.#pastNullCheck(reached, op.arg0, sRef);
+        after = this.#grant(after, terms.signedGreaterOrEqual(sz, zero32));
+        let keyW = openTermWidth(this.#resolvedTypeOf(op.arg1));
+        if (keyW == 32) {
+          let kTerm = this.#termOf(op.arg1);
+          if (terms.width(kTerm) == 32) {
+            cols.noteSetKey(kTerm);
+            let hasTerm = terms.equal(
+              terms.select(cols.setHasArray(), this.#elementKey(sRef, kTerm)),
+              one1,
+            );
+            this.#truths[inst] = hasTerm;
+            after = this.#grant(after, terms.implies(hasTerm, terms.signedGreaterOrEqual(sz, one32)));
+          }
+        }
+        return after;
+      }
+      case OpenCollectionOpKind.SetAdd: {
+        if (!this.#isReference(op.arg0)) {
+          return reached;
+        }
+        let sRef = this.#referenceOf(op.arg0);
+        let sizes = cols.setSizesArray();
+        let oldSz = terms.select(sizes, sRef);
+        let res = this.#referenceOf(inst);
+        var after = this.#pastNullCheck(reached, op.arg0, sRef);
+        after = this.#grant(after, terms.distinct(res, this.#noObject()));
+        after = this.#grant(after, terms.signedGreaterOrEqual(oldSz, zero32));
+        let keyW = openTermWidth(this.#resolvedTypeOf(op.arg1));
+        if (keyW == 32) {
+          let kTerm = this.#termOf(op.arg1);
+          if (terms.width(kTerm) == 32) {
+            cols.noteSetKey(kTerm);
+            let sHas = cols.setHasArray();
+            let hadK = terms.equal(terms.select(sHas, this.#elementKey(sRef, kTerm)), one1);
+            let newSz = terms.ifThenElse(hadK, oldSz, terms.add(oldSz, one32));
+            after = this.#grant(after, terms.equal(terms.select(sizes, res), newSz));
+            after = this.#grant(
+              after,
+              terms.equal(terms.select(sHas, this.#elementKey(res, kTerm)), one1),
+            );
+            cols.axioms.push(new CollectionAxiom(
+              CollectionAxiomKind.SetAdd, res, sRef, 0 as Term, kTerm,
+            ));
+          }
+        }
+        return after;
+      }
+      case OpenCollectionOpKind.SetRemove: {
+        if (!this.#isReference(op.arg0)) {
+          return reached;
+        }
+        let sRef = this.#referenceOf(op.arg0);
+        let sizes = cols.setSizesArray();
+        let oldSz = terms.select(sizes, sRef);
+        let res = this.#referenceOf(inst);
+        var after = this.#pastNullCheck(reached, op.arg0, sRef);
+        after = this.#grant(after, terms.distinct(res, this.#noObject()));
+        after = this.#grant(after, terms.signedGreaterOrEqual(oldSz, zero32));
+        let keyW = openTermWidth(this.#resolvedTypeOf(op.arg1));
+        if (keyW == 32) {
+          let kTerm = this.#termOf(op.arg1);
+          if (terms.width(kTerm) == 32) {
+            cols.noteSetKey(kTerm);
+            let sHas = cols.setHasArray();
+            let hadK = terms.equal(terms.select(sHas, this.#elementKey(sRef, kTerm)), one1);
+            after = this.#grant(after, terms.implies(hadK, terms.signedGreaterOrEqual(oldSz, one32)));
+            let newSz = terms.ifThenElse(hadK, terms.subtract(oldSz, one32), oldSz);
+            after = this.#grant(after, terms.equal(terms.select(sizes, res), newSz));
+            after = this.#grant(
+              after,
+              terms.equal(terms.select(sHas, this.#elementKey(res, kTerm)), zero1),
+            );
+            cols.axioms.push(new CollectionAxiom(
+              CollectionAxiomKind.SetRemove, res, sRef, 0 as Term, kTerm,
+            ));
+          }
+        }
+        return after;
+      }
+      case OpenCollectionOpKind.SetUnion: {
+        if (!this.#isReference(op.arg0) || !this.#isReference(op.arg1)) {
+          return reached;
+        }
+        let aRef = this.#referenceOf(op.arg0);
+        let bRef = this.#referenceOf(op.arg1);
+        let sizes = cols.setSizesArray();
+        let sa = terms.select(sizes, aRef);
+        let sb = terms.select(sizes, bRef);
+        let res = this.#referenceOf(inst);
+        let sr = terms.select(sizes, res);
+        var after = this.#pastNullCheck(reached, op.arg0, aRef);
+        after = this.#pastNullCheck(after, op.arg1, bRef);
+        after = this.#grant(after, terms.distinct(res, this.#noObject()));
+        after = this.#grant(after, terms.signedGreaterOrEqual(sa, zero32));
+        after = this.#grant(after, terms.signedGreaterOrEqual(sb, zero32));
+        after = this.#grant(after, terms.signedGreaterOrEqual(sr, sa));
+        after = this.#grant(after, terms.signedGreaterOrEqual(sr, sb));
+        if (this.#collectionTypeArgWidth(op.classType, 0) == 32) {
+          cols.axioms.push(new CollectionAxiom(CollectionAxiomKind.SetUnion, res, aRef, bRef));
+        }
+        return after;
+      }
+      case OpenCollectionOpKind.SetIntersect: {
+        if (!this.#isReference(op.arg0) || !this.#isReference(op.arg1)) {
+          return reached;
+        }
+        let aRef = this.#referenceOf(op.arg0);
+        let bRef = this.#referenceOf(op.arg1);
+        let sizes = cols.setSizesArray();
+        let sa = terms.select(sizes, aRef);
+        let sb = terms.select(sizes, bRef);
+        let res = this.#referenceOf(inst);
+        let sr = terms.select(sizes, res);
+        var after = this.#pastNullCheck(reached, op.arg0, aRef);
+        after = this.#pastNullCheck(after, op.arg1, bRef);
+        after = this.#grant(after, terms.distinct(res, this.#noObject()));
+        after = this.#grant(after, terms.signedGreaterOrEqual(sa, zero32));
+        after = this.#grant(after, terms.signedGreaterOrEqual(sb, zero32));
+        after = this.#grant(after, terms.signedGreaterOrEqual(sr, zero32));
+        after = this.#grant(after, terms.signedLessOrEqual(sr, sa));
+        after = this.#grant(after, terms.signedLessOrEqual(sr, sb));
+        if (this.#collectionTypeArgWidth(op.classType, 0) == 32) {
+          cols.axioms.push(new CollectionAxiom(CollectionAxiomKind.SetIntersect, res, aRef, bRef));
+        }
+        return after;
+      }
+      case OpenCollectionOpKind.SetDifference: {
+        if (!this.#isReference(op.arg0) || !this.#isReference(op.arg1)) {
+          return reached;
+        }
+        let aRef = this.#referenceOf(op.arg0);
+        let bRef = this.#referenceOf(op.arg1);
+        let sizes = cols.setSizesArray();
+        let sa = terms.select(sizes, aRef);
+        let sb = terms.select(sizes, bRef);
+        let res = this.#referenceOf(inst);
+        let sr = terms.select(sizes, res);
+        var after = this.#pastNullCheck(reached, op.arg0, aRef);
+        after = this.#pastNullCheck(after, op.arg1, bRef);
+        after = this.#grant(after, terms.distinct(res, this.#noObject()));
+        after = this.#grant(after, terms.signedGreaterOrEqual(sa, zero32));
+        after = this.#grant(after, terms.signedGreaterOrEqual(sb, zero32));
+        after = this.#grant(after, terms.signedGreaterOrEqual(sr, zero32));
+        after = this.#grant(after, terms.signedLessOrEqual(sr, sa));
+        if (this.#collectionTypeArgWidth(op.classType, 0) == 32) {
+          cols.axioms.push(new CollectionAxiom(CollectionAxiomKind.SetDifference, res, aRef, bRef));
+        }
+        return after;
+      }
+      case OpenCollectionOpKind.SetIsSubsetOf: {
+        if (!this.#isReference(op.arg0) || !this.#isReference(op.arg1)) {
+          return reached;
+        }
+        let aRef = this.#referenceOf(op.arg0);
+        let bRef = this.#referenceOf(op.arg1);
+        let sizes = cols.setSizesArray();
+        let id = cols.nextId;
+        cols.nextId += 1;
+        let subVar = this.#unknown(`set_sub_${id}`, Sort.boolean(), this.#block);
+        this.#truths[inst] = subVar;
+        var after = this.#pastNullCheck(reached, op.arg0, aRef);
+        after = this.#pastNullCheck(after, op.arg1, bRef);
+        after = this.#grant(after, terms.signedGreaterOrEqual(terms.select(sizes, aRef), zero32));
+        after = this.#grant(after, terms.signedGreaterOrEqual(terms.select(sizes, bRef), zero32));
+        if (this.#collectionTypeArgWidth(op.classType, 0) == 32) {
+          cols.axioms.push(new CollectionAxiom(
+            CollectionAxiomKind.SetIsSubsetOf,
+            aRef, bRef, 0 as Term, 0 as Term, 0 as Term, 0 as Term, 32, subVar,
+          ));
+        }
+        return after;
+      }
+      case OpenCollectionOpKind.SetEq: {
+        if (!this.#isReference(op.arg0) || !this.#isReference(op.arg1)) {
+          return reached;
+        }
+        let aRef = this.#referenceOf(op.arg0);
+        let bRef = this.#referenceOf(op.arg1);
+        let sizes = cols.setSizesArray();
+        let id = cols.nextId;
+        cols.nextId += 1;
+        let eqVar = this.#unknown(`set_eq_${id}`, Sort.boolean(), this.#block);
+        this.#truths[inst] = if (op.negated) terms.not(eqVar) else eqVar;
+        var after = this.#grant(reached, terms.signedGreaterOrEqual(terms.select(sizes, aRef), zero32));
+        after = this.#grant(after, terms.signedGreaterOrEqual(terms.select(sizes, bRef), zero32));
+        if (this.#collectionTypeArgWidth(op.classType, 0) == 32) {
+          cols.axioms.push(new CollectionAxiom(
+            CollectionAxiomKind.SetEq,
+            aRef, bRef, 0 as Term, 0 as Term, 0 as Term, 0 as Term, 32, eqVar,
+          ));
+        } else {
+          after = this.#grant(after, terms.implies(terms.equal(aRef, bRef), eqVar));
+          after = this.#grant(
+            after,
+            terms.implies(eqVar, terms.equal(terms.select(sizes, aRef), terms.select(sizes, bRef))),
+          );
+        }
+        return after;
+      }
+    }
+  }
+
   #translateFieldRead(
     inst: i32,
     field: OpenFieldSlot,
@@ -6221,6 +7658,7 @@ final class Translator {
         null,
         (rec) => this.#recordQuantifier(rec),
         (t) => this.#noteQuantifierIndex(t),
+        this.#collections,
       );
       let seen = new Translator(
         invBody,
@@ -6350,6 +7788,7 @@ final class Translator {
       null,
       (rec) => this.#recordQuantifier(rec),
       (t) => this.#noteQuantifierIndex(t),
+      this.#collections,
     );
     let seen = new Translator(
       maker.body,
@@ -6747,6 +8186,7 @@ final class Translator {
       null,
       (rec) => this.#recordQuantifier(rec),
       (t) => this.#noteQuantifierIndex(t),
+      this.#collections,
     );
     let seen = new Translator(
       superBody,
@@ -6882,6 +8322,7 @@ final class Translator {
           null,
           (rec) => this.#recordQuantifier(rec),
           (t) => this.#noteQuantifierIndex(t),
+          this.#collections,
         );
         let seen = new Translator(
           invBody,
