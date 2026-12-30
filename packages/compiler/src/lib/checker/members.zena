@@ -504,7 +504,31 @@ export function checkMemberExpression(
   if (inChain && samePostfixChain(expr, object)) {
     ctx.chainInteriorNode = object as Node;
   }
+  let initFields = ctx.initializedCtorFields;
+  var allowInitListThis = false;
+  if (ctx.inInitializerList && ctx.inConstructor && !isSymbolAccess &&
+      object is ThisExpression && initFields != null) {
+    let cc = ctx.currentClass;
+    if (cc != null) {
+      let propName = property.name;
+      let actualName = if (cc.fieldSetterNames != null &&
+          (cc.fieldSetterNames as HashMap<String, String>).has(propName)) {
+        (cc.fieldSetterNames as HashMap<String, String>)[propName]
+      } else {
+        propName
+      };
+      if (initFields.has(actualName) && cc.members.has(actualName) &&
+          cc.members[actualName] is FieldInfo) {
+        allowInitListThis = true;
+      }
+    }
+  }
+  let prevAllowInitThis = ctx.allowInitListThisNode;
+  if (allowInitListThis) {
+    ctx.allowInitListThisNode = object as Node;
+  }
   let objectTypeRaw = checkExpression(ctx, object, null);
+  ctx.allowInitListThisNode = prevAllowInitThis;
   var objectType = objectTypeRaw;
   if (objectType is ThisType) {
     let {currentClass} = ctx;

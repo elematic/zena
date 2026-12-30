@@ -4171,6 +4171,10 @@ export function checkMethodBody(
   let methodName = if (let Identifier {name} = md.name) name else "";
   let isCtor = md.isConstructor || methodName == "<constructor>";
   body.inConstructor = isCtor;
+  if (isCtor) {
+    // A constructor's body returns nothing; bare `return;` leaves it early (#2107).
+    body.returnType = new VoidType();
+  }
 
   if (!isCtor && !md.isStatic) {
     pushClassInvariantsToFlow(ctx, classType);
@@ -4190,9 +4194,34 @@ export function checkMethodBody(
     // checked in that order too, so flow-sensitive analysis — move
     // checking above all — sees evaluation order, not source order.
     let fieldsInInitializerList = new Set<String>();
+    let explicitInitializerFields = new Set<String>();
+    let initializedCtorFields = new Set<String>();
+    // Own non-static field defaults evaluate before the initializer list.
+    for (let fieldName in classType.members.keys()) {
+      let member = classType.members[fieldName];
+      if (member is FieldInfo && member.hasInitializer && !fieldName.startsWith(":")) {
+        let isInherited = classType.superType != null &&
+            (classType.superType as ClassType).members.has(fieldName) &&
+            !fieldName.startsWith("#");
+        if (!isInherited) {
+          initializedCtorFields.add(fieldName);
+        }
+      }
+    }
+    var thisParamCount = 0;
+    for (let param in md.params) {
+      if (param.isThisParam) {
+        thisParamCount += 1;
+      }
+    }
+    let prevInInitializerList = ctx.inInitializerList;
+    let prevInitializedCtorFields = ctx.initializedCtorFields;
+    ctx.inInitializerList = true;
+    ctx.initializedCtorFields = initializedCtorFields;
     let {initializerList} = md;
     if (initializerList != null) {
-      for (let item in initializerList) {
+      for (var initIdx = 0; initIdx < initializerList.length; initIdx += 1) {
+        let item = initializerList[initIdx];
         if (item is FieldInitializer) {
           let fieldName = item.field.name;
           let actualFieldName = if (classType.fieldSetterNames != null && (classType.fieldSetterNames as HashMap<String, String>).has(fieldName)) {
@@ -4200,6 +4229,16 @@ export function checkMethodBody(
           } else {
             fieldName
           };
+          if (initIdx >= thisParamCount) {
+            if (explicitInitializerFields.has(actualFieldName)) {
+              ctx.error(
+                `'${displayMemberName(fieldName)}' is already initialized in this initializer list.`,
+                DiagnosticCode.DuplicateDeclaration,
+                item.loc
+              );
+            }
+            explicitInitializerFields.add(actualFieldName);
+          }
           fieldsInInitializerList.add(actualFieldName);
           let decoratedInit = decoratedFieldOf(classType, fieldName);
           if (classType.members.has(actualFieldName) && classType.members[actualFieldName] is FieldInfo &&
@@ -4219,6 +4258,7 @@ export function checkMethodBody(
           if (fieldType != null && isAssignableTo(ctx, initType, fieldType)) {
             adaptToExpected(ctx, item.value, initType, fieldType);
           }
+          initializedCtorFields.add(actualFieldName);
         }
       }
     }
@@ -4260,6 +4300,8 @@ export function checkMethodBody(
     } else if (md.superInitializer != null) {
       checkSuperInitArgs(ctx, classType, md.superInitializer as SuperInitializer);
     }
+    ctx.inInitializerList = prevInInitializerList;
+    ctx.initializedCtorFields = prevInitializedCtorFields;
     for (let param in md.params) {
       if (param.isThisParam) {
         let paramName = param.name.name;

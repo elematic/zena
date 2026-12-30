@@ -352,7 +352,14 @@ export function checkStatement(ctx: CheckerContext, stmt: Statement): void {
         return;
       }
       let expectedReturn = ctx.returnType;
-      if (ctx.yieldType != null && argument != null) {
+      if (ctx.inConstructor && argument != null && !isTail) {
+        ctx.error(
+          "Constructors cannot return a value; use bare 'return;' to exit early.",
+          DiagnosticCode.TypeMismatch,
+          loc
+        );
+        checkExpression(ctx, argument, null);
+      } else if (ctx.yieldType != null && argument != null) {
         // Generators complete via bare `return;` or falling off the end;
         // the iteration protocol has no completion payload
         // (generators.md §2.2).
@@ -1374,7 +1381,7 @@ function checkTailReturnType(
   expectedReturn: Type | null,
   loc: SourceLocation | null
 ): void {
-  if (argType is ErrorType) { return; }
+  if (ctx.inConstructor || argType is ErrorType) { return; }
   if (expectedReturn == null || expectedReturn is ErrorType) { return; }
   let expected = expectedReturn;
   // VoidType doubles as the "inferring the return type" sentinel, so a
