@@ -24,12 +24,13 @@ import {
   ValTypeRef, isNullableAnyRef, isRefValType, refTargetOf,
 } from '../wasm.zena';
 import {
-  MessageRole, WasmArray, WasmFunction, WasmStruct, asWasmArray, messageNumberField,
+  MessageRole, WasmArray, WasmFunction, WasmStruct, asWasmArray, asWasmStruct,
+  messageNumberField, sendableWriteField,
 } from '../wasm-module.zena';
 import { boxedTupleUnionLayout, typeToValType } from '../type-mapping.zena';
 import {
-  ClassUnionPart, ElementsPart, EndPart, MessagePart, MessageScalar, NotBuiltPart, NothingPart,
-  NullablePart,
+  ClassUnionPart, ElementsPart, EndPart, FunctionPart, MessagePart, MessageScalar, NotBuiltPart,
+  NothingPart, NullablePart,
   ObjectPart, OpenPart, RecordPart, ScalarPart, StackPart, TextPart, TuplePart, TupleUnionPart,
   messageClassFields,
   messageCountFunction, messageCountedElement, messageDefineFunction, messageEndFunction,
@@ -274,9 +275,106 @@ function endFunction(cx: LoweringContext, end: ClassType, encodes: boolean) {
   bail(cx, `message end function of ${typeToString(end)} was not reached`);
 }
 
+/**
+ * Writes `value`, a function of the `sendable` type `type`. The value
+ * has a number in the message as a class instance has
+ * (`encodeObject`): for a value the message already has, that number
+ * is all that is written. For a new one, the writer that the value
+ * holds beside its function and its context
+ * (`WasmModule.sendableClosureStruct`) is called with the context and
+ * `writer`.
+ */
+function encodeFunction(cx: LoweringContext, type: FunctionType, writer: i32, value: i32) {
+  let target = cx.coerceTo(value, typeToValType(cx.wasm, type));
+  let held = asWasmStruct(cx.valueTypeOf(target));
+  let index = if (held != null) held.fieldIndexByName(sendableWriteField) else -1;
+  if (held == null || index < 0 || held.fieldIndexByName(messageNumberField) < 0) {
+    bail(cx, `message function of ${typeToString(type)} is not held with a writer`);
+  }
+  let numberRef = cx.b.addRef(new IrRefField(held, messageNumberField));
+  let last = cx.b.emit(IrOp.struct_get, i32Type(), target, numberRef);
+  let number = callHelper(cx, messageEnterFunction, growable<i32>([writer, target, last]));
+  let known = cx.b.binary(IrOp.i32_lt_s, i32Type(), number, constant(cx, 0));
+  let newB = cx.b.newBlock();
+  let doneB = cx.b.newBlock();
+  cx.b.brIf(known, doneB, noValues(), newB, noValues());
+  cx.b.switchTo(newB);
+  cx.b.emitVoid(IrOp.struct_set, cx.b.pushExtra(twoValues(target, number)), numberRef);
+  let write = cx.b.emit(IrOp.struct_get, held.fields[index].type, target,
+      cx.b.addRef(new IrRefField(held, sendableWriteField)));
+  let context = cx.b.emit(IrOp.struct_get, held.fields[1].type, target,
+      cx.b.addRef(new IrRefField(held, 'ctx')));
+  cx.b.callRef(write, growable<i32>([context, writer]), null);
+  callHelper(cx, messageLeaveFunction, twoValues(writer, number));
+  cx.b.br(doneB, noValues());
+  cx.b.switchTo(doneB);
+}
+
+/**
+ * Reads a function of the `sendable` type `type`: the value that the
+ * message already gave under the number it holds, or a new one, which
+ * the specialization of the standard library's `$messageReadFunction`
+ * for the type reads and the reader then keeps under its number.
+ */
+function decodeFunction(cx: LoweringContext, type: FunctionType, reader: i32) {
+  let want = typeToValType(cx.wasm, type);
+  let held = asWasmStruct(want);
+  if (held == null) {
+    bail(cx, `message function of ${typeToString(type)} is not held as a struct`);
+  }
+  let heldVt = new ValTypeRef(held) as ValType;
+  let tag = callHelper(cx, messageOpenFunction, oneValue(reader));
+  let isNew = cx.b.binary(IrOp.i32_lt_s, i32Type(), tag, constant(cx, 0));
+  let newB = cx.b.newBlock();
+  let knownB = cx.b.newBlock();
+  let mergeB = cx.b.newBlock();
+  let merged = cx.b.blockParam(mergeB, want);
+  cx.b.brIf(isNew, newB, noValues(), knownB, noValues());
+
+  cx.b.switchTo(knownB);
+  let found = callHelper(cx, messageObjectFunction, twoValues(reader, tag));
+  let fits = cx.b.emit(IrOp.ref_test, i32Type(), found, cx.b.internType(heldVt));
+  let castB = cx.b.newBlock();
+  let wrongB = cx.b.newBlock();
+  cx.b.brIf(fits, castB, noValues(), wrongB, noValues());
+  cx.b.switchTo(wrongB);
+  callHelper(cx, messageWrongObjectFunction, new GrowableArray<i32>());
+  cx.b.unreachable();
+  cx.b.switchTo(castB);
+  let known = cx.b.emit(IrOp.ref_cast, heldVt, found, cx.b.internType(heldVt));
+  cx.b.br(mergeB, oneValue(cx.coerceTo(known, want)));
+
+  cx.b.switchTo(newB);
+  let fn = functionReader(cx, type);
+  let sig = fn.signature;
+  let made = cx.b.callFunc(cx.b.addRef(new IrRefFunc(fn)),
+      oneValue(cx.coerceTo(reader, sig.params[0])), sig.returns[0]);
+  let number = cx.b.binary(IrOp.i32_sub, i32Type(), constant(cx, -1), tag);
+  callHelper(cx, messageDefineFunction, growable<i32>([reader, number, made]));
+  cx.b.br(mergeB, oneValue(cx.coerceTo(made, want)));
+
+  cx.b.switchTo(mergeB);
+  return merged;
+}
+
+/**
+ * The specialization of the standard library's `$messageReadFunction`
+ * that reads a function of the `sendable` type `type`, which
+ * reachability made.
+ */
+function functionReader(cx: LoweringContext, type: FunctionType) {
+  if (let (true, fn) = cx.wasm.messageDecoders.get(messageKey(type))) {
+    return fn;
+  }
+  bail(cx, `message reader of ${typeToString(type)} was not reached`);
+}
+
 /** Writes `value`, of type `t`, to the message of `writer`. */
 function encodeValue(cx: LoweringContext, t: Type, writer: i32, value: i32): void {
   match (messagePartOf(cx.wasm, t)) {
+    case FunctionPart {type}: {
+      encodeFunction(cx, type, writer, value);
+    }
     case EndPart {end}: {
       let fn = endFunction(cx, end, true);
       let sig = fn.signature;
@@ -1124,6 +1222,7 @@ function decodeValue(cx: LoweringContext, t: Type, reader: i32): i32 {
       cx.b.callFunc(cx.b.addRef(new IrRefFunc(fn)),
           oneValue(cx.coerceTo(reader, sig.params[0])), sig.returns[0])
     }
+    case FunctionPart {type}: decodeFunction(cx, type, reader)
     case _: {
       let made = messageFunctionType(cx.wasm, t);
       if (made == null) {
@@ -1468,8 +1567,15 @@ function typeArgumentOf(cx: LoweringContext, call: CallExpression): Type {
   bail(cx, 'message intrinsic type argument');
 }
 
-/** `message.encode<T>(writer, value)`. */
-export function lowerMessageEncodeIntrinsic(cx: LoweringContext, call: CallExpression): i32 {
+/**
+ * `message.encode<T>(writer, value)`. With `whole` false it is
+ * `message.encode_part<T>`, for a value inside the value that a call
+ * of `message.encode` is writing: the holders that wait are left for
+ * that call to handle. The values a function captured are written that
+ * way.
+ */
+export function lowerMessageEncodeIntrinsic(cx: LoweringContext, call: CallExpression,
+    whole: boolean = true): i32 {
   if (call.args.length != 2) {
     bail(cx, 'message.encode arguments');
   }
@@ -1477,21 +1583,26 @@ export function lowerMessageEncodeIntrinsic(cx: LoweringContext, call: CallExpre
   let writer = cx.requirePrelowered(call.args[0]);
   let value = cx.requirePrelowered(call.args[1]);
   encodeValue(cx, t, writer, value);
-  if (messageHoldsObject(cx.wasm, t)) {
+  if (whole && messageHoldsObject(cx.wasm, t)) {
     drain(cx, true, writer);
   }
   return -1;
 }
 
-/** `message.decode<T>(reader)`. */
-export function lowerMessageDecodeIntrinsic(cx: LoweringContext, call: CallExpression): i32 {
+/**
+ * `message.decode<T>(reader)`, and with `whole` false
+ * `message.decode_part<T>`, which reads what `message.encode_part<T>`
+ * wrote.
+ */
+export function lowerMessageDecodeIntrinsic(cx: LoweringContext, call: CallExpression,
+    whole: boolean = true): i32 {
   if (call.args.length != 1) {
     bail(cx, 'message.decode arguments');
   }
   let t = typeArgumentOf(cx, call);
   let reader = cx.requirePrelowered(call.args[0]);
   let value = decodeValue(cx, t, reader);
-  if (messageHoldsObject(cx.wasm, t)) {
+  if (whole && messageHoldsObject(cx.wasm, t)) {
     drain(cx, false, reader);
   }
   return cx.coerceTo(value, cx.exprVt(call));

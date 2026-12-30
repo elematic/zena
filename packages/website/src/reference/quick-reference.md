@@ -421,7 +421,7 @@ then checks the fields of the class and of every class under it. Primitives,
 enums, `String`, and records, tuples and arrays of Sendable parts satisfy it
 without a declaration, and so do a case class with Sendable fields and no
 `var` field and a sealed class whose variants are Sendable. A function is
-never Sendable.
+Sendable only when its type is [`sendable`](#sendable-function-types).
 
 ```zena
 import {Sendable} from 'zena:worker';
@@ -490,6 +490,16 @@ run it in a worker:
 let task = hashTask('notes.txt');
 let hash = await pool.run(task);
 let hashes = await pool.map(['a.txt', 'b.txt'], hashFile);
+```
+
+A `sendable` function is a [Sendable](#sendable) value: a channel can
+carry one to a worker, and a record, an array or a field of a Sendable
+class can hold one. The receiver gets a function with its own copies of
+the captured values.
+
+```zena
+let (tasks, incoming) = channel<sendable () => i32>();
+await tasks.send(task);
 ```
 
 ### Generic Functions

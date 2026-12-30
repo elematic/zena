@@ -17,5 +17,4 @@
 
 - **Breaking:** `zena:worker`: `SendableFunction<F>`, its `writeTo`
   method, and `readSendableFunction<F>`. A parameter that takes a
-  function to send has a `sendable` function type instead. Only
-  `run` and `map` send a function.
+  function to send has a `sendable` function type instead.

@@ -1506,6 +1506,8 @@ export let messageLibrary = 'worker';
 /**
  * The hidden field of a class instance that holds its number in the
  * worker message it was last written to (`WasmModule.classesHoldMessageNumbers`).
+ * A value of a `sendable` function type has the field too
+ * (`WasmModule.sendableClosureStruct`).
  */
 export let messageNumberField = "<message>";
 
@@ -1526,7 +1528,7 @@ export function closureStructHeldAs(held: WasmStruct | null): WasmStruct | null 
     return held;
   }
   let closure = held.superStruct;
-  if (closure != null && held.fields.length == 3 &&
+  if (closure != null && held.fields.length == 4 &&
       held.fieldIndexByName(sendableWriteField) == 2) {
     return closure;
   }
@@ -3443,10 +3445,13 @@ export final class WasmModule {
   /**
    * The struct that a value of a `sendable` function type is held as,
    * for the closure struct `closure` of the type's signature: a subtype
-   * of it with a third field, `write`, the function's writer
-   * (`WasmFunction.sendableWriter`). The field is null in a program
-   * that cannot send a function. A call reads the first two fields, as
-   * it does for any closure.
+   * of it with two more fields. The third, `write`, is the function's
+   * writer (`WasmFunction.sendableWriter`), and is null in a program
+   * that cannot send a function. The fourth, `messageNumberField`, is
+   * the value's number in the worker message it was last written to,
+   * as a class instance has one: a function value that a message
+   * reaches twice is written once. A call reads the first two fields,
+   * as it does for any closure.
    */
   sendableClosureStruct(closure: WasmStruct): WasmStruct {
     if (let (true, existing) = this.sendableClosureStructs.get(closure)) {
@@ -3455,12 +3460,13 @@ export final class WasmModule {
     if (this.isLayoutLocked) {
       throw new Error('Sendable closure struct allocated after layout');
     }
-    let fields = new Array<WasmField>(closure.fields.length + 1);
+    let fields = new Array<WasmField>(closure.fields.length + 2);
     for (let field in closure.fields) {
       fields.push(field);
     }
     fields.push(new WasmField(sendableWriteField,
         new ValTypeRefNull(this.sendableWriterSignature()), false));
+    fields.push(new WasmField(messageNumberField, new ValTypeI32(), true));
     let held = new WasmStruct(null, fields);
     held.superStruct = closure;
     this.types.push(held);

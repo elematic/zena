@@ -4,9 +4,9 @@ import {
   isExistentialRecord, isValueHashCodeCall, valueEqFields, valueEqKey, valueEqOperand, valueHashKey,
 } from '../value-equality.zena';
 import {
-  ElementsPart, EndPart, MessagePart, NotBuiltPart, NullablePart, ObjectPart, OpenPart,
+  ElementsPart, EndPart, FunctionPart, MessagePart, NotBuiltPart, NullablePart, ObjectPart, OpenPart,
   ClassUnionPart, RecordPart, ScalarPart, StackPart, TextPart, TuplePart, TupleUnionPart,
-  messageClassFieldTypes,
+  messageClassFieldTypes, messageReadFunctionFunction,
   messageCountFunction,
   messageCountedElement, messageDefineFunction, messageEndFunction, messageEndIsTyped,
   messageRefusedClassFunction,
@@ -1430,7 +1430,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
             "tuples, unions of classes and interfaces, records, arrays, " +
             "classes and interfaces of the program, 'Sendable' itself, the standard library's classes that " +
             "declare 'Sendable' (its collections and 'Box'), 'Error' and the classes " +
-            "under it, and 'T | null' " +
+            "under it, functions of a 'sendable' type, and 'T | null' " +
             "of these " +
             "(docs/design/concurrency.md, stage 2)."
         );
@@ -1441,6 +1441,10 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       }
       case EndPart {end}: {
         this.#noteMessageEnd(end, encodes);
+        return;
+      }
+      case FunctionPart {type}: {
+        this.#noteMessageFunctionValue(type, buffer, model, encodes);
         return;
       }
       case ScalarPart: {
@@ -1509,6 +1513,48 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     }
     let (generic, _) = declared;
     functions[key] = this.pass.specializer.instantiateGenericFunction(generic.id, carried, null);
+  }
+
+  /**
+   * Reaches what a message needs for a function of the `sendable` type
+   * `type` (`FunctionPart`). The value holds the function that writes
+   * it. A reader calls the standard library's
+   * `$messageReadFunction<F>`: its specialization for `type` is made
+   * here and kept under the type's key, where lowering finds it. A
+   * function value that a message reaches twice is written once, so
+   * both sides call the functions that number a class instance. Either
+   * can come to a class instance among the captured values, so the
+   * call of `encode` or `decode` ends with the drain function, which is
+   * registered here too.
+   */
+  #noteMessageFunctionValue(type: FunctionType, buffer: Type, model: SemanticModel,
+      encodes: boolean): void {
+    let wasm = this.pass.wasm;
+    this.pass.typeLowerer.discoverType(type, model);
+    this.pass.typeLowerer.discoverType(buffer, model);
+    this.#noteMessageDrain(buffer, model, encodes);
+    if (encodes) {
+      this.queueStdlibFunction(messageLibrary, messageEnterFunction);
+      this.queueStdlibFunction(messageLibrary, messageLeaveFunction);
+      return;
+    }
+    this.queueStdlibFunction(messageLibrary, messageOpenFunction);
+    this.queueStdlibFunction(messageLibrary, messageObjectFunction);
+    this.queueStdlibFunction(messageLibrary, messageDefineFunction);
+    this.queueStdlibFunction(messageLibrary, messageWrongObjectFunction);
+    let key = messageKey(type);
+    if (let (true, existing) = wasm.messageDecoders.get(key)) {
+      this.pass.markFunctionReached(existing);
+      return;
+    }
+    let declared = this.#findStdlibFunction(messageLibrary, messageReadFunctionFunction);
+    if (declared == null) {
+      throw new Error(`No file of standard library '${messageLibrary}' declares ` +
+          `'${messageReadFunctionFunction}'`);
+    }
+    let (generic, _) = declared;
+    wasm.messageDecoders[key] = this.pass.specializer.instantiateGenericFunction(generic.id,
+        growable<Type>([type]), null);
   }
 
   /**
@@ -2375,9 +2421,9 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
           opName = "hashCode";
         } else if (intrinsicName == "release_owned") {
           releases = true;
-        } else if (intrinsicName == "message.encode") {
+        } else if (intrinsicName == "message.encode" || intrinsicName == "message.encode_part") {
           encodes = true;
-        } else if (intrinsicName == "message.decode") {
+        } else if (intrinsicName == "message.decode" || intrinsicName == "message.decode_part") {
           decodes = true;
         }
       }

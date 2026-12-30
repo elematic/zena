@@ -97,7 +97,9 @@ Built, with the document that describes each:
   captured. `pool.map(paths, hashFile)` gives the results in the order
   of the items
   ([What is built of stage 4](#what-is-built-of-stage-4),
-  [Closures that cross](#closures-that-cross)).
+  [Closures that cross](#closures-that-cross)). A function of a
+  `sendable` type is a Sendable value, so a channel can carry
+  functions to a worker and a message can hold one in a field.
 
 Not built: the last part of stage 2, an encoder that a class writes for
 itself, which waits for a program that needs one
@@ -1113,6 +1115,10 @@ programs import it from `zena:worker`. These types are Sendable:
   ([Channel ends in a message](#channel-ends-in-a-message)). Remote
   objects and byte buffers come later. The value moves.
 - A `FunctionId<F>`. It crosses as its number.
+- A function of a `sendable` type, such as `sendable () => Hash`. It
+  crosses as two function ids, from which the receiver finds its
+  code, and a copy of the values it captured
+  ([Closures that cross](#closures-that-cross)).
 - `Error`, and a class that extends it, directly or through other
   classes, whose fields are all Sendable, whether or not other classes
   can extend it. A value of the type `Error` can be an instance of a
@@ -1122,10 +1128,11 @@ programs import it from `zena:worker`. These types are Sendable:
   that class. `Error` itself is always such a class. The stack trace
   crosses as text ([Errors](#errors)).
 
-These are not: a closure, `Borrow<T>`, `Future<T>`, `Stream<T>`, a host
-reference such as a JavaScript object, and a resource class the host
-cannot move, such as an open file. Stage 4 lets a closure cross in one
-place, as the argument of a call that runs it on a worker.
+These are not: `Borrow<T>`, `Future<T>`, `Stream<T>`, a host
+reference such as a JavaScript object, a resource class the host
+cannot move, such as an open file, and a function of an ordinary
+function type, such as `() => Hash`. Stage 4 says where a closure gets
+a `sendable` type and what the compiler then checks in it.
 
 A class is not Sendable because its fields happen to be. By writing
 `implements Sendable`, the author of a class says that the receiver can
@@ -2954,14 +2961,15 @@ fits differs for a name and a closure. Below, `F` is that type without
   `NonNegative`. The closure is then compiled as a `() => i32`, the
   way `var n = text.utf8.length` makes `n` an `i32`.
 
-A function of a `sendable` type is not a Sendable value, and an
-ordinary closure never is one. `encode` writes neither, a channel
-carries neither, and a closure that crosses can capture neither. A
-function reaches another instance in one way: `run` or `map` writes it
-to a message, with the operation described below, which only
-`zena:worker` can call.
-[Decision 5 of sendable-functions.md](./sendable-functions.md#decisions)
-is whether a `sendable` function becomes a Sendable value.
+A function of a `sendable` type is a Sendable value, and a function
+of an ordinary type never is one. So `encode` writes a `sendable`
+function, a channel carries one, a class that declares `Sendable` can
+have one in a field, and a closure that crosses can capture one.
+`run` and `map` write their function to the call's message with
+`encode`, as described below.
+[sendable-functions.md](./sendable-functions.md#how-a-value-of-the-type-is-used)
+has an example with a channel and the rules for a function that
+captured a class instance.
 
 Two more questions about what a function that crosses may do are
 decided ([decision 4](#decisions)). Both rules are built:
@@ -3021,18 +3029,16 @@ id with `functionId`. The compiler gives the maker a number as it gives
 one to a top-level function whose id a program asks for.
 
 `run` writes the function to the call's message with
-`writeSendableFunction<F>(message, target)`, where `F` is the
-`sendable` type. The worker reads it with
-`readSendableFunction<F>(message)`, which gives an `F` to call. Both
-are in
-[sendable-function.zena](../../packages/stdlib/zena/worker/sendable-function.zena),
-and `zena:worker` does not export them. `writeSendableFunction` calls
-the writer that the value holds. The writer writes two function ids and
-then the captured values:
+`encode<F>(message, target)`, where `F` is the `sendable` type, and
+the worker reads it with `decode<F>(message)`, which gives an `F` to
+call. For a function, `encode` calls the writer that the value holds,
+and `decode` calls `$messageReadFunction<F>` of
+[message.zena](../../packages/stdlib/zena/worker/message.zena). The
+writer writes two function ids and then the captured values:
 
 - The first id names a generic function of `zena:worker`,
   `rebuildClosure<E, F>`, where `E` is the type of the captured values,
-  here `(String, i32)`. `readSendableFunction` knows the function only
+  here `(String, i32)`. `$messageReadFunction` knows the function only
   as an `F`, so it cannot decode the captured values itself. It turns
   the first id into a function and calls that with the second id and
   the rest of the message.
@@ -3067,11 +3073,14 @@ worker.
 own, whose message holds the function and then the item. So the
 captured values are written once for each item.
 
-A closure needs no new encoder. The captured values cross as one tuple,
-which `encode` can already write when every element's type is Sendable.
-The check of the capture rules reports a captured variable of another
-type, at the closure. Two captures of the same object arrive as one
-object, as two elements of any tuple do.
+The captured values cross as one tuple, which an encoder can write
+when every element's type is Sendable. The check of the capture rules
+reports a captured variable of another type, at the closure. Two
+captures of the same object arrive as one object, as two elements of
+any tuple do. The tuple is a part of the message that holds the
+function, so an object that the function captured and that the
+message holds in another place also arrives as one object
+([sendable-functions.md](./sendable-functions.md#representation)).
 
 The body of the closure is compiled as it is for any closure, since the
 maker only builds the closure again. So the body can hold another
@@ -3083,7 +3092,9 @@ The tests are
 [sendable_function_test.zena](../../packages/stdlib/tests/worker/sendable_function_test.zena)
 and
 [pool_test.zena](../../packages/stdlib/tests/worker/pool_test.zena),
-which send functions to workers.
+which send functions to workers, and
+[message_function_test.zena](../../packages/stdlib/tests/worker/message_function_test.zena),
+which has functions inside other values and on channels.
 
 These cases are not built yet, and each is reported as an error where
 the function is written:

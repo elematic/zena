@@ -19,8 +19,8 @@
  *
  * A call crosses as one message: the number of the runner for the
  * function's type (`runCall` and the three functions after it), the
- * function as `writeSendableFunction` writes it, which includes the
- * values a closure captured, and for a call of `map` the item. The
+ * function as `encode` writes it, which includes the values a closure
+ * captured, and for a call of `map` the item. The
  * answer is one message too: the result, or the error the function
  * threw. Both are written by the encoders of `./message.zena`, so the
  * captured values, the item and the result are copies, as values on a
@@ -45,7 +45,6 @@ import {
 } from './component.zena';
 import {functionHeldAs, functionId} from './function-id.zena';
 import {MessageReader, MessageWriter, decode, encode} from './message.zena';
-import {readSendableFunction, writeSendableFunction} from './sendable-function.zena';
 
 /**
  * How many workers can run at the same moment on this machine, which
@@ -103,7 +102,7 @@ async function runCall<R extends Sendable>(
   call: MessageReader,
   answer: MessageWriter
 ): Future<void> {
-  let result = readSendableFunction<sendable () => R>(call)();
+  let result = decode<sendable () => R>(call)();
   answer.writeU8(answerReturned);
   encode(answer, result);
 }
@@ -114,7 +113,7 @@ async function runAsyncCall<R extends Sendable>(
   call: MessageReader,
   answer: MessageWriter
 ): Future<void> {
-  let result = await readSendableFunction<sendable () => Future<R>>(call)();
+  let result = await decode<sendable () => Future<R>>(call)();
   answer.writeU8(answerReturned);
   encode(answer, result);
 }
@@ -129,7 +128,7 @@ async function runItemCall<A extends Sendable, R extends Sendable>(
   call: MessageReader,
   answer: MessageWriter
 ): Future<void> {
-  let target = readSendableFunction<sendable (item: A) => R>(call);
+  let target = decode<sendable (item: A) => R>(call);
   let result = target(decode<A>(call));
   answer.writeU8(answerReturned);
   encode(answer, result);
@@ -141,7 +140,7 @@ async function runAsyncItemCall<A extends Sendable, R extends Sendable>(
   call: MessageReader,
   answer: MessageWriter
 ): Future<void> {
-  let target = readSendableFunction<sendable (item: A) => Future<R>>(call);
+  let target = decode<sendable (item: A) => Future<R>>(call);
   let result = await target(decode<A>(call));
   answer.writeU8(answerReturned);
   encode(answer, result);
@@ -202,7 +201,7 @@ abstract class PoolCall {
  * A call of a function of the `sendable` type `F`, which gives an `R`
  * or a future of one, and the future of the call's result.
  */
-class Call<F, R extends Sendable> extends PoolCall {
+class Call<F extends Sendable, R extends Sendable> extends PoolCall {
   #runner: i32;
   #target: F;
   #done = new Completer<R>();
@@ -217,7 +216,7 @@ class Call<F, R extends Sendable> extends PoolCall {
 
   write(message: MessageWriter): void {
     message.writeI32(this.#runner);
-    writeSendableFunction<F>(message, this.#target);
+    encode<F>(message, this.#target);
   }
 
   read(message: MessageReader): void {
@@ -237,7 +236,7 @@ class Call<F, R extends Sendable> extends PoolCall {
 }
 
 /** A call of a function of type `F` with `item`, for `map`. */
-class ItemCall<F, A extends Sendable, R extends Sendable> extends Call<F, R> {
+class ItemCall<F extends Sendable, A extends Sendable, R extends Sendable> extends Call<F, R> {
   #item: A;
 
   new(runner: i32, target: F, this.#item) : super(runner, target);
