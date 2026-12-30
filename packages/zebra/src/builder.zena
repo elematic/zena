@@ -211,6 +211,8 @@ export class PackageStepRequest {
   concurrency: ConcurrencyGroups?;
   /** Explicit concurrency group for checking/lowering (`null` uses `'compile'`). */
   buildGroup: String?;
+  /** Whether to lower checked modules into the `.zir` cache (`--emit-zir`). */
+  emitZir: boolean;
 
   new(
     this.root,
@@ -222,6 +224,7 @@ export class PackageStepRequest {
     this.envRemove = new GrowableArray<String>(),
     this.concurrency = null,
     this.buildGroup = null,
+    this.emitZir = true,
   );
 }
 
@@ -399,6 +402,7 @@ function configFingerprint(
       case ZenaPackageRule as pr: {
         appendSegment(sb, 'type:' + ZENA_PACKAGE_RULE_TYPE);
         appendSegment(sb, 'pkg-compiler:' + (pr.compiler ?? ''));
+        appendSegment(sb, if (pr.emitZir) 'pkg-emit-zir:1' else 'pkg-emit-zir:0');
         for (let item in pr.entries) {
           appendSegment(sb, 'pkg-entry:' + item);
         }
@@ -742,12 +746,13 @@ export async function runScript(
           envRemovals,
           ctx.concurrency,
           config.concurrencyGroup,
+          rule.emitZir,
         ),
       );
     } else {
       let startNs = monotonic() as i64;
       let cwd = withRoot(root, config.ref.packageDir);
-      let shellCmd = fallbackPackageShellCommand(rule.entries, rule.targets, rule.compiler);
+      let shellCmd = fallbackPackageShellCommand(rule.entries, rule.targets, rule.compiler, rule.emitZir);
       let wrapped =
         `export PATH="${binPathPrefix(config.ref.packageDir)}:$PATH"; ${shellCmd}`;
       let result = await runWith(['sh', '-c', wrapped], {
@@ -1156,6 +1161,7 @@ function fallbackPackageShellCommand(
   entries: Array<String>,
   targets: Array<String>,
   compiler: String?,
+  emitZir: boolean = true,
 ): String {
   let effectiveTargets = if (targets.length > 0) targets else [''];
   let sb = new StringBuilder();
@@ -1165,7 +1171,9 @@ function fallbackPackageShellCommand(
     }
     let t = effectiveTargets[i];
     let args = new GrowableArray<String>();
-    args.push('--emit-zir');
+    if (emitZir) {
+      args.push('--emit-zir');
+    }
     if (t != '') {
       args.push('--target');
       args.push(t);

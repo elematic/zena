@@ -41,11 +41,14 @@ function packageCheckArgs(
   packageDir: String,
   entries: Array<String>,
   target: String,
+  emitZir: boolean,
 ) {
   let args = new GrowableArray<String>();
   args.push('zena');
   args.push('check');
-  args.push('--emit-zir');
+  if (emitZir) {
+    args.push('--emit-zir');
+  }
   if (target != '') {
     args.push('--target');
     args.push(target);
@@ -56,9 +59,15 @@ function packageCheckArgs(
   return args;
 }
 
-function formatPackageLabel(entries: Array<String>, targets: Array<String>) {
+function formatPackageLabel(
+  entries: Array<String>,
+  targets: Array<String>,
+  emitZir: boolean,
+) {
   let args = new GrowableArray<String>();
-  args.push('--emit-zir');
+  if (emitZir) {
+    args.push('--emit-zir');
+  }
   if (targets.length == 1) {
     args.push('--target');
     args.push(targets[0]);
@@ -134,7 +143,7 @@ export class CliPackageStepRunner implements PackageStepRunner {
     queueId: i32,
   ): Future<RunResult> {
     let permit = await groups.acquire(buildGroup, queueId);
-    let args = packageCheckArgs(request.packageDir, request.entries, target);
+    let args = packageCheckArgs(request.packageDir, request.entries, target, request.emitZir);
     return try {
       await runModule(activeCli.value, {
         args: args,
@@ -156,7 +165,7 @@ export class CliPackageStepRunner implements PackageStepRunner {
 
   async runPackage(request: PackageStepRequest): Future<StepExecution> {
     let startNs = monotonic() as i64;
-    let label = formatPackageLabel(request.entries, request.targets);
+    let label = formatPackageLabel(request.entries, request.targets, request.emitZir);
     let activeCli = await this.#activeCliModule();
     let envOverrides = new GrowableArray<(String, String)>();
     for (let pair in request.env) {

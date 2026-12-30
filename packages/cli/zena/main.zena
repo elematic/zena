@@ -456,6 +456,28 @@ async function dispatch(
     return await build(sub, options, rawArgs);
   }
   if (name == 'check') {
+    if (
+      sub.rest.length == 1 &&
+      !sub.hasOption('target') &&
+      !sub.hasOption('verify') &&
+      !sub.hasOption('report') &&
+      !sub.getFlag('time') &&
+      !sub.getFlag('trust-spec') &&
+      !sub.getFlag('replay') &&
+      !sub.getFlag('emit-zir') &&
+      await isZebraCheckTargetArg(sub.rest[0])
+    ) {
+      return await buildScript(sub.rest[0], options, {
+        jobs: 0,
+        watch: false,
+        force: false,
+        useCache: true,
+        verbose: options.verbose || sub.getFlag('verbose'),
+        extraArgs: new GrowableArray<String>(),
+        defaultScript: 'check',
+        action: TargetAction.Check,
+      });
+    }
     return await checkCommand(sub, options);
   }
   if (name == 'run') {
@@ -1063,6 +1085,28 @@ async function isZebraTestTargetArg(arg: String): Future<boolean> {
 }
 
 /**
+ * Whether `arg` passed to `zena check <arg>` names an explicit Zebra target
+ * (`<pkg>:<target>` where `<pkg>` is a package directory).
+ */
+async function isZebraCheckTargetArg(arg: String): Future<boolean> {
+  if (arg == '' || arg.endsWith('.zena')) {
+    return false;
+  }
+  let colon = firstColonIndex(arg);
+  if (colon <= 0) {
+    return false;
+  }
+  let left = arg.sliceBytes(0, colon);
+  let leftDir = resolveUserPath(left);
+  if (left.startsWith('.') || left.startsWith('/') || await isDirectory(leftDir.value)) {
+    return await isFile(`${leftDir.value}/zebra.json`) ||
+      await isFile(`${leftDir.value}/zena-package.json`) ||
+      await isFile(`${leftDir.value}/package.json`);
+  }
+  return false;
+}
+
+/**
  * Runs a build target with zebra: `test` is a script of the package the
  * user is in, `packages/zebra:test` or `./packages/zebra:test` a script of
  * another package, and `packages/zebra` the default target of that package.
@@ -1102,6 +1146,20 @@ async function buildScript(
   }
   if (script == '') {
     script = await resolveDefaultTargetScript(packageDir, defaultScript);
+  } else if (action == TargetAction.Test || action == TargetAction.Check) {
+    // Invoking a `zena:package` noun target directly (e.g. `zena test packages/stdlib:json`
+    // or `zena check packages/stdlib:json`) dispatches to `<noun>:test` / `<noun>:check`.
+    let (pkgScripts, _) = await readPackageScripts(packageDir);
+    if (pkgScripts != null && isZenaPackageScriptEntry(pkgScripts, script)) {
+      if (action == TargetAction.Check) {
+        script = `${script}:check`;
+      } else {
+        let entry = pkgScripts[script] as JsonObject;
+        if (pkgScripts.has(`${script}:test`) || entry['tests'] != null) {
+          script = `${script}:test`;
+        }
+      }
+    }
   }
   let root = await workspaceRoot(packageDir);
   let relative = packageDir.stripPrefix(root);

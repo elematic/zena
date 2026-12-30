@@ -38,6 +38,7 @@ import {
 import {
   RuleRegistry,
   RuleResolveContext,
+  ZenaPackageRuleResolver,
   defaultRuleRegistry,
   formatRuleTypes,
 } from './rules.zena';
@@ -1013,6 +1014,41 @@ export class ZebraWorkspace {
             defaultLocks,
             hasFilesetDep,
           );
+        }
+        // Macro expansion for `"type": "zena:package"` targets: `<name>:check`
+        // and `<name>:test` (when `"tests"` is declared) expand automatically
+        // unless overridden by an explicit script entry of the same name.
+        var derivedBase: String? = null;
+        var derivedAction = '';
+        if (ref.script.endsWith(':check') && ref.script.length > 6) {
+          derivedBase = ref.script.sliceBytes(0, ref.script.length - 6);
+          derivedAction = 'check';
+        } else if (ref.script.endsWith(':test') && ref.script.length > 5) {
+          derivedBase = ref.script.sliceBytes(0, ref.script.length - 5);
+          derivedAction = 'test';
+        }
+        if (derivedBase != null) {
+          let baseEntry = scripts[derivedBase];
+          if (baseEntry is JsonObject && baseEntry['type'] == ZENA_PACKAGE_RULE_TYPE) {
+            let pkgResolver = this.#rules.get(ZENA_PACKAGE_RULE_TYPE);
+            if (pkgResolver is ZenaPackageRuleResolver) {
+              let defaultLocks = resolveDefaultLocks(nativePath, nativeJson);
+              let ctx = new RuleResolveContext(
+                ref,
+                nativePath,
+                refKey(ref),
+                defaultLocks,
+                false,
+                loaded.zenaJson != null,
+                loaded.zenaJson,
+                this.#readFile,
+              );
+              let expanded = pkgResolver.resolveDerived(baseEntry, derivedBase, derivedAction, ctx);
+              if (expanded != null) {
+                return expanded;
+              }
+            }
+          }
         }
       }
     }
