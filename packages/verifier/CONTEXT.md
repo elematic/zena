@@ -1074,9 +1074,7 @@ for each rule about any other call.
   the instruction that assigns the field (`struct_set`).
   `doubledIsSix` is proved, and `doubledValue`, which says 3, is
   reported as failing every time. The function stores what the
-  initializer list computes, so `scaledIsSix` is proved, and of two
-  entries for one field it stores the second (`twiceSecond`; the
-  checker accepts two, #1619).
+  initializer list computes, so `scaledIsSix` is proved.
 - **A loop that has a call whose callee's body is read writes what
   that body writes** (`#loopWrites`, `#noteWrites`). `#loopWrites`
   lists the fields a loop may write, and the loop's header starts each
