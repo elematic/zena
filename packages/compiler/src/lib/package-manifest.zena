@@ -5,10 +5,11 @@
 // built in (`buildStdlibConfig`).
 
 import { parseJson, JsonArray, JsonValue, JsonObject, JsonParseError } from 'zena:json';
+import { isKnownTarget, knownTargetsDescription } from './targets.zena';
 import { PackageConfig, ModuleExport } from './module-resolver.zena';
 import { CompilerHost } from './library-loader.zena';
 import { dirName, indexOfByte, normalizePath } from './module-resolver.zena';
-import { HashMap } from 'zena:collections';
+import { HashMap, HashSet } from 'zena:collections';
 
 // ============================================================================
 // Pins
@@ -307,6 +308,7 @@ final class WorkspaceLoader {
           config.exports = parseExports(json);
           config.source = parseSource(json, manifest);
           config.main = parseMain(json, config.exports, manifest);
+          config.targets = parseTargets(json, manifest);
         }
       }
     }
@@ -473,6 +475,7 @@ final class WorkspaceLoader {
     let config = new PackageConfig(path, parseExports(manifest));
     config.source = parseSource(manifest, `${path}/zena-package.json`);
     config.main = parseMain(manifest, config.exports, `${path}/zena-package.json`);
+    config.targets = parseTargets(manifest, `${path}/zena-package.json`);
     let names = new Map<String, String>();
     config.dependencies = names;
     this.#result[key] = config;
@@ -684,6 +687,39 @@ export function parseSource(obj: JsonObject, manifestPath: String): String {
     throw new Error(`${manifestPath}: source '${text}' is not a directory inside the package`);
   }
   return source;
+}
+
+// A manifest's `targets`, the compilation targets the package supports,
+// or null when it supports all targets.
+export function parseTargets(obj: JsonObject, manifestPath: String): Array<String> | null {
+  let value = obj["targets"];
+  if (value == null) {
+    return null;
+  }
+  if (!(value is JsonArray)) {
+    throw new Error(`${manifestPath}: targets must be an array of target names`);
+  }
+  let list = value;
+  if (list.length == 0) {
+    throw new Error(`${manifestPath}: targets must name at least one target`);
+  }
+  let targets = new GrowableArray<String>();
+  let seen = new HashSet<String>();
+  for (var i = 0; i < list.length; i += 1) {
+    let item = list[i];
+    if (!(item is String)) {
+      throw new Error(`${manifestPath}: an entry of targets is not a string`);
+    }
+    if (!isKnownTarget(item)) {
+      throw new Error(
+        `${manifestPath}: unknown target '${item}' in targets (expected one of ${knownTargetsDescription()})`
+      );
+    }
+    if (seen.add(item)) {
+      targets.push(item);
+    }
+  }
+  return targets;
 }
 
 // A manifest's `main`, the library an import of the package's name alone

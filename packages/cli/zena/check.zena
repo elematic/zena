@@ -29,7 +29,8 @@ import {
 import { checkSpecClauses, verifyCommand } from './verify.zena';
 
 export async function checkCommand(args: ParsedArgs, options: Options): Future<i32> {
-  let target = args.getOption('target') ?? defaultTarget;
+  let explicitTarget: String | null = args.getOption('target') ?? null;
+  let target = explicitTarget ?? defaultTarget;
   let time = args.getFlag('time');
   let verbose = options.verbose || args.getFlag('verbose');
   let verify = args.hasOption('verify');
@@ -52,7 +53,7 @@ export async function checkCommand(args: ParsedArgs, options: Options): Future<i
     return await verifyCommand(args, options);
   }
   if (args.rest.length == 0) {
-    return await checkPackage(target, time, verbose, trustSpec, emitZir);
+    return await checkPackage(explicitTarget, time, verbose, trustSpec, emitZir);
   }
   let files = new GrowableArray<String>();
   for (let argument in args.rest) {
@@ -105,7 +106,7 @@ export async function checkCommand(args: ParsedArgs, options: Options): Future<i
  * and everything they import.
  */
 async function checkPackage(
-  target: String,
+  explicitTarget: String | null,
   time: boolean,
   verbose: boolean,
   trustSpec: boolean,
@@ -122,12 +123,34 @@ async function checkPackage(
   }
   let scope = own.manifest.scope;
   let name = if (scope == null) bareName else `${scope}:${bareName}`;
-  let session = await openSession(target, time);
+  let declaredTargets = own.manifest.targets;
+  let targets = new GrowableArray<String>();
+  if (explicitTarget != null) {
+    if (declaredTargets != null) {
+      var supported = false;
+      for (let t in declaredTargets) {
+        if (t == explicitTarget) {
+          supported = true;
+          break;
+        }
+      }
+      if (!supported) {
+        console.error(`Error: package '${name}' does not support target '${explicitTarget}'`);
+        return 1;
+      }
+    }
+    targets.push(explicitTarget);
+  } else if (declaredTargets != null) {
+    for (let t in declaredTargets) {
+      targets.push(t);
+    }
+  } else {
+    targets.push(defaultTarget);
+  }
+  let session = await openSession(targets[0], time);
   if (session == null) {
     return 1;
   }
-  let targets = new GrowableArray<String>();
-  targets.push(target);
   let checks = await session.checkPackagePrograms(name, targets);
   if (checks == null) {
     return 1;
@@ -136,30 +159,31 @@ async function checkPackage(
   let isOwn = (path: String) =>
     !isAbsolute(path) && !path.contains(':') &&
     workspace.packageAt(root.join(new RelativePath(path)).value).dir == own.dir;
-  let check = checks[0];
-  let program = check.program();
-  let files = new GrowableArray<String>();
-  for (let unit in program.units) {
-    if (isOwn(unit.ast.path)) {
-      files.push(unit.ast.path);
+  for (let check in checks) {
+    let program = check.program();
+    let files = new GrowableArray<String>();
+    for (let unit in program.units) {
+      if (isOwn(unit.ast.path)) {
+        files.push(unit.ast.path);
+      }
     }
-  }
-  files.sort((a, b) => a.compareTo(b));
-  let specCode = await checkSpecClauses(
-    program,
-    check.checked.sharedState.interner,
-    target,
-    files,
-    check.libraries,
-    true,
-    check.localDirectory,
-    trustSpec,
-  );
-  if (specCode != 0) {
-    return specCode;
-  }
-  if (emitZir) {
-    await session.warmOpenZir(check, files);
+    files.sort((a, b) => a.compareTo(b));
+    let specCode = await checkSpecClauses(
+      program,
+      check.checked.sharedState.interner,
+      check.target,
+      files,
+      check.libraries,
+      true,
+      check.localDirectory,
+      trustSpec,
+    );
+    if (specCode != 0) {
+      return specCode;
+    }
+    if (emitZir) {
+      await session.warmOpenZir(check, files);
+    }
   }
   if (verbose) {
     console.log(`Checked ${name}`);

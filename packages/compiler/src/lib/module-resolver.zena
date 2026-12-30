@@ -85,6 +85,10 @@ export final class PackageConfig {
   // main library").
   var main = "main";
 
+  // Compilation targets this package supports (`"targets"` in
+  // `zena-package.json`), or null when all targets are supported.
+  var targets: Array<String> | null = null;
+
   new(
     root: String,
     exports: HashMap<String, ModuleExport> | null
@@ -341,6 +345,22 @@ export final class ModuleResolver {
       let aliasOf = config.aliasOf;
       if (aliasOf != null) {
         return this.resolvePackage(aliasOf, moduleName, referrer);
+      }
+
+      if (config.targets != null) {
+        let allowed = config.targets as Array<String>;
+        var supported = false;
+        for (let t in allowed) {
+          if (t == this.#target) {
+            supported = true;
+            break;
+          }
+        }
+        if (!supported) {
+          throw new Error(
+            `Package '${packageName}' does not support target '${this.#target}'`
+          );
+        }
       }
 
       // A WIT-backed package: the module is a WIT interface, and the
