@@ -34,6 +34,7 @@ import { Symbol, SymbolId, noSymbolId, makeSymbolIdGenerator } from '../scope/sy
 import { ModuleExports, ScopeResult } from '../scope/scope-builder.zena';
 import { WellKnown, isWellKnown, wellKnownLibrary, wellKnownName } from '../well-known.zena';
 import { nowMs, performance } from '../time.zena';
+import { walkEnter } from '../visitor.zena';
 import {
   isRecordRowBound, isTupleRowBound, resolveTypeAnnotation,
   resolveTypeParameters
@@ -1627,9 +1628,37 @@ export final class CheckerContext {
 
     this.exitScope();
 
+    var paramSymbols: GrowableArray<SymbolId> | null = null;
+    if (hasInitializers) {
+      let syms = new Array<SymbolId>();
+      for (var pi = 0; pi < params.length; pi += 1) {
+        let paramInfo = this.model.resolveDeclaration(params[pi].name);
+        if (paramInfo != null) {
+          let symId = paramInfo.id;
+          let isReferenced = growable<boolean>([false]);
+          for (var pi2 = pi + 1; pi2 < params.length; pi2 += 1) {
+            if (params[pi2].defaultValue != null) {
+              walkEnter(params[pi2].defaultValue as Node, (n) => {
+                if (n is Identifier) {
+                  let nSym = this.model.resolve(n);
+                  if (nSym != null && nSym.id == symId) {
+                    isReferenced[0] = true;
+                  }
+                }
+              });
+            }
+          }
+          syms.push(if (isReferenced[0]) symId else noSymbolId);
+        } else {
+          syms.push(noSymbolId);
+        }
+      }
+      paramSymbols = syms;
+    }
+
     // Build the FunctionType.
     let funcType = new FunctionType(paramTypes, retType,
-        new FunctionDeclInfo(paramNames, null,
+        new FunctionDeclInfo(paramNames, paramSymbols,
             if (hasInitializers) initializers else null,
             if (hasOptionals) optionals else null),
         resolvedTypeParams);
