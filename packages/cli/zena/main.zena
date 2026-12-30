@@ -21,7 +21,7 @@ import { documentPackage, DocumentOptions } from 'zenadoc';
 import { packageToJson } from 'zenadoc/json';
 import { loadPackage } from 'zenadoc/package';
 import { BuildOutcome, TargetAction, buildTarget, reportBuild, reportMigration, watchTarget } from 'zebra/runner';
-import { ScriptRef } from 'zebra/wireit-config';
+import { TaskRef } from 'zebra/wireit-config';
 import { migrateWorkspaceToZebra } from 'zebra/zebra-config';
 import { benchCommand } from './bench-run.zena';
 import { CliBuildStepRunner } from './build-run.zena';
@@ -111,7 +111,7 @@ function describe() {
           },
           'jobs' => {
             abbr: 'j',
-            help: 'Maximum concurrent target scripts to run',
+            help: 'Maximum concurrent target tasks to run',
           },
           'watch' => {
             type: OptionType.Flag,
@@ -121,7 +121,7 @@ function describe() {
           'force' => {
             type: OptionType.Flag,
             abbr: 'f',
-            help: 'Rebuild target scripts even when fresh or cached',
+            help: 'Rebuild target tasks even when fresh or cached',
           },
           'verbose' => {
             type: OptionType.Flag,
@@ -205,8 +205,8 @@ function describe() {
         },
       },
       'run' => {
-        help: 'Compile and run a Zena file, run a compiled module, or run a package script',
-        // Everything after the file or script belongs to it.
+        help: 'Compile and run a Zena file, run a compiled module, or run a package task',
+        // Everything after the file or task belongs to it.
         stopAtPositional: true,
         options: {
           'help' => help,
@@ -218,17 +218,17 @@ function describe() {
           },
           'jobs' => {
             abbr: 'j',
-            help: 'Maximum concurrent target scripts to run',
+            help: 'Maximum concurrent target tasks to run',
           },
           'watch' => {
             type: OptionType.Flag,
             abbr: 'w',
-            help: 'Watch target inputs and rerun the script incrementally',
+            help: 'Watch target inputs and rerun the task incrementally',
           },
           'force' => {
             type: OptionType.Flag,
             abbr: 'f',
-            help: 'Rerun target scripts even when fresh or cached',
+            help: 'Rerun target tasks even when fresh or cached',
           },
           'verbose' => {
             type: OptionType.Flag,
@@ -248,7 +248,7 @@ function describe() {
         },
       },
       'test' => {
-        help: 'Run the test script, or the test suites in .zena files',
+        help: 'Run the test task, or the test suites in .zena files',
         options: {
           'help' => help,
           'filter' => {
@@ -261,16 +261,16 @@ function describe() {
           },
           'jobs' => {
             abbr: 'j',
-            help: 'Maximum concurrent tests or target scripts to run',
+            help: 'Maximum concurrent tests or target tasks to run',
           },
           'watch' => {
             type: OptionType.Flag,
             abbr: 'w',
-            help: 'Watch target inputs and rerun the test script incrementally',
+            help: 'Watch target inputs and rerun the test task incrementally',
           },
           'force' => {
             type: OptionType.Flag,
-            help: 'Rerun the test script even when fresh or cached',
+            help: 'Rerun the test task even when fresh or cached',
           },
           'verbose' => {
             type: OptionType.Flag,
@@ -467,14 +467,14 @@ async function dispatch(
       !sub.getFlag('emit-zir') &&
       await isZebraCheckTargetArg(sub.rest[0])
     ) {
-      return await buildScript(sub.rest[0], options, {
+      return await buildTask(sub.rest[0], options, {
         jobs: 0,
         watch: false,
         force: false,
         useCache: true,
         verbose: options.verbose || sub.getFlag('verbose'),
         extraArgs: new GrowableArray<String>(),
-        defaultScript: 'check',
+        defaultTask: 'check',
         action: TargetAction.Check,
       });
     }
@@ -631,14 +631,14 @@ async function build(
   if (jobs < 0) {
     return 2;
   }
-  return await buildScript(argument, options, {
+  return await buildTask(argument, options, {
     jobs,
     watch: args.getFlag('watch'),
     force: args.getFlag('force'),
     useCache: !args.getFlag('no-cache'),
     verbose: options.verbose || args.getFlag('verbose'),
     extraArgs,
-    defaultScript: 'build',
+    defaultTask: 'build',
     action: TargetAction.Build,
   });
 }
@@ -658,12 +658,12 @@ function parseJobsOption(args: ParsedArgs): i32 {
 
 /**
  * `zena run`: a `.zena`, `.wasm`, or `.wat` file (or existing file path)
- * compiles and runs as a Wasm module; anything else is a package script
+ * compiles and runs as a Wasm module; anything else is a package task
  * run with zebra.
  */
 async function run(args: ParsedArgs, options: Options): Future<i32> {
   if (args.rest.length == 0) {
-    console.error('Error: run needs a .zena or .wasm file, or a script name');
+    console.error('Error: run needs a .zena or .wasm file, or a task name');
     return 2;
   }
   let argument = args.rest[0];
@@ -671,15 +671,15 @@ async function run(args: ParsedArgs, options: Options): Future<i32> {
   let path = resolveUserPath(argument);
   if (ext == '.zena' || ext == '.wasm' || ext == '.wat' || await isFile(path.value)) {
     if (args.getFlag('watch')) {
-      console.error('Error: --watch is only supported when running a target script');
+      console.error('Error: --watch is only supported when running a target task');
       return 2;
     }
     if (args.getFlag('force')) {
-      console.error('Error: --force is only supported when running a target script');
+      console.error('Error: --force is only supported when running a target task');
       return 2;
     }
     if (args.hasOption('jobs')) {
-      console.error('Error: --jobs is only supported when running a target script');
+      console.error('Error: --jobs is only supported when running a target task');
       return 2;
     }
     return await runCommand(args, options);
@@ -720,21 +720,21 @@ async function run(args: ParsedArgs, options: Options): Future<i32> {
   for (var i = startExtra; i < args.rest.length; i += 1) {
     extraArgs.push(args.rest[i]);
   }
-  return await buildScript(argument, options, {
+  return await buildTask(argument, options, {
     jobs,
     watch: args.getFlag('watch'),
     force: args.getFlag('force'),
     useCache: !args.getFlag('no-cache'),
     verbose: options.verbose || args.getFlag('verbose'),
     extraArgs,
-    defaultScript: 'build',
+    defaultTask: 'build',
     action: TargetAction.Any,
   });
 }
 
 /**
  * `zena test`: with no paths or file-discovery filters, runs the `test`
- * script of the current package with zebra; with paths, directories,
+ * task of the current package with zebra; with paths, directories,
  * globs, `--filter`, or `--exclude`, runs `.zena` test suites (`['.']`
  * when only `--filter` or `--exclude` is given).
  */
@@ -763,28 +763,28 @@ async function test(
   let hasFilterOrExclude =
     args.hasOption('filter') || args.getMultiOption('exclude').length > 0;
   if (positional.length == 0 && !hasFilterOrExclude) {
-    return await buildScript('', options, {
+    return await buildTask('', options, {
       jobs,
       watch: args.getFlag('watch'),
       force: args.getFlag('force'),
       useCache: !args.getFlag('no-cache'),
       verbose: options.verbose || args.getFlag('verbose'),
       extraArgs,
-      defaultScript: 'test',
+      defaultTask: 'test',
       action: TargetAction.Test,
     });
   }
   if (positional.length == 1 && !hasFilterOrExclude) {
     let arg = positional[0];
     if (await isZebraTestTargetArg(arg)) {
-      return await buildScript(arg, options, {
+      return await buildTask(arg, options, {
         jobs,
         watch: args.getFlag('watch'),
         force: args.getFlag('force'),
         useCache: !args.getFlag('no-cache'),
         verbose: options.verbose || args.getFlag('verbose'),
         extraArgs,
-        defaultScript: 'test',
+        defaultTask: 'test',
         action: TargetAction.Test,
       });
     }
@@ -921,14 +921,14 @@ async function buildFile(
   return 0;
 }
 
-type BuildScriptOptions = {
+type BuildTaskOptions = {
   jobs: i32,
   watch: boolean,
   force: boolean,
   useCache: boolean,
   verbose: boolean,
   extraArgs: Array<String>,
-  defaultScript: String,
+  defaultTask: String,
   action: TargetAction,
 };
 
@@ -953,7 +953,7 @@ async function readJsonObjectOrNull(path: String): Future<JsonObject | null> {
   }
 }
 
-async function readPackageScripts(packageDir: AbsolutePath): Future<(JsonObject | null, String | null)> {
+async function readPackageTasks(packageDir: AbsolutePath): Future<(JsonObject | null, String | null)> {
   let zenaObj = await readJsonObjectOrNull(`${packageDir.value}/zena-package.json`);
   var bareName: String | null = null;
   if (zenaObj != null) {
@@ -965,15 +965,15 @@ async function readPackageScripts(packageDir: AbsolutePath): Future<(JsonObject 
   }
   let zebraObj = await readJsonObjectOrNull(`${packageDir.value}/zebra.json`);
   if (zebraObj != null) {
-    let rawScripts = zebraObj['scripts'];
-    if (rawScripts is JsonObject) {
-      return (rawScripts, bareName);
+    let rawTasks = zebraObj['tasks'] ?? zebraObj['scripts'];
+    if (rawTasks is JsonObject) {
+      return (rawTasks, bareName);
     }
   }
   if (zenaObj != null) {
-    let rawScripts = zenaObj['scripts'];
-    if (rawScripts is JsonObject) {
-      return (rawScripts, bareName);
+    let rawTasks = zenaObj['tasks'] ?? zenaObj['scripts'];
+    if (rawTasks is JsonObject) {
+      return (rawTasks, bareName);
     }
   }
   let pkgObj = await readJsonObjectOrNull(`${packageDir.value}/package.json`);
@@ -986,8 +986,8 @@ async function readPackageScripts(packageDir: AbsolutePath): Future<(JsonObject 
   return (null, bareName);
 }
 
-function isZenaPackageScriptEntry(scripts: JsonObject, name: String) {
-  let entry = scripts[name];
+function isZenaPackageTaskEntry(tasks: JsonObject, name: String) {
+  let entry = tasks[name];
   if (entry is JsonObject) {
     let t = entry['type'];
     return t is String && t == 'zena:package';
@@ -996,17 +996,17 @@ function isZenaPackageScriptEntry(scripts: JsonObject, name: String) {
 }
 
 /**
- * Resolves the default Zebra script name in `packageDir` for `defaultScript`
+ * Resolves the default Zebra task name in `packageDir` for `defaultTask`
  * (`'build'`, `'test'`, or `'check'`), preferring a `zena:package` noun target
  * named `'package'`, `'default'`, or the package manifest's bare name.
  */
-async function resolveDefaultTargetScript(
+async function resolveDefaultTargetTask(
   packageDir: AbsolutePath,
-  defaultScript: String,
+  defaultTask: String,
 ): Future<String> {
-  let (scripts, bareName) = await readPackageScripts(packageDir);
-  if (scripts == null) {
-    return defaultScript;
+  let (tasks, bareName) = await readPackageTasks(packageDir);
+  if (tasks == null) {
+    return defaultTask;
   }
   let candidates = new GrowableArray<String>();
   candidates.push('package');
@@ -1015,27 +1015,27 @@ async function resolveDefaultTargetScript(
     candidates.push(bareName);
   }
   for (let noun in candidates) {
-    if (!isZenaPackageScriptEntry(scripts, noun)) {
+    if (!isZenaPackageTaskEntry(tasks, noun)) {
       continue;
     }
-    if (defaultScript == 'build') {
+    if (defaultTask == 'build') {
       return noun;
     }
-    let derived = `${noun}:${defaultScript}`;
-    if (scripts.has(derived)) {
+    let derived = `${noun}:${defaultTask}`;
+    if (tasks.has(derived)) {
       return derived;
     }
     // In multi-action `zena:package` rules, `<noun>:check` is always expanded
     // and `<noun>:test` is expanded whenever `"tests"` is configured.
-    let entry = scripts[noun] as JsonObject;
-    if (defaultScript == 'check') {
+    let entry = tasks[noun] as JsonObject;
+    if (defaultTask == 'check') {
       return derived;
     }
-    if (defaultScript == 'test' && entry['tests'] != null) {
+    if (defaultTask == 'test' && entry['tests'] != null) {
       return derived;
     }
   }
-  return defaultScript;
+  return defaultTask;
 }
 
 /**
@@ -1065,19 +1065,19 @@ async function isZebraTestTargetArg(arg: String): Future<boolean> {
   if (!(await isDirectory(dir.value)) || !(await hasPackageManifest(dir))) {
     return false;
   }
-  let (scripts, _) = await readPackageScripts(dir);
-  if (scripts == null) {
+  let (tasks, _) = await readPackageTasks(dir);
+  if (tasks == null) {
     return false;
   }
-  let resolved = await resolveDefaultTargetScript(dir, 'test');
-  if (scripts.has(resolved)) {
+  let resolved = await resolveDefaultTargetTask(dir, 'test');
+  if (tasks.has(resolved)) {
     return true;
   }
   // Also recognize `<noun>:test` when `<noun>` is a `zena:package` with `tests`.
   if (resolved.endsWith(':test')) {
     let noun = resolved.sliceBytes(0, resolved.length - 5);
-    if (isZenaPackageScriptEntry(scripts, noun)) {
-      let entry = scripts[noun] as JsonObject;
+    if (isZenaPackageTaskEntry(tasks, noun)) {
+      let entry = tasks[noun] as JsonObject;
       return entry['tests'] != null;
     }
   }
@@ -1107,21 +1107,21 @@ async function isZebraCheckTargetArg(arg: String): Future<boolean> {
 }
 
 /**
- * Runs a build target with zebra: `test` is a script of the package the
- * user is in, `packages/zebra:test` or `./packages/zebra:test` a script of
+ * Runs a build target with zebra: `test` is a task of the package the
+ * user is in, `packages/zebra:test` or `./packages/zebra:test` a task of
  * another package, and `packages/zebra` the default target of that package.
  */
-async function buildScript(
+async function buildTask(
   argument: String,
   cliOptions: Options,
-  options: BuildScriptOptions,
+  options: BuildTaskOptions,
 ) {
-  let {jobs, watch, force, useCache, verbose, extraArgs, defaultScript, action} = options;
+  let {jobs, watch, force, useCache, verbose, extraArgs, defaultTask, action} = options;
   var packagePath = '.';
-  var script = argument;
+  var task = argument;
   if (argument == '') {
     packagePath = '.';
-    script = '';
+    task = '';
   } else {
     let colon = firstColonIndex(argument);
     if (colon > 0) {
@@ -1130,13 +1130,13 @@ async function buildScript(
       if (left.startsWith('.') || left.startsWith('/') ||
           (await isDirectory(leftDir.value) && await hasPackageManifest(leftDir))) {
         packagePath = left;
-        script = argument.sliceBytes(colon + 1, argument.length);
+        task = argument.sliceBytes(colon + 1, argument.length);
       }
     } else if (argument.startsWith('.') ||
         (await isDirectory(resolveUserPath(argument).value) &&
          await hasPackageManifest(resolveUserPath(argument)))) {
       packagePath = argument;
-      script = '';
+      task = '';
     }
   }
   let packageDir = resolveUserPath(packagePath);
@@ -1144,19 +1144,19 @@ async function buildScript(
     console.error(`Error: no zebra.json, zena-package.json, or package.json in ${packageDir.value}`);
     return 2;
   }
-  if (script == '') {
-    script = await resolveDefaultTargetScript(packageDir, defaultScript);
+  if (task == '') {
+    task = await resolveDefaultTargetTask(packageDir, defaultTask);
   } else if (action == TargetAction.Test || action == TargetAction.Check) {
     // Invoking a `zena:package` noun target directly (e.g. `zena test packages/stdlib:json`
     // or `zena check packages/stdlib:json`) dispatches to `<noun>:test` / `<noun>:check`.
-    let (pkgScripts, _) = await readPackageScripts(packageDir);
-    if (pkgScripts != null && isZenaPackageScriptEntry(pkgScripts, script)) {
+    let (pkgTasks, _) = await readPackageTasks(packageDir);
+    if (pkgTasks != null && isZenaPackageTaskEntry(pkgTasks, task)) {
       if (action == TargetAction.Check) {
-        script = `${script}:check`;
+        task = `${task}:check`;
       } else {
-        let entry = pkgScripts[script] as JsonObject;
-        if (pkgScripts.has(`${script}:test`) || entry['tests'] != null) {
-          script = `${script}:test`;
+        let entry = pkgTasks[task] as JsonObject;
+        if (pkgTasks.has(`${task}:test`) || entry['tests'] != null) {
+          task = `${task}:test`;
         }
       }
     }
@@ -1164,7 +1164,7 @@ async function buildScript(
   let root = await workspaceRoot(packageDir);
   let relative = packageDir.stripPrefix(root);
   let packageRef = if (relative == null) '' else relative.value;
-  let entry = new ScriptRef(packageRef, script);
+  let entry = new TaskRef(packageRef, task);
   let testRunner = await CliTestStepRunner.create(cliOptions, !useCache);
   let buildRunner = await CliBuildStepRunner.create(cliOptions);
   let packageRunner = await CliPackageStepRunner.create(cliOptions);

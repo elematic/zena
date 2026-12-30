@@ -28,7 +28,7 @@ export let RUST_BUILD_RULE_TYPE = 'rust:build';
 export let CARGO_CONCURRENCY_GROUP = 'cargo';
 
 /**
- * Rule-specific configuration attached to a `ScriptConfig` by a declarative
+ * Rule-specific configuration attached to a `TaskConfig` by a declarative
  * `"type": "<rule>"` resolver (such as `zena:test` or `zena:build`).
  */
 export sealed class RuleConfig {
@@ -75,16 +75,16 @@ export class ConfigError extends Error {
   new(message: String) : super(message);
 }
 
-/** A script in a package, both repo-relative ('' is the root package). */
-export class ScriptRef(packageDir: String, script: String)
+/** A task in a package, both repo-relative ('' is the root package). */
+export class TaskRef(packageDir: String, task: String)
 
-/** The key steps derived from this script use, 'dir:script'. */
-export function refKey(ref: ScriptRef): String {
-  return `${ref.packageDir}:${ref.script}`;
+/** The key steps derived from this task use, 'dir:task'. */
+export function refKey(ref: TaskRef): String {
+  return `${ref.packageDir}:${ref.task}`;
 }
 
 /** A resolved dependency edge, with wireit's `cascade` flag (default true). */
-export class DependencySpec(ref: ScriptRef, cascade: boolean)
+export class DependencySpec(ref: TaskRef, cascade: boolean)
 
 /**
  * Service configuration: `readyWhenLineMatches` is null for `service: true`
@@ -92,7 +92,7 @@ export class DependencySpec(ref: ScriptRef, cascade: boolean)
  */
 export class ServiceConfig(readyWhenLineMatches: String?)
 
-/** One entry in a script's `env` map. */
+/** One entry in a task's `env` map. */
 export sealed class EnvBinding {
   case EnvLiteral, EnvExternal
 }
@@ -107,12 +107,11 @@ export final class EnvLiteral(value: String) extends EnvBinding
 export final class EnvExternal(defaultValue: String?) extends EnvBinding
 
 /**
- * One script's configuration. For a wireit script the fields come from
- * the wireit block; a bare npm script has only a command and always
- * runs.
+ * One task's configuration. For a Zebra or Wireit task the fields come from
+ * its config object; a bare npm script has only a command and always runs.
  */
-export class ScriptConfig {
-  ref: ScriptRef;
+export class TaskConfig {
+  ref: TaskRef;
   isWireit: boolean;
   command: String?;
   /** Globs relative to the package directory. */
@@ -201,8 +200,8 @@ export class ScriptConfig {
   }
 
   /**
-   * True when freshness and caching apply to this script at all. A
-   * command-less script, declarative rule step, or fileset always tracks
+   * True when freshness and caching apply to this task at all. A
+   * command-less task, declarative rule step, or fileset always tracks
    * (unless `cacheEnabled` is false); a service tracks when `files` (or a
    * fileset dependency) is declared; a command task needs both `files` and
    * `output` declared.
@@ -244,7 +243,7 @@ export class ScriptConfig {
 }
 
 /**
- * Parses a script's `"cache"` field (`true`, `false`, or `"local"`).
+ * Parses a task's `"cache"` field (`true`, `false`, or `"local"`).
  * Returns `(cacheEnabled, remoteCacheEnabled)`.
  */
 export function parseCacheOption(
@@ -261,7 +260,7 @@ export function parseCacheOption(
     return (true, false);
   }
   throw new ConfigError(
-    `script "${where}": cache must be a boolean or "local"`,
+    `task "${where}": cache must be a boolean or "local"`,
   );
 }
 
@@ -295,12 +294,12 @@ export function stringList(value: JsonValue, what: String): Array<String> {
 }
 
 /**
- * Resolves a wireit dependency string. A dependency starting with '.'
- * is '<path>:<script>' with the path relative to the referring
- * package; anything else is a script in the same package (script
+ * Resolves a dependency string. A dependency starting with '.'
+ * is '<path>:<task>' with the path relative to the referring
+ * package; anything else is a task in the same package (task
  * names themselves may contain ':').
  */
-export function resolveDependency(from: String, dep: String): ScriptRef {
+export function resolveDependency(from: String, dep: String): TaskRef {
   if (dep.startsWith('.')) {
     var colon = -1;
     for (var i = 0; i < dep.length; i += 1) {
@@ -311,7 +310,7 @@ export function resolveDependency(from: String, dep: String): ScriptRef {
     }
     if (colon < 0) {
       throw new ConfigError(
-        `dependency "${dep}" of ${from} has a path but no script name`,
+        `dependency "${dep}" of ${from} has a path but no task name`,
       );
     }
     let target = joinWorkspace(from, dep.sliceBytes(0, colon));
@@ -320,9 +319,9 @@ export function resolveDependency(from: String, dep: String): ScriptRef {
         `dependency "${dep}" of ${from} escapes the workspace`,
       );
     }
-    return new ScriptRef(target, dep.sliceBytes(colon + 1, dep.length));
+    return new TaskRef(target, dep.sliceBytes(colon + 1, dep.length));
   }
-  return new ScriptRef(from, dep);
+  return new TaskRef(from, dep);
 }
 
 export function parseDependency(
@@ -335,16 +334,23 @@ export function parseDependency(
   }
   if (dep is JsonObject) {
     dep.forEach((key, value) => {
-      if (key != 'script' && key != 'cascade' && !isCommentKey(key)) {
+      if (key != 'task' && key != 'script' && key != 'cascade' && !isCommentKey(key)) {
         throw new ConfigError(
-          `script "${where}": dependency object has unsupported key "${key}"`,
+          `task "${where}": dependency object has unsupported key "${key}"`,
         );
       }
     });
+    let rawTask = dep['task'];
     let rawScript = dep['script'];
-    if (!(rawScript is String)) {
+    if (rawTask != null && rawScript != null) {
       throw new ConfigError(
-        `script "${where}": dependency object requires a string "script"`,
+        `task "${where}": dependency object cannot specify both "task" and "script"`,
+      );
+    }
+    let rawTarget = rawTask ?? rawScript;
+    if (!(rawTarget is String)) {
+      throw new ConfigError(
+        `task "${where}": dependency object requires a string "task"`,
       );
     }
     var cascade = true;
@@ -354,14 +360,14 @@ export function parseDependency(
         cascade = rawCascade.value;
       } else {
         throw new ConfigError(
-          `script "${where}": dependency "cascade" must be a boolean`,
+          `task "${where}": dependency "cascade" must be a boolean`,
         );
       }
     }
-    return new DependencySpec(resolveDependency(packageDir, rawScript), cascade);
+    return new DependencySpec(resolveDependency(packageDir, rawTarget), cascade);
   }
   throw new ConfigError(
-    `script "${where}": dependencies entries must be strings or {script, cascade} objects`,
+    `task "${where}": dependencies entries must be strings or {task, cascade} objects`,
   );
 }
 
@@ -376,7 +382,7 @@ export function parseService(where: String, rawService: JsonValue): ServiceConfi
     rawService.forEach((key, value) => {
       if (key != 'readyWhen' && !isCommentKey(key)) {
         throw new ConfigError(
-          `script "${where}": service has unsupported key "${key}"`,
+          `task "${where}": service has unsupported key "${key}"`,
         );
       }
     });
@@ -386,26 +392,26 @@ export function parseService(where: String, rawService: JsonValue): ServiceConfi
     }
     if (!(rawReady is JsonObject)) {
       throw new ConfigError(
-        `script "${where}": service.readyWhen must be an object`,
+        `task "${where}": service.readyWhen must be an object`,
       );
     }
     rawReady.forEach((key, value) => {
       if (key != 'lineMatches' && !isCommentKey(key)) {
         throw new ConfigError(
-          `script "${where}": service.readyWhen has unsupported key "${key}"`,
+          `task "${where}": service.readyWhen has unsupported key "${key}"`,
         );
       }
     });
     let lineMatches = rawReady['lineMatches'];
     if (!(lineMatches is String) || lineMatches == '') {
       throw new ConfigError(
-        `script "${where}": service.readyWhen.lineMatches must be a non-empty string`,
+        `task "${where}": service.readyWhen.lineMatches must be a non-empty string`,
       );
     }
     return new ServiceConfig(lineMatches);
   }
   throw new ConfigError(
-    `script "${where}": service must be a boolean or an object`,
+    `task "${where}": service must be a boolean or an object`,
   );
 }
 
@@ -418,7 +424,7 @@ export function parseEnv(
     return out;
   }
   if (!(rawEnv is JsonObject)) {
-    throw new ConfigError(`script "${where}": env must be an object`);
+    throw new ConfigError(`task "${where}": env must be an object`);
   }
   rawEnv.forEach((name, value) => {
     if (isCommentKey(name)) {
@@ -430,14 +436,14 @@ export function parseEnv(
       value.forEach((key, v) => {
         if (key != 'external' && key != 'default' && !isCommentKey(key)) {
           throw new ConfigError(
-            `script "${where}": env.${name} has unsupported key "${key}"`,
+            `task "${where}": env.${name} has unsupported key "${key}"`,
           );
         }
       });
       let ext = value['external'];
       if (!(ext is Box<boolean>) || !ext.value) {
         throw new ConfigError(
-          `script "${where}": env.${name} object must specify "external": true`,
+          `task "${where}": env.${name} object must specify "external": true`,
         );
       }
       var defaultValue: String? = null;
@@ -447,14 +453,14 @@ export function parseEnv(
           defaultValue = rawDefault;
         } else {
           throw new ConfigError(
-            `script "${where}": env.${name}.default must be a string`,
+            `task "${where}": env.${name}.default must be a string`,
           );
         }
       }
       out.push((name, new EnvExternal(defaultValue)));
     } else {
       throw new ConfigError(
-        `script "${where}": env.${name} must be a string or {"external": true}`,
+        `task "${where}": env.${name} must be a string or {"external": true}`,
       );
     }
   });
@@ -475,12 +481,12 @@ export function parseClean(where: String, rawClean: JsonValue): String {
   if (rawClean is String) {
     if (rawClean != 'if-file-deleted') {
       throw new ConfigError(
-        `script "${where}": unsupported clean value "${rawClean}"`,
+        `task "${where}": unsupported clean value "${rawClean}"`,
       );
     }
     return rawClean;
   }
-  throw new ConfigError(`script "${where}": invalid clean value`);
+  throw new ConfigError(`task "${where}": invalid clean value`);
 }
 
 export function validateLockFilenames(
@@ -514,24 +520,24 @@ export function parseJsonObject(path: String, content: String): JsonObject {
 }
 
 /**
- * Extracts one `ScriptConfig` from a parsed `package.json` object using
- * Wireit's rules (`wireit[script]` or bare `scripts[script]`).
+ * Extracts one `TaskConfig` from a parsed `package.json` object using
+ * Wireit's rules (`wireit[task]` or bare `scripts[task]`).
  */
 export function parseWireitScriptFromPackage(
-  ref: ScriptRef,
+  ref: TaskRef,
   pkg: JsonObject,
-): ScriptConfig {
+): TaskConfig {
   let where = refKey(ref);
 
   var wireitEntry: JsonValue = null;
   let wireit = pkg['wireit'];
   if (wireit is JsonObject) {
-    wireitEntry = wireit[ref.script];
+    wireitEntry = wireit[ref.task];
   }
   var scriptsEntry: JsonValue = null;
   let scripts = pkg['scripts'];
   if (scripts is JsonObject) {
-    scriptsEntry = scripts[ref.script];
+    scriptsEntry = scripts[ref.task];
   }
 
   if (wireitEntry is JsonObject) {
@@ -588,7 +594,7 @@ export function parseWireitScriptFromPackage(
       validateLockFilenames(`script "${where}"`, 'packageLocks', packageLocks);
     }
 
-    return new ScriptConfig(
+    return new TaskConfig(
       ref,
       true,
       command,
@@ -611,7 +617,7 @@ export function parseWireitScriptFromPackage(
       );
     }
     // A bare npm script: always runs, produces nothing cacheable.
-    return new ScriptConfig(
+    return new TaskConfig(
       ref,
       false,
       scriptsEntry,
@@ -629,7 +635,7 @@ export function parseWireitScriptFromPackage(
   }
 
   let pkgLabel = if (ref.packageDir == '') 'the root package' else ref.packageDir;
-  throw new ConfigError(`no script "${ref.script}" in ${pkgLabel}`);
+  throw new ConfigError(`no script "${ref.task}" in ${pkgLabel}`);
 }
 
 /**
@@ -659,16 +665,16 @@ export class WireitWorkspace {
     return parsed;
   }
 
-  async scriptConfig(ref: ScriptRef): Future<ScriptConfig> {
+  async taskConfig(ref: TaskRef): Future<TaskConfig> {
     let pkg = await this.#packageJson(ref.packageDir);
     return parseWireitScriptFromPackage(ref, pkg);
   }
 
   /** The transitive dependency closure, in discovery (BFS) order. */
-  async collect(entries: Array<ScriptRef>): Future<Array<ScriptConfig>> {
+  async collect(entries: Array<TaskRef>): Future<Array<TaskConfig>> {
     let seen = new HashSet<String>();
-    let queue = new GrowableArray<ScriptRef>();
-    let out = new GrowableArray<ScriptConfig>();
+    let queue = new GrowableArray<TaskRef>();
+    let out = new GrowableArray<TaskConfig>();
     for (let entry in entries) {
       queue.push(entry);
     }
@@ -679,7 +685,7 @@ export class WireitWorkspace {
       if (!seen.add(refKey(ref))) {
         continue;
       }
-      let config = await this.scriptConfig(ref);
+      let config = await this.taskConfig(ref);
       out.push(config);
       for (let dep in config.dependencies) {
         queue.push(dep.ref);

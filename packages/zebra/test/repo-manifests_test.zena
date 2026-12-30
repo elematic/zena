@@ -18,7 +18,7 @@ import {Path, extname} from 'zena:path';
 import {compareStrings, sortBy} from 'workflow/canonical';
 import {joinWorkspace, readFileOrNull, withRoot} from 'zebra/fs-util';
 import {
-  ScriptRef,
+  TaskRef,
   ZENA_TEST_RULE_TYPE,
   parseJsonObject,
   refKey,
@@ -147,10 +147,10 @@ export let tests = suite('repository Zebra manifests', () => {
     }
   });
 
-  test('every workspace package with a Zebra test script is wired into root :test', async () => {
+  test('every workspace package with a Zebra test task is wired into root :test', async () => {
     let readRepoFile = (rel: String) => readFileOrNull(withRoot(root, rel));
     let zebraWs = new ZebraWorkspace(readRepoFile);
-    let rootClosure = await zebraWs.collect([new ScriptRef('', 'test')]);
+    let rootClosure = await zebraWs.collect([new TaskRef('', 'test')]);
     let inRootTest = new HashSet<String>();
     for (let cfg in rootClosure) {
       inRootTest.add(refKey(cfg.ref));
@@ -169,10 +169,10 @@ export let tests = suite('repository Zebra manifests', () => {
         continue;
       }
       let manifest = parseJsonObject(manifestPath, await readFile(withRoot(root, manifestPath)));
-      let scriptsVal = manifest['scripts'];
-      if (scriptsVal is JsonObject && scriptsVal['test'] != null) {
+      let tasksVal = manifest['tasks'] ?? manifest['scripts'];
+      if (tasksVal is JsonObject && tasksVal['test'] != null) {
         let key = `${pkgDir}:test`;
-        let cfg = await zebraWs.scriptConfig(new ScriptRef(pkgDir, 'test'));
+        let cfg = await zebraWs.taskConfig(new TaskRef(pkgDir, 'test'));
         equal(refKey(cfg.ref), key);
         isTrue(
           inRootTest.has(key),
@@ -186,15 +186,15 @@ export let tests = suite('repository Zebra manifests', () => {
     let readRepoFile = (rel: String) => readFileOrNull(withRoot(root, rel));
     let zebraWs = new ZebraWorkspace(readRepoFile);
 
-    let entryTargets: Array<ScriptRef> = [
-      new ScriptRef('', 'test'),
-      new ScriptRef('', 'test:smoke'),
-      new ScriptRef('', 'build'),
-      new ScriptRef('packages/google-cloud', 'test:emulator'),
-      new ScriptRef('packages/watproto/pds', 'test:emulator'),
-      new ScriptRef('packages/registry', 'test:emulator'),
-      new ScriptRef('packages/cli', 'test:pds-js'),
-      new ScriptRef('packages/zenafx', 'test:gui'),
+    let entryTargets: Array<TaskRef> = [
+      new TaskRef('', 'test'),
+      new TaskRef('', 'test:smoke'),
+      new TaskRef('', 'build'),
+      new TaskRef('packages/google-cloud', 'test:emulator'),
+      new TaskRef('packages/watproto/pds', 'test:emulator'),
+      new TaskRef('packages/registry', 'test:emulator'),
+      new TaskRef('packages/cli', 'test:pds-js'),
+      new TaskRef('packages/zenafx', 'test:gui'),
     ];
 
     let configs = await zebraWs.collect(entryTargets);

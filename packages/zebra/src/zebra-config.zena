@@ -16,8 +16,8 @@ import {
   ConfigError,
   DependencySpec,
   EnvBinding,
-  ScriptConfig,
-  ScriptRef,
+  TaskConfig,
+  TaskRef,
   ZENA_BUILD_RULE_TYPE,
   ZENA_PACKAGE_RULE_TYPE,
   ZENA_TEST_RULE_TYPE,
@@ -89,15 +89,30 @@ export class WorkspaceLinks {
 }
 
 function isZebraTopKey(key: String) {
-  return key == 'scripts' || key == 'filesets' || key == 'locks' ||
+  return key == 'tasks' || key == 'scripts' || key == 'filesets' || key == 'locks' ||
     key == 'workspace' || key == 'concurrencyGroups' || isCommentKey(key);
 }
 
-function isRecognizedStandardScriptKey(key: String) {
+function isRecognizedStandardTaskKey(key: String) {
   return key == 'command' || key == 'files' || key == 'output' ||
     key == 'dependencies' || key == 'cache' || key == 'clean' ||
     key == 'service' || key == 'env' || key == 'locks' ||
     key == 'concurrencyGroup' || isCommentKey(key);
+}
+
+function tasksKeyOf(root: JsonObject): String? {
+  if (root['tasks'] != null) {
+    return 'tasks';
+  }
+  if (root['scripts'] != null) {
+    return 'scripts';
+  }
+  return null;
+}
+
+function tasksObjectOf(root: JsonObject): JsonObject? {
+  let raw = root['tasks'] ?? root['scripts'];
+  return if (raw is JsonObject) raw else null;
 }
 
 function isRecognizedFilesetKey(key: String) {
@@ -216,20 +231,28 @@ function validateBuildSections(path: String, root: JsonObject) {
     );
   }
   parseConcurrencyGroups(path, root);
+  let rawTasks = root['tasks'];
   let rawScripts = root['scripts'];
+  if (rawTasks != null && rawScripts != null) {
+    throw new ConfigError(`${path}: cannot define both "tasks" and "scripts" (use "tasks")`);
+  }
+  if (rawTasks != null && !(rawTasks is JsonObject)) {
+    throw new ConfigError(`${path}: "tasks" must be an object`);
+  }
   if (rawScripts != null && !(rawScripts is JsonObject)) {
     throw new ConfigError(`${path}: "scripts" must be an object`);
   }
+  let tasksKey = tasksKeyOf(root);
+  let tasksObj = tasksObjectOf(root);
   let rawFilesets = root['filesets'];
   if (rawFilesets != null && !(rawFilesets is JsonObject)) {
     throw new ConfigError(`${path}: "filesets" must be an object`);
   }
-  if (rawScripts is JsonObject && rawFilesets is JsonObject) {
-    let scriptsObj = rawScripts;
+  if (tasksObj != null && tasksKey != null && rawFilesets is JsonObject) {
     rawFilesets.forEach((name, value) => {
-      if (!isCommentKey(name) && scriptsObj[name] != null) {
+      if (!isCommentKey(name) && tasksObj[name] != null) {
         throw new ConfigError(
-          `${path}: "${name}" cannot be defined in both "filesets" and "scripts"`,
+          `${path}: "${name}" cannot be defined in both "filesets" and "${tasksKey}"`,
         );
       }
     });
@@ -257,7 +280,7 @@ function validateZebraRoot(path: String, root: JsonObject) {
 
 function validateZenaPackageRoot(path: String, root: JsonObject) {
   if (root['wireit'] != null) {
-    throw new ConfigError(`${path}: unsupported top-level key "wireit" (use "scripts")`);
+    throw new ConfigError(`${path}: unsupported top-level key "wireit" (use "tasks")`);
   }
   if (root['packageLocks'] != null) {
     throw new ConfigError(`${path}: unsupported top-level key "packageLocks" (use "locks")`);
@@ -280,14 +303,14 @@ function resolveDefaultLocks(path: String, root: JsonObject): Array<String> {
  * shorthand or `{files?, dependencies?}` object).
  */
 export function parseZebraFileset(
-  ref: ScriptRef,
+  ref: TaskRef,
   path: String,
   entry: JsonValue,
-): ScriptConfig {
+): TaskConfig {
   let where = refKey(ref);
   if (entry is JsonArray) {
     let files = stringList(entry, `fileset "${where}" in ${path}`);
-    return new ScriptConfig(
+    return new TaskConfig(
       ref,
       true,
       null,
@@ -327,7 +350,7 @@ export function parseZebraFileset(
       deps.push(parseDependency(ref.packageDir, where, rawDeps[i]));
     }
   }
-  return new ScriptConfig(
+  return new TaskConfig(
     ref,
     true,
     null,
@@ -346,21 +369,21 @@ export function parseZebraFileset(
 }
 
 /**
- * Extracts a standard (non-`"type"`) `ScriptConfig` from a parsed `zebra.json`
- * or `zena-package.json` `"scripts"` entry.
+ * Extracts a standard (non-`"type"`) `TaskConfig` from a parsed `zebra.json`
+ * or `zena-package.json` `"tasks"` entry.
  */
-function parseStandardZebraScript(
-  ref: ScriptRef,
+function parseStandardZebraTask(
+  ref: TaskRef,
   path: String,
   entry: JsonValue,
   defaultLocks: Array<String>,
   hasFilesetDep: boolean = false,
-): ScriptConfig {
+) {
   let where = refKey(ref);
 
   if (entry is String) {
     // String shorthand (`"fmt": "zena fmt --check"`): always runs, uncached.
-    return new ScriptConfig(
+    return new TaskConfig(
       ref,
       false,
       entry,
@@ -380,36 +403,36 @@ function parseStandardZebraScript(
 
   if (!(entry is JsonObject)) {
     throw new ConfigError(
-      `script "${where}" in ${path} must be an object or command string`,
+      `task "${where}" in ${path} must be an object or command string`,
     );
   }
 
   entry.forEach((key, value) => {
-    if (isRecognizedStandardScriptKey(key)) {
+    if (isRecognizedStandardTaskKey(key)) {
       return;
     }
     if (key == 'tests') {
       throw new ConfigError(
-        `script "${where}": "tests" requires "type": "${ZENA_TEST_RULE_TYPE}"`,
+        `task "${where}": "tests" requires "type": "${ZENA_TEST_RULE_TYPE}"`,
       );
     }
     if (key == 'debug') {
       throw new ConfigError(
-        `script "${where}": "debug" requires "type": "${ZENA_TEST_RULE_TYPE}" or "${ZENA_BUILD_RULE_TYPE}"`,
+        `task "${where}": "debug" requires "type": "${ZENA_TEST_RULE_TYPE}" or "${ZENA_BUILD_RULE_TYPE}"`,
       );
     }
     if (key == 'entry') {
       throw new ConfigError(
-        `script "${where}": "entry" requires "type": "${ZENA_BUILD_RULE_TYPE}"`,
+        `task "${where}": "entry" requires "type": "${ZENA_BUILD_RULE_TYPE}"`,
       );
     }
     if (key == 'entries') {
       throw new ConfigError(
-        `script "${where}": "entries" requires "type": "${ZENA_BUILD_RULE_TYPE}" or "${ZENA_PACKAGE_RULE_TYPE}"`,
+        `task "${where}": "entries" requires "type": "${ZENA_BUILD_RULE_TYPE}" or "${ZENA_PACKAGE_RULE_TYPE}"`,
       );
     }
     throw new ConfigError(
-      `script "${where}" in ${path} has unsupported key "${key}"`,
+      `task "${where}" in ${path} has unsupported key "${key}"`,
     );
   });
 
@@ -419,7 +442,7 @@ function parseStandardZebraScript(
     if (rawCommand is String) {
       command = rawCommand;
     } else {
-      throw new ConfigError(`script "${where}": command must be a string`);
+      throw new ConfigError(`task "${where}": command must be a string`);
     }
   }
 
@@ -427,7 +450,7 @@ function parseStandardZebraScript(
   let rawDeps = entry['dependencies'];
   if (rawDeps != null) {
     if (!(rawDeps is JsonArray)) {
-      throw new ConfigError(`script "${where}": dependencies must be an array`);
+      throw new ConfigError(`task "${where}": dependencies must be an array`);
     }
     for (var i = 0; i < rawDeps.length; i += 1) {
       deps.push(parseDependency(ref.packageDir, where, rawDeps[i]));
@@ -438,15 +461,15 @@ function parseStandardZebraScript(
 
   let service = parseService(where, entry['service']);
   if (command == null && service != null) {
-    throw new ConfigError(`script "${where}": a service needs a command`);
+    throw new ConfigError(`task "${where}": a service needs a command`);
   }
   if (service != null && entry['output'] != null) {
-    throw new ConfigError(`script "${where}": a service cannot declare output`);
+    throw new ConfigError(`task "${where}": a service cannot declare output`);
   }
 
   let hasExplicitFiles = entry['files'] != null;
   let hasExplicitOutput = entry['output'] != null;
-  let explicitFiles = stringList(entry['files'], `script "${where}": files`);
+  let explicitFiles = stringList(entry['files'], `task "${where}": files`);
   let files = new GrowableArray<String>();
   let seenFiles = new HashSet<String>();
   for (let glob in explicitFiles) {
@@ -454,7 +477,7 @@ function parseStandardZebraScript(
       files.push(glob);
     }
   }
-  let output = stringList(entry['output'], `script "${where}": output`);
+  let output = stringList(entry['output'], `task "${where}": output`);
 
   let trackedByInputs = if (service != null)
     hasExplicitFiles || hasFilesetDep
@@ -469,15 +492,15 @@ function parseStandardZebraScript(
   );
   if (entry['cache'] != null && cacheEnabled && !trackedByInputs) {
     throw new ConfigError(
-      `script "${where}": cache: true or "local" requires "files", "output", or a fileset dependency (use "files": [] if the command reads no files)`,
+      `task "${where}": cache: true or "local" requires "files", "output", or a fileset dependency (use "files": [] if the command reads no files)`,
     );
   }
 
   var locks = defaultLocks;
   let rawLocks = entry['locks'];
   if (rawLocks != null) {
-    locks = stringList(rawLocks, `script "${where}": locks`);
-    validateLockFilenames(`script "${where}"`, 'locks', locks);
+    locks = stringList(rawLocks, `task "${where}": locks`);
+    validateLockFilenames(`task "${where}"`, 'locks', locks);
   }
 
   var concurrencyGroup: String? = null;
@@ -485,7 +508,7 @@ function parseStandardZebraScript(
   if (rawGroup != null) {
     if (!(rawGroup is String) || rawGroup == '') {
       throw new ConfigError(
-        `script "${where}": concurrencyGroup must be a non-empty string`,
+        `task "${where}": concurrencyGroup must be a non-empty string`,
       );
     }
     concurrencyGroup = rawGroup;
@@ -497,7 +520,7 @@ function parseStandardZebraScript(
     trackedByInputs;
   let outputDeclared = if (service != null) false else trackedByInputs;
 
-  return new ScriptConfig(
+  return new TaskConfig(
     ref,
     true,
     command,
@@ -568,8 +591,8 @@ export function synthesizeZenaSourceFileset(
   path: String,
   manifest: JsonObject,
   links: WorkspaceLinks? = null,
-): ScriptConfig {
-  let ref = new ScriptRef(packageDir, 'source');
+): TaskConfig {
+  let ref = new TaskRef(packageDir, 'source');
   let externalPkg = isAbsolute(packageDir);
   let files = new GrowableArray<String>();
   files.push(ZENA_PACKAGE_FILE);
@@ -629,7 +652,7 @@ export function synthesizeZenaSourceFileset(
         if (linkedDir != null) {
           if (seenDepDirs.add(linkedDir)) {
             deps.push(
-              new DependencySpec(new ScriptRef(linkedDir, 'source'), true),
+              new DependencySpec(new TaskRef(linkedDir, 'source'), true),
             );
           }
           return;
@@ -682,13 +705,13 @@ export function synthesizeZenaSourceFileset(
     for (let linkedDir in links.orderedDirs) {
       if (seenDepDirs.add(linkedDir)) {
         deps.push(
-          new DependencySpec(new ScriptRef(linkedDir, 'source'), true),
+          new DependencySpec(new TaskRef(linkedDir, 'source'), true),
         );
       }
     }
   }
 
-  return new ScriptConfig(
+  return new TaskConfig(
     ref,
     true,
     null,
@@ -717,15 +740,15 @@ function packageDefinesScript(pkgJson: JsonObject, script: String): boolean {
 
 /**
  * Synthesizes the default `"test"` step for a `zena-package.json` manifest
- * that declares no explicit `"test"` script: discovers `_test.zena` files
+ * that declares no explicit `"test"` task: discovers `_test.zena` files
  * under `test/` and `tests/` against the package's `"source"` fileset.
  */
-export function synthesizeZenaTestScript(
+export function synthesizeZenaTestTask(
   packageDir: String,
   path: String,
   manifest: JsonObject,
-): ScriptConfig {
-  let ref = new ScriptRef(packageDir, 'test');
+): TaskConfig {
+  let ref = new TaskRef(packageDir, 'test');
   let isRootSource =
     manifest['source'] != null && normalizeSourceDir(path, manifest['source']) == '.';
   let tests = new GrowableArray<String>();
@@ -740,8 +763,8 @@ export function synthesizeZenaTestScript(
   files.push('test/**/*.zena');
   files.push('tests/**/*.zena');
   let deps = new GrowableArray<DependencySpec>();
-  deps.push(new DependencySpec(new ScriptRef(packageDir, 'source'), true));
-  return new ScriptConfig(
+  deps.push(new DependencySpec(new TaskRef(packageDir, 'source'), true));
+  return new TaskConfig(
     ref,
     true,
     null,
@@ -892,10 +915,10 @@ export class ZebraWorkspace {
     }
 
     // Consult `package.json` only when there is no `zebra.json` AND
-    // `zena-package.json` (if present) has not declared its own `"scripts"`.
+    // `zena-package.json` (if present) has not declared its own `"tasks"`.
     var fallbackPkgJson: JsonObject? = null;
     let needsFallback = zebraContent == null &&
-      (zenaJson == null || zenaJson['scripts'] == null);
+      (zenaJson == null || tasksKeyOf(zenaJson) == null);
     if (needsFallback) {
       let pkgPath = joinWorkspace(packageDir, 'package.json');
       let pkgContent = await readFile(pkgPath);
@@ -922,56 +945,56 @@ export class ZebraWorkspace {
     return loaded;
   }
 
-  async #targetIsFileset(ref: ScriptRef): Future<boolean> {
-    if (isCommentKey(ref.script)) {
+  async #targetIsFileset(ref: TaskRef): Future<boolean> {
+    if (isCommentKey(ref.task)) {
       return false;
     }
     let loaded = await this.#loadPackage(ref.packageDir);
     let nativeJson = loaded.nativeJson;
     if (nativeJson != null) {
       let filesets = nativeJson['filesets'];
-      if (filesets is JsonObject && filesets[ref.script] != null) {
+      if (filesets is JsonObject && filesets[ref.task] != null) {
         return true;
       }
-      let scripts = nativeJson['scripts'];
-      if (scripts is JsonObject && scripts[ref.script] != null) {
+      let tasks = tasksObjectOf(nativeJson);
+      if (tasks != null && tasks[ref.task] != null) {
         return false;
       }
     }
     let zenaJson = loaded.zenaJson;
-    if (zenaJson != null && !isCommentKey(ref.script)) {
+    if (zenaJson != null && !isCommentKey(ref.task)) {
       let zenaFilesets = zenaJson['filesets'];
-      if (zenaFilesets is JsonObject && zenaFilesets[ref.script] != null) {
+      if (zenaFilesets is JsonObject && zenaFilesets[ref.task] != null) {
         return true;
       }
-      if (ref.script == 'source') {
+      if (ref.task == 'source') {
         return true;
       }
     }
     return false;
   }
 
-  async scriptConfig(ref: ScriptRef): Future<ScriptConfig> {
+  async taskConfig(ref: TaskRef): Future<TaskConfig> {
     let loaded = await this.#loadPackage(ref.packageDir);
     let nativeJson = loaded.nativeJson;
     let nativePath = loaded.nativePath ?? ZEBRA_CONFIG_FILE;
 
-    if (nativeJson != null && !isCommentKey(ref.script)) {
+    if (nativeJson != null && !isCommentKey(ref.task)) {
       let filesets = nativeJson['filesets'];
       if (filesets is JsonObject) {
-        let fsEntry = filesets[ref.script];
+        let fsEntry = filesets[ref.task];
         if (fsEntry != null) {
           return parseZebraFileset(ref, nativePath, fsEntry);
         }
       }
-      let scripts = nativeJson['scripts'];
-      if (scripts is JsonObject) {
-        let scriptEntry = scripts[ref.script];
-        if (scriptEntry != null) {
+      let tasks = tasksObjectOf(nativeJson);
+      if (tasks != null) {
+        let taskEntry = tasks[ref.task];
+        if (taskEntry != null) {
           let defaultLocks = resolveDefaultLocks(nativePath, nativeJson);
           var hasFilesetDep = false;
-          if (scriptEntry is JsonObject) {
-            let rawDeps = scriptEntry['dependencies'];
+          if (taskEntry is JsonObject) {
+            let rawDeps = taskEntry['dependencies'];
             if (rawDeps is JsonArray) {
               let where = refKey(ref);
               for (var i = 0; i < rawDeps.length; i += 1) {
@@ -983,16 +1006,16 @@ export class ZebraWorkspace {
               }
             }
           }
-          if (scriptEntry is JsonObject && scriptEntry['type'] != null) {
+          if (taskEntry is JsonObject && taskEntry['type'] != null) {
             let where = refKey(ref);
-            let rawType = scriptEntry['type'];
+            let rawType = taskEntry['type'];
             if (!(rawType is String)) {
-              throw new ConfigError(`script "${where}": type must be a string`);
+              throw new ConfigError(`task "${where}": type must be a string`);
             }
             let resolver = this.#rules.get(rawType);
             if (resolver == null) {
               throw new ConfigError(
-                `script "${where}": unsupported script type "${rawType}" (expected one of: ${formatRuleTypes(this.#rules)})`,
+                `task "${where}": unsupported task type "${rawType}" (expected one of: ${formatRuleTypes(this.#rules)})`,
               );
             }
             let ctx = new RuleResolveContext(
@@ -1005,30 +1028,30 @@ export class ZebraWorkspace {
               loaded.zenaJson,
               this.#readFile,
             );
-            return await resolver.resolve(scriptEntry, ctx);
+            return await resolver.resolve(taskEntry, ctx);
           }
-          return parseStandardZebraScript(
+          return parseStandardZebraTask(
             ref,
             nativePath,
-            scriptEntry,
+            taskEntry,
             defaultLocks,
             hasFilesetDep,
           );
         }
         // Macro expansion for `"type": "zena:package"` targets: `<name>:check`
         // and `<name>:test` (when `"tests"` is declared) expand automatically
-        // unless overridden by an explicit script entry of the same name.
+        // unless overridden by an explicit task entry of the same name.
         var derivedBase: String? = null;
         var derivedAction = '';
-        if (ref.script.endsWith(':check') && ref.script.length > 6) {
-          derivedBase = ref.script.sliceBytes(0, ref.script.length - 6);
+        if (ref.task.endsWith(':check') && ref.task.length > 6) {
+          derivedBase = ref.task.sliceBytes(0, ref.task.length - 6);
           derivedAction = 'check';
-        } else if (ref.script.endsWith(':test') && ref.script.length > 5) {
-          derivedBase = ref.script.sliceBytes(0, ref.script.length - 5);
+        } else if (ref.task.endsWith(':test') && ref.task.length > 5) {
+          derivedBase = ref.task.sliceBytes(0, ref.task.length - 5);
           derivedAction = 'test';
         }
         if (derivedBase != null) {
-          let baseEntry = scripts[derivedBase];
+          let baseEntry = tasks[derivedBase];
           if (baseEntry is JsonObject && baseEntry['type'] == ZENA_PACKAGE_RULE_TYPE) {
             let pkgResolver = this.#rules.get(ZENA_PACKAGE_RULE_TYPE);
             if (pkgResolver is ZenaPackageRuleResolver) {
@@ -1054,45 +1077,45 @@ export class ZebraWorkspace {
     }
 
     let zenaJson = loaded.zenaJson;
-    if (zenaJson != null && !isCommentKey(ref.script)) {
+    if (zenaJson != null && !isCommentKey(ref.task)) {
       let zenaPath = loaded.zenaPath ?? ZENA_PACKAGE_FILE;
       let zenaFilesets = zenaJson['filesets'];
       if (zenaFilesets is JsonObject) {
-        let fsEntry = zenaFilesets[ref.script];
+        let fsEntry = zenaFilesets[ref.task];
         if (fsEntry != null) {
           return parseZebraFileset(ref, zenaPath, fsEntry);
         }
       }
-      if (ref.script == 'source') {
+      if (ref.task == 'source') {
         let links = await this.#loadLinks();
         return synthesizeZenaSourceFileset(ref.packageDir, zenaPath, zenaJson, links);
       }
     }
 
     let canSynthesizeTest =
-      ref.script == 'test' &&
+      ref.task == 'test' &&
       zenaJson != null &&
       loaded.zenaPath != null &&
       loaded.nativePath == loaded.zenaPath;
 
     let fallback = loaded.fallbackPkgJson;
-    if (fallback != null && (!canSynthesizeTest || packageDefinesScript(fallback, ref.script))) {
+    if (fallback != null && (!canSynthesizeTest || packageDefinesScript(fallback, ref.task))) {
       return parseWireitScriptFromPackage(ref, fallback);
     }
 
     if (canSynthesizeTest && zenaJson != null) {
       let zenaPath = loaded.zenaPath ?? ZENA_PACKAGE_FILE;
-      return synthesizeZenaTestScript(ref.packageDir, zenaPath, zenaJson);
+      return synthesizeZenaTestTask(ref.packageDir, zenaPath, zenaJson);
     }
 
-    throw new ConfigError(`no script or fileset "${ref.script}" in ${nativePath}`);
+    throw new ConfigError(`no task or fileset "${ref.task}" in ${nativePath}`);
   }
 
   /** The transitive dependency closure, in discovery (BFS) order. */
-  async collect(entries: Array<ScriptRef>): Future<Array<ScriptConfig>> {
+  async collect(entries: Array<TaskRef>): Future<Array<TaskConfig>> {
     let seen = new HashSet<String>();
-    let queue = new GrowableArray<ScriptRef>();
-    let out = new GrowableArray<ScriptConfig>();
+    let queue = new GrowableArray<TaskRef>();
+    let out = new GrowableArray<TaskConfig>();
     for (let entry in entries) {
       queue.push(entry);
     }
@@ -1103,7 +1126,7 @@ export class ZebraWorkspace {
       if (!seen.add(refKey(ref))) {
         continue;
       }
-      let config = await this.scriptConfig(ref);
+      let config = await this.taskConfig(ref);
       out.push(config);
       for (let dep in config.dependencies) {
         queue.push(dep.ref);
@@ -1115,9 +1138,9 @@ export class ZebraWorkspace {
 
 class MigratedZebraSections {
   locks: JsonArray?;
-  scripts: JsonObject;
+  tasks: JsonObject;
 
-  new(this.locks, this.scripts);
+  new(this.locks, this.tasks);
 }
 
 function buildMigratedZebraSections(
@@ -1159,7 +1182,7 @@ function buildMigratedZebraSections(
   // Validate all scripts up front so malformed Wireit stanzas fail cleanly.
   var usesDefaultPackageLock = false;
   for (let name in orderedNames) {
-    parseWireitScriptFromPackage(new ScriptRef(packageDir, name), pkg);
+    parseWireitScriptFromPackage(new TaskRef(packageDir, name), pkg);
     let w = wireit[name];
     if (w is JsonObject && w['packageLocks'] == null && w['command'] != null) {
       usesDefaultPackageLock = true;
@@ -1174,7 +1197,7 @@ function buildMigratedZebraSections(
     locks = arr;
   }
 
-  let outScripts = new JsonObject();
+  let outTasks = new JsonObject();
   for (let name in orderedNames) {
     let w = wireit[name];
     if (w is JsonObject) {
@@ -1222,17 +1245,34 @@ function buildMigratedZebraSections(
       }
       let rawDeps = w['dependencies'];
       if (rawDeps is JsonArray && rawDeps.length > 0) {
-        stanza['dependencies'] = rawDeps;
+        let migratedDeps = new JsonArray();
+        for (var i = 0; i < rawDeps.length; i += 1) {
+          let dep = rawDeps[i];
+          if (dep is JsonObject) {
+            let migratedDep = new JsonObject();
+            dep.forEach((k, v) => {
+              if (k == 'script') {
+                migratedDep['task'] = v;
+              } else {
+                migratedDep[k] = v;
+              }
+            });
+            migratedDeps.push(migratedDep);
+          } else {
+            migratedDeps.push(dep);
+          }
+        }
+        stanza['dependencies'] = migratedDeps;
       }
-      outScripts[name] = stanza;
+      outTasks[name] = stanza;
     } else if (rawScripts is JsonObject) {
       let bare = rawScripts[name];
       if (bare is String) {
-        outScripts[name] = bare;
+        outTasks[name] = bare;
       }
     }
   }
-  return new MigratedZebraSections(locks, outScripts);
+  return new MigratedZebraSections(locks, outTasks);
 }
 
 /**
@@ -1252,17 +1292,17 @@ export function convertPackageJsonToZebraJson(
     return null;
   }
   let locks = sections.locks;
-  let outScripts = sections.scripts;
+  let outTasks = sections.tasks;
   let out = new JsonObject();
   if (locks != null) {
     out['locks'] = locks;
   }
-  out['scripts'] = outScripts;
+  out['tasks'] = outTasks;
   return stringify(out, '  ');
 }
 
 /**
- * Merges migrated Wireit `"scripts"` (and `"locks"` when needed) into an
+ * Merges migrated Wireit `"tasks"` (and `"locks"` when needed) into an
  * existing `zena-package.json`, preserving existing manifest keys in place.
  */
 export function mergeWireitIntoZenaPackageJson(
@@ -1281,13 +1321,13 @@ export function mergeWireitIntoZenaPackageJson(
     return null;
   }
   let locks = sections.locks;
-  let outScripts = sections.scripts;
+  let outTasks = sections.tasks;
   let merged = new JsonObject();
   zenaRoot.forEach((key, value) => {
     if (key == 'locks' && locks != null) {
       merged['locks'] = locks;
-    } else if (key == 'scripts') {
-      merged['scripts'] = outScripts;
+    } else if (key == 'tasks' || key == 'scripts') {
+      merged['tasks'] = outTasks;
     } else {
       merged[key] = value;
     }
@@ -1295,8 +1335,8 @@ export function mergeWireitIntoZenaPackageJson(
   if (locks != null && !merged.has('locks')) {
     merged['locks'] = locks;
   }
-  if (!merged.has('scripts')) {
-    merged['scripts'] = outScripts;
+  if (!merged.has('tasks')) {
+    merged['tasks'] = outTasks;
   }
   return stringify(merged, '  ');
 }
@@ -1391,7 +1431,7 @@ function collectWireitPackageDirs(
     if (!(rawDeps is JsonArray)) {
       return;
     }
-    let where = refKey(new ScriptRef(packageDir, scriptName));
+    let where = refKey(new TaskRef(packageDir, scriptName));
     for (var i = 0; i < rawDeps.length; i += 1) {
       let spec = parseDependency(packageDir, where, rawDeps[i]);
       if (seen.add(spec.ref.packageDir)) {
@@ -1479,7 +1519,7 @@ async function discoverCandidateDirs(
  * `zena-package.json` (when a Zena manifest already exists in that
  * directory) or standalone `zebra.json`.
  *
- * Existing `zebra.json` files or `zena-package.json` `"scripts"` sections
+ * Existing `zebra.json` files or `zena-package.json` `"tasks"` sections
  * are left untouched unless `force` is true; when `dryRun` is true, no
  * files are written to disk.
  */
@@ -1529,7 +1569,7 @@ export async function migrateWorkspaceToZebra(
       if (merged == null) {
         continue;
       }
-      if (!force && zenaObj['scripts'] != null) {
+      if (!force && tasksKeyOf(zenaObj) != null) {
         skipped.push(zenaRel);
         continue;
       }

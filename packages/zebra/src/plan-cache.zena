@@ -6,11 +6,11 @@
  * reachable packages and parses each package's `zebra.json`,
  * `zena-package.json`, or `package.json`. `loadOrCollectConfigs` records
  * every probed config path (both existing files with `(modified, size, sha256)`
- * and probed-absent config paths) alongside the resolved `Array<ScriptConfig>`
+ * and probed-absent config paths) alongside the resolved `Array<TaskConfig>`
  * in a compact length-prefixed snapshot file.
  *
  * On warm runs where no probed config path changed, `zebra` verifies those
- * `stat` stamps and deserializes the `ScriptConfig` closure directly
+ * `stat` stamps and deserializes the `TaskConfig` closure directly
  * without opening or JSON-parsing any package configuration files.
  */
 
@@ -37,8 +37,8 @@ import {
   EnvExternal,
   EnvLiteral,
   RuleConfig,
-  ScriptConfig,
-  ScriptRef,
+  TaskConfig,
+  TaskRef,
   ServiceConfig,
   ZenaBuildEntry,
   ZenaBuildRule,
@@ -127,7 +127,7 @@ function writeStrList(sb: StringBuilder, items: Array<String>) {
 /** Serializes `probes` and `configs` into the length-prefixed snapshot format. */
 export function planSnapshotToText(
   probes: Array<ConfigProbe>,
-  configs: Array<ScriptConfig>,
+  configs: Array<TaskConfig>,
 ): String {
   let sb = new StringBuilder(256);
   sb.append(PLAN_SNAPSHOT_HEADER);
@@ -144,7 +144,7 @@ export function planSnapshotToText(
   writeI32(sb, configs.length);
   for (let config in configs) {
     writeStr(sb, config.ref.packageDir);
-    writeStr(sb, config.ref.script);
+    writeStr(sb, config.ref.task);
     writeBool(sb, config.isWireit);
     writeBool(sb, config.cacheEnabled);
     writeBool(sb, config.remoteCacheEnabled);
@@ -157,7 +157,7 @@ export function planSnapshotToText(
     writeI32(sb, config.dependencies.length);
     for (let dep in config.dependencies) {
       writeStr(sb, dep.ref.packageDir);
-      writeStr(sb, dep.ref.script);
+      writeStr(sb, dep.ref.task);
       writeBool(sb, dep.cascade);
     }
     writeStr(sb, config.clean);
@@ -359,10 +359,10 @@ class PlanReader {
   }
 }
 
-/** Deserialized plan snapshot containing probed config paths and resolved scripts. */
+/** Deserialized plan snapshot containing probed config paths and resolved tasks. */
 export class PlanSnapshot {
   probes: Array<ConfigProbe>;
-  configs: Array<ScriptConfig>;
+  configs: Array<TaskConfig>;
 
   new(this.probes, this.configs);
 }
@@ -395,10 +395,10 @@ export function planSnapshotFromText(text: String): PlanSnapshot {
   if (configCount < 0) {
     throw new PlanDecodeError('negative config count');
   }
-  let configs = new GrowableArray<ScriptConfig>();
+  let configs = new GrowableArray<TaskConfig>();
   for (var i = 0; i < configCount; i += 1) {
     let pkgDir = reader.readStr();
-    let script = reader.readStr();
+    let task = reader.readStr();
     let isWireit = reader.readBool();
     let cacheEnabled = reader.readBool();
     let remoteCacheEnabled = reader.readBool();
@@ -415,9 +415,9 @@ export function planSnapshotFromText(text: String): PlanSnapshot {
     let deps = new GrowableArray<DependencySpec>();
     for (var d = 0; d < depCount; d += 1) {
       let depDir = reader.readStr();
-      let depScript = reader.readStr();
+      let depTask = reader.readStr();
       let cascade = reader.readBool();
-      deps.push(new DependencySpec(new ScriptRef(depDir, depScript), cascade));
+      deps.push(new DependencySpec(new TaskRef(depDir, depTask), cascade));
     }
     let clean = reader.readStr();
     let hasService = reader.readBool();
@@ -491,8 +491,8 @@ export function planSnapshotFromText(text: String): PlanSnapshot {
     } else {
       throw new PlanDecodeError(`unknown rule kind "${ruleTag}"`);
     };
-    configs.push(new ScriptConfig(
-      new ScriptRef(pkgDir, script),
+    configs.push(new TaskConfig(
+      new TaskRef(pkgDir, task),
       isWireit,
       command,
       files,
@@ -518,7 +518,7 @@ export function planSnapshotFromText(text: String): PlanSnapshot {
 }
 
 /** Path of `entry`'s plan snapshot under `<root>/.zebra/plans/`. */
-export function planSnapshotPath(root: String, entry: ScriptRef): String {
+export function planSnapshotPath(root: String, entry: TaskRef): String {
   let keyHash = sha256HexOfString(`zebra-plan-v5:${refKey(entry)}`);
   return withRoot(root, `.zebra/plans/${keyHash}.plan`);
 }
@@ -583,16 +583,16 @@ async function probesAreFresh(
 }
 
 /**
- * Loads `entry`'s transitive `ScriptConfig` closure from `.zebra/plans/` when
+ * Loads `entry`'s transitive `TaskConfig` closure from `.zebra/plans/` when
  * every probed config path still matches on disk, or resolves it fresh via
  * `ZebraWorkspace` and atomically updates the cached plan snapshot.
  */
 export async function loadOrCollectConfigs(
   root: String,
-  entry: ScriptRef,
+  entry: TaskRef,
   configPathsOut: GrowableArray<String>? = null,
   statsOut: PlanLoadStats? = null,
-): Future<Array<ScriptConfig>> {
+): Future<Array<TaskConfig>> {
   let snapshotPath = planSnapshotPath(root, entry);
   if (await isFile(snapshotPath)) {
     var planModified = 0 as i64;

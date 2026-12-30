@@ -198,7 +198,7 @@ cache is in the CLI module (`compile.zena`):
 `zena run main.zena` compiles through the cache and then runs the
 module with `zena:wasm`, with stdio connected to the terminal. A `.wasm`
 or `.wat` argument is run directly. Any other argument (`zena run test`,
-`zena run ./packages/zebra:test`) runs that script target with zebra.
+`zena run ./packages/zebra:test`) runs that task target with zebra.
 
 ### `zena test`
 
@@ -206,8 +206,8 @@ With no paths or file-discovery filters (`--filter`, `--exclude`), `zena test`
 runs the current package's `test` target with zebra (`zebra.json`,
 `zena-package.json`, or `package.json`), accepting the same target flags as
 `zena build` (`-j`, `-w`, `--force`, `--no-cache`, `-v`, and `-- <args...>`).
-Scripts with `"type": "zena:test"` (and `zena-package.json` packages that omit
-a `test` script) run in-process through `CliTestStepRunner`, sharing one worker
+Tasks with `"type": "zena:test"` (and `zena-package.json` packages that omit
+a `test` task) run in-process through `CliTestStepRunner`, sharing one worker
 pool across concurrent package test steps and starting fresh cached test
 modules directly with `zena:wasm`.
 

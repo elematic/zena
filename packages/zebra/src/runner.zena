@@ -41,7 +41,7 @@ import {
   TestStepRequest,
   TestStepRunner,
   lockfileCandidates,
-  planScripts,
+  planTasks,
 } from './builder.zena';
 import {Colors} from 'terminal/colors';
 import {
@@ -68,8 +68,8 @@ import {stateFromJson, stateToJson} from './state-json.zena';
 import {
   ConfigError,
   RuleConfig,
-  ScriptConfig,
-  ScriptRef,
+  TaskConfig,
+  TaskRef,
   ZenaBuildEntry,
   ZenaBuildRule,
   ZenaPackageRule,
@@ -106,7 +106,7 @@ function packageStatePath(root: String, stateDir: String) {
  *
  * A file that cannot be read is what an interrupted write leaves, from
  * a Zebra that wrote the file in place. Without its records the
- * package's scripts are restored from the cache or run again, so the
+ * package's tasks are restored from the cache or run again, so the
  * run goes on and `warn` is told which file it was.
  */
 async function readPackageState(root: String, stateDir: String, warn: (message: String) => void) {
@@ -140,7 +140,7 @@ async function loadState(
 /**
  * Writes each package's records back, merged over what its state file
  * already holds — a run of one target must not drop a package's
- * records for scripts outside the run's closure.
+ * records for tasks outside the run's closure.
  *
  * Each file is written beside itself and renamed into place, so a write
  * that fails part way leaves the file as it was.
@@ -393,7 +393,7 @@ export class BuildOutcome {
 }
 
 /**
- * Default max concurrent script executions: ZEBRA_PARALLEL, WIREIT_PARALLEL,
+ * Default max concurrent task executions: ZEBRA_PARALLEL, WIREIT_PARALLEL,
  * ZENA_AVAILABLE_PARALLELISM, or 8.
  */
 export function defaultParallelism(
@@ -557,9 +557,9 @@ export enum TargetAction {
 
 /** Options for `buildTarget`. Every field is optional. */
 export type BuildOptions = {
-  /** Maximum concurrent script executions (`<= 0` uses `defaultParallelism()`). */
+  /** Maximum concurrent task executions (`<= 0` uses `defaultParallelism()`). */
   parallelism?: i32,
-  /** Bypass freshness and cached outputs to rerun every reachable script. */
+  /** Bypass freshness and cached outputs to rerun every reachable task. */
   force?: boolean,
   /** Read and write outputs through the local `.zebra/` disk cache (`true` if absent). */
   useCache?: boolean,
@@ -587,7 +587,7 @@ export type BuildOptions = {
 
 /** Options for `watchTarget`. Every field is optional. */
 export type WatchOptions = {
-  /** Maximum concurrent script executions (`<= 0` uses `defaultParallelism()`). */
+  /** Maximum concurrent task executions (`<= 0` uses `defaultParallelism()`). */
   parallelism?: i32,
   /** Bypass freshness and cached outputs on each rebuild. */
   force?: boolean,
@@ -632,7 +632,7 @@ type RunTargetOptions = {
   servicePool: ServicePool?,
   allowForegroundService: boolean,
   configPathsOut: GrowableArray<String>?,
-  configsOut: GrowableArray<ScriptConfig>?,
+  configsOut: GrowableArray<TaskConfig>?,
   planStatsOut: PlanLoadStats?,
   extraArgs: Array<String>?,
   testRunner: TestStepRunner?,
@@ -643,7 +643,7 @@ type RunTargetOptions = {
 
 function validateEntryAction(
   entryKey: String,
-  configs: Array<ScriptConfig>,
+  configs: Array<TaskConfig>,
   action: TargetAction,
 ) {
   if (action == TargetAction.Any) {
@@ -689,7 +689,7 @@ function validateEntryAction(
 
 async function runTargetOnce(
   root: String,
-  entry: ScriptRef,
+  entry: TaskRef,
   options: RunTargetOptions,
 ) {
   let {
@@ -733,14 +733,14 @@ async function runTargetOnce(
   var configs = loadedConfigs;
   if (hasExtraArgs) {
     let cliExtra = extraArgs as Array<String>;
-    let rewritten = new GrowableArray<ScriptConfig>();
+    let rewritten = new GrowableArray<TaskConfig>();
     for (let config in loadedConfigs) {
       if (refKey(config.ref) == entryKey) {
         let baseCommand = config.command;
         let baseRule = config.rule;
         if (config.isFileset || (baseCommand == null && !(baseRule is ZenaTestRule))) {
           throw new ConfigError(
-            `script "${entryKey}" cannot accept extra arguments after --`,
+            `task "${entryKey}" cannot accept extra arguments after --`,
           );
         }
         let rewrittenRule: RuleConfig? = if (baseRule is ZenaTestRule)
@@ -748,7 +748,7 @@ async function runTargetOnce(
         else
           baseRule;
         rewritten.push(
-          new ScriptConfig(
+          new TaskConfig(
             config.ref,
             config.isWireit,
             if (baseCommand != null) appendShellArgs(baseCommand, cliExtra) else null,
@@ -788,7 +788,7 @@ async function runTargetOnce(
     null;
   let hasher = hasherOut ?? new FileHasher(root);
   await hasher.load();
-  let plan = planScripts(
+  let plan = planTasks(
     root,
     configs,
     i64ToString(monotonic() as i64),
@@ -1014,13 +1014,13 @@ async function writeTimings(
 }
 
 /**
- * One full build of a script and its transitive dependencies: load
+ * One full build of a task and its transitive dependencies: load
  * config and prior state, snapshot inputs, run the engine with the
  * local disk cache, persist the new state and hash memo.
  */
 export async function buildTarget(
   root: String,
-  entry: ScriptRef,
+  entry: TaskRef,
   options: BuildOptions = {},
 ): Future<BuildOutcome> {
   let {parallelism = 0, force = false, useCache = true, action = TargetAction.Any} = options;
@@ -1147,7 +1147,7 @@ export function reportMigration(
 async function snapshotWatchFiles(
   root: String,
   configPaths: Array<String>,
-  configs: Array<ScriptConfig>,
+  configs: Array<TaskConfig>,
 ): Future<HashMap<String, String>> {
   let hasher = new FileHasher(root);
   await hasher.load();
@@ -1212,7 +1212,7 @@ function snapshotsEqual(
  */
 export async function watchTarget(
   root: String,
-  entry: ScriptRef,
+  entry: TaskRef,
   options: WatchOptions = {},
 ): Future<BuildOutcome> {
   let {
@@ -1262,7 +1262,7 @@ export async function watchTarget(
   try {
     while (true) {
       let configPaths = new GrowableArray<String>();
-      let configs = new GrowableArray<ScriptConfig>();
+      let configs = new GrowableArray<TaskConfig>();
       let outcome = await runTargetOnce(root, entry, {
         parallelism,
         force,

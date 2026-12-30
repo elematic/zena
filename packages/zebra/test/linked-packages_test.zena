@@ -9,7 +9,7 @@ import {stateDirOf} from 'zebra/disk-cache';
 import {ensureDir, ensureParentDir, removeTreeIfExists} from 'zebra/fs-util';
 import {expandGlobs} from 'zebra/fs-walk';
 import {buildTarget} from 'zebra/runner';
-import {ScriptRef, refKey} from 'zebra/wireit-config';
+import {TaskRef, refKey} from 'zebra/wireit-config';
 import {ZebraWorkspace} from 'zebra/zebra-config';
 
 async function writeFixture(path: String, content: String): Future<void> {
@@ -67,7 +67,7 @@ export let tests = suite('zebra/linked-packages', () => {
       return null;
     }, null, '/consumer');
 
-    let configs = await ws.collect([new ScriptRef('packages/app', 'source')]);
+    let configs = await ws.collect([new TaskRef('packages/app', 'source')]);
     let keys = new GrowableArray<String>();
     for (let cfg in configs) {
       keys.push(refKey(cfg.ref));
@@ -115,7 +115,7 @@ export let tests = suite('zebra/linked-packages', () => {
         `${consumer}/zena-package.json`,
         `{
           "name": "consumer",
-          "scripts": {
+          "tasks": {
             "build": {
               "command": "cat ../external/packages/ui/src/lib.zena > out.txt",
               "output": ["out.txt"],
@@ -143,14 +143,14 @@ export let tests = suite('zebra/linked-packages', () => {
       equal(extFiles[1], `${external}/packages/wit-pkg/wit/api.wit`);
 
       // Build 1: executes.
-      let run1 = await buildTarget(consumer, new ScriptRef('', 'build'), {useCache: true});
+      let run1 = await buildTarget(consumer, new TaskRef('', 'build'), {useCache: true});
       isTrue(run1.result.allSucceeded);
       isTrue(sourceOf(run1.result, ':build') == StepSource.Ran);
       // External repo must not have any .zebra state written inside it.
       isFalse(await isFile(`${external}/packages/ui/.zebra/state.json`));
 
       // Build 2: fresh (no edits).
-      let run2 = await buildTarget(consumer, new ScriptRef('', 'build'), {useCache: true});
+      let run2 = await buildTarget(consumer, new TaskRef('', 'build'), {useCache: true});
       isTrue(run2.result.allSucceeded);
       isTrue(sourceOf(run2.result, ':build') == StepSource.Fresh);
 
@@ -159,7 +159,7 @@ export let tests = suite('zebra/linked-packages', () => {
         `${external}/packages/ui/src/lib.zena`,
         'export function greeting(): String { return "v2"; }\n',
       );
-      let run3 = await buildTarget(consumer, new ScriptRef('', 'build'), {useCache: true});
+      let run3 = await buildTarget(consumer, new TaskRef('', 'build'), {useCache: true});
       isTrue(run3.result.allSucceeded);
       isTrue(sourceOf(run3.result, ':build') == StepSource.Ran);
 
@@ -168,7 +168,7 @@ export let tests = suite('zebra/linked-packages', () => {
         `${external}/packages/wit-pkg/wit/api.wit`,
         'package ext:api@0.1.0;\n// updated\n',
       );
-      let run4 = await buildTarget(consumer, new ScriptRef('', 'build'), {useCache: true});
+      let run4 = await buildTarget(consumer, new TaskRef('', 'build'), {useCache: true});
       isTrue(run4.result.allSucceeded);
       isTrue(sourceOf(run4.result, ':build') == StepSource.Ran);
     } finally {

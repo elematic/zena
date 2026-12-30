@@ -31,7 +31,7 @@ import {
   watchTarget as runWatchTarget,
 } from 'zebra/runner';
 import {BuildTimings, StepResult, StepTiming} from 'zebra/timings';
-import {ScriptRef} from 'zebra/wireit-config';
+import {TaskRef} from 'zebra/wireit-config';
 
 /**
  * End-to-end build of a two-package fixture workspace created under
@@ -100,7 +100,7 @@ class FakeBuildRunner implements BuildStepRunner {
 
 async function buildTarget(
   root: String,
-  entry: ScriptRef,
+  entry: TaskRef,
   options: BuildOptions = {},
 ): Future<BuildOutcome> {
   let {parallelism = 0, force = false, useCache = true} = options;
@@ -137,7 +137,7 @@ async function buildTarget(
 
 async function watchTarget(
   root: String,
-  entry: ScriptRef,
+  entry: TaskRef,
   options: WatchOptions = {},
 ): Future<BuildOutcome> {
   let {
@@ -231,7 +231,7 @@ export let tests = suite('zebra end to end', () => {
   test('build, rebuild fresh, incremental change, cache restore', async () => {
     let root = '/tmp/zebra-e2e-' + i64ToString(monotonic() as i64);
     await mkFixture(root);
-    let entry = new ScriptRef('', 'build');
+    let entry = new TaskRef('', 'build');
 
     // First build runs everything.
     let first = await buildTarget(root, entry);
@@ -275,7 +275,7 @@ export let tests = suite('zebra end to end', () => {
   test('ZEBRA_TIMINGS names a file the build writes its timings to', async () => {
     let root = '/tmp/zebra-timings-' + i64ToString(monotonic() as i64);
     await mkFixture(root);
-    let entry = new ScriptRef('', 'build');
+    let entry = new TaskRef('', 'build');
     let lookupEnv = (name: String): String? =>
       if (name == 'ZEBRA_TIMINGS') 'reports/timings.json' else localEnv(name);
     let file = withRoot(root, 'reports/timings.json');
@@ -327,7 +327,7 @@ export let tests = suite('zebra end to end', () => {
   test('a state file cut short is reported and its scripts come from the cache', async () => {
     let root = '/tmp/zebra-e2e-state-' + i64ToString(monotonic() as i64);
     await mkFixture(root);
-    let entry = new ScriptRef('', 'build');
+    let entry = new TaskRef('', 'build');
     let first = await buildTarget(root, entry);
     isTrue(first.result.allSucceeded);
 
@@ -391,7 +391,7 @@ export let tests = suite('zebra end to end', () => {
         "build": {"command": "true", "files": [], "output": []}
       }
     }`);
-    let entry = new ScriptRef('', 'all');
+    let entry = new TaskRef('', 'all');
 
     let first = await buildTarget(root, entry);
     isTrue(first.result.allSucceeded);
@@ -425,7 +425,7 @@ export let tests = suite('zebra end to end', () => {
         }
       }
     }`);
-    let entry = new ScriptRef('', 'both');
+    let entry = new TaskRef('', 'both');
 
     let parallel = await buildTarget(root, entry, {parallelism: 2});
     isTrue(parallel.result.allSucceeded, 'a and b should overlap under -j 2');
@@ -488,7 +488,7 @@ export let tests = suite('zebra end to end', () => {
         }
       }
     }`);
-    let entry = new ScriptRef('', 'all');
+    let entry = new TaskRef('', 'all');
 
     let first = await buildTarget(root, entry, {parallelism: 2});
     isTrue(first.result.allSucceeded, 'first build with shared service succeeds');
@@ -543,7 +543,7 @@ export let tests = suite('zebra end to end', () => {
         }
       }
     }`);
-    let eofRun = await buildTarget(earlyEofRoot, new ScriptRef('', 'all'));
+    let eofRun = await buildTarget(earlyEofRoot, new TaskRef('', 'all'));
     isFalse(eofRun.result.allSucceeded);
     isTrue(eofRun.result.outcomeOf(new StepKey(':svc')) is Failed);
     isTrue(eofRun.result.outcomeOf(new StepKey(':app')) is Failed);
@@ -568,7 +568,7 @@ export let tests = suite('zebra end to end', () => {
         }
       }
     }`);
-    let crashRun = await buildTarget(crashRoot, new ScriptRef('', 'app'));
+    let crashRun = await buildTarget(crashRoot, new TaskRef('', 'app'));
     isFalse(crashRun.result.allSucceeded);
     isTrue(crashRun.result.outcomeOf(new StepKey(':svc')) is Failed);
   });
@@ -599,20 +599,20 @@ export let tests = suite('zebra end to end', () => {
       }
     }`);
 
-    let first = await buildTarget(root, new ScriptRef('', 'serve'));
+    let first = await buildTarget(root, new TaskRef('', 'serve'));
     isTrue(first.result.allSucceeded);
     isTrue(sourceOf(first.result, ':prep') == StepSource.Ran);
     isTrue(sourceOf(first.result, ':serve') == StepSource.Ran);
 
     // Invoking the top-level service again leaves prep fresh, but runs serve again.
-    let second = await buildTarget(root, new ScriptRef('', 'serve'));
+    let second = await buildTarget(root, new TaskRef('', 'serve'));
     isTrue(second.result.allSucceeded);
     isTrue(sourceOf(second.result, ':prep') == StepSource.Fresh);
     isTrue(sourceOf(second.result, ':serve') == StepSource.Ran);
     equal(await readFile(withRoot(root, 'served.log')), 'built-asset\nbuilt-asset\n');
 
     // Exiting 0 without matching readyWhen.lineMatches still fails.
-    let bad = await buildTarget(root, new ScriptRef('', 'bad-serve'));
+    let bad = await buildTarget(root, new TaskRef('', 'bad-serve'));
     isFalse(bad.result.allSucceeded);
   });
 
@@ -636,7 +636,7 @@ export let tests = suite('zebra end to end', () => {
       }`);
     };
     await writePkg('8080');
-    let entry = new ScriptRef('', 'run');
+    let entry = new TaskRef('', 'run');
 
     let first = await buildTarget(root, entry);
     isTrue(first.result.allSucceeded);
@@ -682,7 +682,7 @@ export let tests = suite('zebra end to end', () => {
         }
       }
     }`);
-    let entry = new ScriptRef('', 'app');
+    let entry = new TaskRef('', 'app');
 
     // Clean run: out/tool is created by build:cargo, then hashed by build:binary.
     let first = await buildTarget(root, entry);
@@ -717,7 +717,7 @@ export let tests = suite('zebra end to end', () => {
   test('persistent hash memo skips byte reads across runs and detects same-size edits', async (ctx) => {
     let root = '/tmp/zebra-memo-' + i64ToString(monotonic() as i64);
     await mkFixture(root);
-    let entry = new ScriptRef('', 'build');
+    let entry = new TaskRef('', 'build');
 
     // First build populates .zebra/hashes.json.
     let first = await buildTarget(root, entry);
@@ -762,7 +762,7 @@ export let tests = suite('zebra end to end', () => {
   test('deleted or modified output files invalidate freshness and restore or rerun', async (ctx) => {
     let root = '/tmp/zebra-outputs-' + i64ToString(monotonic() as i64);
     await mkFixture(root);
-    let entry = new ScriptRef('', 'build');
+    let entry = new TaskRef('', 'build');
 
     let first = await buildTarget(root, entry);
     isTrue(first.result.allSucceeded);
@@ -871,7 +871,7 @@ export let tests = suite('zebra end to end', () => {
         }
       }
     }`);
-    let entry = new ScriptRef('', 'build');
+    let entry = new TaskRef('', 'build');
 
     let first = await buildTarget(root, entry);
     isTrue(first.result.allSucceeded);
@@ -911,7 +911,7 @@ export let tests = suite('zebra end to end', () => {
   test('force bypasses freshness and cache; no-cache skips disk cache restore', async () => {
     let root = '/tmp/zebra-force-' + i64ToString(monotonic() as i64);
     await mkFixture(root);
-    let entry = new ScriptRef('', 'build');
+    let entry = new TaskRef('', 'build');
 
     let first = await buildTarget(root, entry);
     isTrue(first.result.allSucceeded);
@@ -939,7 +939,7 @@ export let tests = suite('zebra end to end', () => {
   test('watchTarget rebuilds incrementally across file edits', async (ctx) => {
     let root = '/tmp/zebra-watch-inc-' + i64ToString(monotonic() as i64);
     await mkFixture(root);
-    let entry = new ScriptRef('', 'build');
+    let entry = new TaskRef('', 'build');
 
     var observed = 0;
     let finalOutcome = await watchTarget(root, entry, {
@@ -998,7 +998,7 @@ export let tests = suite('zebra end to end', () => {
     var pid1 = '';
     var pid2 = '';
     var observed = 0;
-    await watchTarget(root, new ScriptRef('', 'app'), {
+    await watchTarget(root, new TaskRef('', 'app'), {
       pollIntervalMs: 20,
       onIteration: async (iteration: i32, outcome: BuildOutcome): Future<boolean> => {
         observed = iteration;
@@ -1051,7 +1051,7 @@ export let tests = suite('zebra end to end', () => {
     await write(root, 'srv.conf', 'v1');
 
     var observed = 0;
-    await watchTarget(root, new ScriptRef('', 'serve'), {
+    await watchTarget(root, new TaskRef('', 'serve'), {
       pollIntervalMs: 20,
       onIteration: async (iteration: i32, outcome: BuildOutcome): Future<boolean> => {
         observed = iteration;
@@ -1234,7 +1234,7 @@ export let tests = suite('zebra end to end', () => {
       }
     }`);
     await write(root, 'packages/app/greeting.txt', 'hello-v1\n');
-    let entry = new ScriptRef('', 'build');
+    let entry = new TaskRef('', 'build');
     let plain = Colors.plain();
 
     // 1. Cold build: lists ran steps on the rail and summarizes fresh (:build aggregator) in the outro.
@@ -1326,7 +1326,7 @@ export let tests = suite('zebra end to end', () => {
       }
     }`);
 
-    let entry = new ScriptRef('', 'build');
+    let entry = new TaskRef('', 'build');
 
     // 1. Cold build parses the 3 reachable config files and writes the plan snapshot.
     let stats1 = new PlanLoadStats();
@@ -1420,7 +1420,7 @@ export let tests = suite('zebra end to end', () => {
     }`);
     await write(root, 'packages/app/src/app.zena', 'export let appVal = 1;\n');
 
-    let entry = new ScriptRef('packages/app', 'build');
+    let entry = new TaskRef('packages/app', 'build');
 
     // 1. Cold build runs `packages/app:build` and omits `:source` filesets from the rail report.
     let r1 = await buildTarget(root, entry);
@@ -1464,7 +1464,7 @@ export let tests = suite('zebra end to end', () => {
         }
       }
     }`);
-    let entry = new ScriptRef('packages/lib', 'build');
+    let entry = new TaskRef('packages/lib', 'build');
 
     let first = await buildTarget(root, entry);
     isTrue(first.result.allSucceeded);
@@ -1506,7 +1506,7 @@ export let tests = suite('zebra end to end', () => {
     await mkFixture(root);
     await write(root, 'packages/app/greeting.txt', 'hi\n');
 
-    let outcome = await buildTarget(root, new ScriptRef('', 'build'));
+    let outcome = await buildTarget(root, new TaskRef('', 'build'));
     isTrue(outcome.result.allSucceeded);
     equal(outcome.stepKeys.length, 3);
     equal(outcome.stepKeys[0], 'packages/lib:build');
@@ -1588,7 +1588,7 @@ export let tests = suite('zebra end to end', () => {
       }
     }`);
 
-    let entry = new ScriptRef('packages/app', 'test');
+    let entry = new TaskRef('packages/app', 'test');
 
     // 1. Cold filtered run: dependency runs with 0 extra args and is saved fresh;
     // entry runs with quoted extra args (preserving single quotes and `$HOME` literally).
@@ -1626,7 +1626,7 @@ export let tests = suite('zebra end to end', () => {
 
     // 5. Passing extraArgs to a command-less group target fails cleanly.
     await rejects(async () => {
-      await buildTarget(root, new ScriptRef('', 'build'), {
+      await buildTarget(root, new TaskRef('', 'build'), {
         extraArgs: ['--filter', 'x'],
       });
     });
@@ -1689,7 +1689,7 @@ export let tests = suite('zebra end to end', () => {
     let calls = new GrowableArray<TestStepRequest>();
     let runner = new FakeTestRunner(calls, 'runner-v1');
 
-    let entry = new ScriptRef('packages/pkg', 'test');
+    let entry = new TaskRef('packages/pkg', 'test');
 
     // 1. Zero-config synthesized `test` step runs through TestStepRunner.
     let r1 = await buildTarget(root, entry, {testRunner: runner});
@@ -1823,7 +1823,7 @@ export let tests = suite('zebra end to end', () => {
 
     // With default=2 and cargo(1) -> default(2), at most 1 cargo step runs at
     // once and total concurrent steps across cargo + other stays <= 2.
-    let r1 = await buildTarget(root, new ScriptRef('', 'all'), {
+    let r1 = await buildTarget(root, new TaskRef('', 'all'), {
       parallelism: 2,
       useCache: false,
     });
@@ -1854,7 +1854,7 @@ export let tests = suite('zebra end to end', () => {
     // ZEBRA_GROUP_CARGO=2 overrides the manifest's limit of 1 so both cargo
     // steps overlap concurrently.
     await unlink(withRoot(root, 'traces/log.txt'));
-    let r2 = await buildTarget(root, new ScriptRef('', 'bothCargo'), {
+    let r2 = await buildTarget(root, new TaskRef('', 'bothCargo'), {
       parallelism: 2,
       useCache: false,
       lookupEnv: (name: String): String? =>
@@ -1876,7 +1876,7 @@ export let tests = suite('zebra end to end', () => {
 
     // Unknown concurrencyGroup on a script is rejected at planning time.
     await rejects(async () => {
-      await buildTarget(root, new ScriptRef('', 'bad'), {useCache: false});
+      await buildTarget(root, new TaskRef('', 'bad'), {useCache: false});
     });
   });
 
@@ -1918,7 +1918,7 @@ export let tests = suite('zebra end to end', () => {
 
     let calls = new GrowableArray<BuildStepRequest>();
     let runner = new FakeBuildRunner(calls, 'bootstrap-fp', fpPath);
-    let entry = new ScriptRef('packages/app', 'build');
+    let entry = new TaskRef('packages/app', 'build');
 
     // Cold run compiles both entries and tracks both outputs.
     let r1 = await buildTarget(root, entry, {buildRunner: runner});
@@ -1993,7 +1993,7 @@ export let tests = suite('zebra end to end', () => {
     );
     await write(root, 'packages/ui/src/index.ts', 'export const v = 1;\n');
 
-    let entry = new ScriptRef('packages/ui', 'build');
+    let entry = new TaskRef('packages/ui', 'build');
     let r1 = await buildTarget(root, entry);
     isTrue(r1.result.allSucceeded, formatBuildReport(r1, true));
     isTrue(sourceOf(r1.result, 'packages/ui:build') == StepSource.Ran);
@@ -2069,7 +2069,7 @@ export let tests = suite('zebra end to end', () => {
       );
     }
 
-    let entry = new ScriptRef('', 'all');
+    let entry = new TaskRef('', 'all');
     let r1 = await buildTarget(root, entry, {parallelism: 2});
     isTrue(r1.result.allSucceeded, formatBuildReport(r1, true));
     isTrue(sourceOf(r1.result, 'crates/a:build') == StepSource.Ran);

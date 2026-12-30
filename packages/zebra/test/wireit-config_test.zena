@@ -4,7 +4,7 @@ import {joinWorkspace} from 'zebra/fs-util';
 import {
   EnvExternal,
   EnvLiteral,
-  ScriptRef,
+  TaskRef,
   ServiceConfig,
   WireitWorkspace,
   refKey,
@@ -91,11 +91,11 @@ export let tests = suite('wireit-config', () => {
   test('dependency references resolve', () => {
     let local = resolveDependency('packages/app', 'build:codegen');
     equal(local.packageDir, 'packages/app');
-    equal(local.script, 'build:codegen');
+    equal(local.task, 'build:codegen');
 
     let sibling = resolveDependency('packages/app', '../lib:build');
     equal(sibling.packageDir, 'packages/lib');
-    equal(sibling.script, 'build');
+    equal(sibling.task, 'build');
 
     let fromRoot = resolveDependency('', './packages/app:build');
     equal(fromRoot.packageDir, 'packages/app');
@@ -103,7 +103,7 @@ export let tests = suite('wireit-config', () => {
     // Script names may contain colons after the path's first colon.
     let colons = resolveDependency('', './packages/app:precompile:cli');
     equal(colons.packageDir, 'packages/app');
-    equal(colons.script, 'precompile:cli');
+    equal(colons.task, 'precompile:cli');
 
     // A dependency on the root package resolves to the root's key.
     let root = resolveDependency('packages/app', '../..:build');
@@ -117,7 +117,7 @@ export let tests = suite('wireit-config', () => {
 
   test('wireit scripts, cascade flags, and env bindings parse', async () => {
     let ws = fixture();
-    let config = await ws.scriptConfig(new ScriptRef('packages/app', 'build'));
+    let config = await ws.taskConfig(new TaskRef('packages/app', 'build'));
     isTrue(config.isWireit);
     equal(config.command, 'tsc');
     equal(config.files.length, 2);
@@ -151,10 +151,10 @@ export let tests = suite('wireit-config', () => {
 
   test('clean and service forms parse', async () => {
     let ws = fixture();
-    let lib = await ws.scriptConfig(new ScriptRef('packages/lib', 'build'));
+    let lib = await ws.taskConfig(new TaskRef('packages/lib', 'build'));
     equal(lib.clean, 'false');
 
-    let serve = await ws.scriptConfig(new ScriptRef('packages/lib', 'serve'));
+    let serve = await ws.taskConfig(new TaskRef('packages/lib', 'serve'));
     let serveSvc = serve.service;
     isNotNull(serveSvc);
     if (serveSvc != null) {
@@ -162,7 +162,7 @@ export let tests = suite('wireit-config', () => {
     }
     equal(serve.dependencies.length, 1);
 
-    let emulate = await ws.scriptConfig(new ScriptRef('packages/lib', 'emulate'));
+    let emulate = await ws.taskConfig(new TaskRef('packages/lib', 'emulate'));
     let emuSvc = emulate.service;
     isNotNull(emuSvc);
     if (emuSvc != null) {
@@ -172,7 +172,7 @@ export let tests = suite('wireit-config', () => {
 
   test('dependency-only wireit scripts need no scripts entry', async () => {
     let ws = fixture();
-    let config = await ws.scriptConfig(new ScriptRef('packages/app', 'build:dep-only'));
+    let config = await ws.taskConfig(new TaskRef('packages/app', 'build:dep-only'));
     isTrue(config.isWireit);
     equal(config.command, 'true');
   });
@@ -180,22 +180,22 @@ export let tests = suite('wireit-config', () => {
   test('fingerprintability follows declared files and output (and files for services)', async () => {
     let ws = fixture();
     // Command with files and output declared: fully tracked.
-    isTrue((await ws.scriptConfig(new ScriptRef('packages/app', 'build'))).fingerprintable);
+    isTrue((await ws.taskConfig(new TaskRef('packages/app', 'build'))).fingerprintable);
     // Command without files/output keys: unknown inputs, never fresh.
-    isFalse((await ws.scriptConfig(new ScriptRef('packages/app', 'build:dep-only'))).fingerprintable);
+    isFalse((await ws.taskConfig(new TaskRef('packages/app', 'build:dep-only'))).fingerprintable);
     // Service with files declared: tracked identity.
-    isTrue((await ws.scriptConfig(new ScriptRef('packages/lib', 'serve'))).fingerprintable);
+    isTrue((await ws.taskConfig(new TaskRef('packages/lib', 'serve'))).fingerprintable);
     // Service without files declared: untracked identity.
-    isFalse((await ws.scriptConfig(new ScriptRef('packages/lib', 'emulate'))).fingerprintable);
+    isFalse((await ws.taskConfig(new TaskRef('packages/lib', 'emulate'))).fingerprintable);
     // No command at all: a dependency group, always tracked.
-    isTrue((await ws.scriptConfig(new ScriptRef('', 'build'))).fingerprintable);
+    isTrue((await ws.taskConfig(new TaskRef('', 'build'))).fingerprintable);
     // Bare npm script: always runs.
-    isFalse((await ws.scriptConfig(new ScriptRef('packages/app', 'lint'))).fingerprintable);
+    isFalse((await ws.taskConfig(new TaskRef('packages/app', 'lint'))).fingerprintable);
   });
 
   test('bare npm scripts always run', async () => {
     let ws = fixture();
-    let lint = await ws.scriptConfig(new ScriptRef('packages/app', 'lint'));
+    let lint = await ws.taskConfig(new TaskRef('packages/app', 'lint'));
     isFalse(lint.isWireit);
     equal(lint.command, 'eslint .');
     equal(lint.files.length, 0);
@@ -203,7 +203,7 @@ export let tests = suite('wireit-config', () => {
 
   test('a dependency-only root script collects the closure', async () => {
     let ws = fixture();
-    let entry = new ScriptRef('', 'build');
+    let entry = new TaskRef('', 'build');
     let configs = await ws.collect([entry]);
     equal(configs.length, 4);
     equal(refKey(configs[0].ref), ':build');
@@ -216,10 +216,10 @@ export let tests = suite('wireit-config', () => {
   test('missing packages and scripts fail loudly', async () => {
     let ws = fixture();
     await rejects(async () => {
-      await ws.scriptConfig(new ScriptRef('packages/ghost', 'build'));
+      await ws.taskConfig(new TaskRef('packages/ghost', 'build'));
     });
     await rejects(async () => {
-      await ws.scriptConfig(new ScriptRef('packages/app', 'nope'));
+      await ws.taskConfig(new TaskRef('packages/app', 'nope'));
     });
   });
 
@@ -229,7 +229,7 @@ export let tests = suite('wireit-config', () => {
         return if (path == 'package.json') json else null;
       });
       await rejects(async () => {
-        await ws.scriptConfig(new ScriptRef('', 'x'));
+        await ws.taskConfig(new TaskRef('', 'x'));
       });
     };
 
@@ -264,14 +264,14 @@ export let tests = suite('wireit-config', () => {
       }
       return null;
     });
-    let def = await ws.scriptConfig(new ScriptRef('', 'def'));
+    let def = await ws.taskConfig(new TaskRef('', 'def'));
     equal(def.packageLocks.length, 1);
     equal(def.packageLocks[0], 'package-lock.json');
 
-    let none = await ws.scriptConfig(new ScriptRef('', 'none'));
+    let none = await ws.taskConfig(new TaskRef('', 'none'));
     equal(none.packageLocks.length, 0);
 
-    let pnpm = await ws.scriptConfig(new ScriptRef('', 'pnpm'));
+    let pnpm = await ws.taskConfig(new TaskRef('', 'pnpm'));
     equal(pnpm.packageLocks.length, 1);
     equal(pnpm.packageLocks[0], 'pnpm-lock.yaml');
   });

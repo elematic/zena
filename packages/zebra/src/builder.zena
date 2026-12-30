@@ -38,7 +38,7 @@ import {
   EnvExternal,
   EnvLiteral,
   RuleConfig,
-  ScriptConfig,
+  TaskConfig,
   ZENA_BUILD_RULE_TYPE,
   ZENA_PACKAGE_RULE_TYPE,
   ZENA_TEST_RULE_TYPE,
@@ -282,7 +282,7 @@ function appendEnvSegments(
 
 /**
  * Variables that are for the outer Zebra process alone: where its cache is,
- * and the file it writes its timings to. Child scripts and services strip
+ * and the file it writes its timings to. Child tasks and services strip
  * these from their inherited environment unless their own `env` config
  * declares them, so nested builds and test suites do not read or write the
  * outer run's shared or remote cache, or write their timings over its file.
@@ -340,7 +340,7 @@ function resolveEnvRemovals(
 }
 
 function configFingerprint(
-  config: ScriptConfig,
+  config: TaskConfig,
   salt: String,
   forceSalted: boolean = false,
   hasInProcessTestRunner: boolean = false,
@@ -436,7 +436,7 @@ function configFingerprint(
 
 async function cleanOutputs(
   root: String,
-  config: ScriptConfig,
+  config: TaskConfig,
   ctx: RunContext,
 ): Future<void> {
   if (config.clean == 'false') {
@@ -556,14 +556,14 @@ function fallbackBuildShellCommand(
 }
 
 /**
- * Runs one script's command (or declarative `zena:test` / `zena:build` rule)
+ * Runs one task's command (or declarative `zena:test` / `zena:build` rule)
  * and collects its outputs. Shell commands run through `sh -c` in the package
  * directory with node_modules/.bin on PATH, like wireit through npm, and await
  * exit asynchronously so independent steps run in parallel.
  */
-export async function runScript(
+export async function runTask(
   root: String,
-  config: ScriptConfig,
+  config: TaskConfig,
   ctx: RunContext,
   volatileMark: String?,
   hasher: FileHasher?,
@@ -575,7 +575,7 @@ export async function runScript(
   let command = config.command;
   let rule = config.rule;
   if (command == null && rule == null && config.output.length == 0) {
-    // Command-less group or fileset scripts forward their resolved
+    // Command-less group or fileset tasks forward their resolved
     // inputs as virtual entries so upstream manifest changes (and
     // $volatile markers) propagate to downstream dependents.
     let forwarded = new GrowableArray<OutputEntry>();
@@ -592,7 +592,7 @@ export async function runScript(
     let sigBefore = checkSignal();
     if (sigBefore != 0) {
       throw new Error(
-        `script "${key}" interrupted by signal ${i32ToString(sigBefore)}`,
+        `task "${key}" interrupted by signal ${i32ToString(sigBefore)}`,
       );
     }
     let extra = rule.extraArgs ?? new GrowableArray<String>();
@@ -637,7 +637,7 @@ export async function runScript(
     let sigAfter = checkSignal();
     if (sigAfter != 0) {
       throw new Error(
-        `script "${key}" interrupted by signal ${i32ToString(sigAfter)}`,
+        `task "${key}" interrupted by signal ${i32ToString(sigAfter)}`,
       );
     }
     let finished = exec;
@@ -646,7 +646,7 @@ export async function runScript(
     }
     if (finished.exitCode != 0) {
       throw new Error(
-        `script "${key}" failed (exit ${i32ToString(finished.exitCode)}): ${finished.command}\n` +
+        `task "${key}" failed (exit ${i32ToString(finished.exitCode)}): ${finished.command}\n` +
         finished.stdout + finished.stderr,
       );
     }
@@ -655,7 +655,7 @@ export async function runScript(
     let sigBefore = checkSignal();
     if (sigBefore != 0) {
       throw new Error(
-        `script "${key}" interrupted by signal ${i32ToString(sigBefore)}`,
+        `task "${key}" interrupted by signal ${i32ToString(sigBefore)}`,
       );
     }
     if (hasher != null) {
@@ -706,7 +706,7 @@ export async function runScript(
     let sigAfter = checkSignal();
     if (sigAfter != 0) {
       throw new Error(
-        `script "${key}" interrupted by signal ${i32ToString(sigAfter)}`,
+        `task "${key}" interrupted by signal ${i32ToString(sigAfter)}`,
       );
     }
     let finished = exec;
@@ -715,7 +715,7 @@ export async function runScript(
     }
     if (finished.exitCode != 0) {
       throw new Error(
-        `script "${key}" failed (exit ${i32ToString(finished.exitCode)}): ${finished.command}\n` +
+        `task "${key}" failed (exit ${i32ToString(finished.exitCode)}): ${finished.command}\n` +
         finished.stdout + finished.stderr,
       );
     }
@@ -724,7 +724,7 @@ export async function runScript(
     let sigBefore = checkSignal();
     if (sigBefore != 0) {
       throw new Error(
-        `script "${key}" interrupted by signal ${i32ToString(sigBefore)}`,
+        `task "${key}" interrupted by signal ${i32ToString(sigBefore)}`,
       );
     }
     let envOverrides = resolveEnvOverrides(config.env);
@@ -773,7 +773,7 @@ export async function runScript(
     let sigAfter = checkSignal();
     if (sigAfter != 0) {
       throw new Error(
-        `script "${key}" interrupted by signal ${i32ToString(sigAfter)}`,
+        `task "${key}" interrupted by signal ${i32ToString(sigAfter)}`,
       );
     }
     let finished = exec;
@@ -782,7 +782,7 @@ export async function runScript(
     }
     if (finished.exitCode != 0) {
       throw new Error(
-        `script "${key}" failed (exit ${i32ToString(finished.exitCode)}): ${finished.command}\n` +
+        `task "${key}" failed (exit ${i32ToString(finished.exitCode)}): ${finished.command}\n` +
         finished.stdout + finished.stderr,
       );
     }
@@ -791,7 +791,7 @@ export async function runScript(
     let sigBefore = checkSignal();
     if (sigBefore != 0) {
       throw new Error(
-        `script "${key}" interrupted by signal ${i32ToString(sigBefore)}`,
+        `task "${key}" interrupted by signal ${i32ToString(sigBefore)}`,
       );
     }
     if (hasher != null) {
@@ -811,7 +811,7 @@ export async function runScript(
     let sigAfter = checkSignal();
     if (sigAfter != 0) {
       throw new Error(
-        `script "${key}" interrupted by signal ${i32ToString(sigAfter)}`,
+        `task "${key}" interrupted by signal ${i32ToString(sigAfter)}`,
       );
     }
     if (executions != null) {
@@ -826,7 +826,7 @@ export async function runScript(
     }
     if (!result.succeeded()) {
       throw new Error(
-        `script "${key}" failed (exit ${i32ToString(result.exitCode)}): ${command}\n` +
+        `task "${key}" failed (exit ${i32ToString(result.exitCode)}): ${command}\n` +
         result.stdout + result.stderr,
       );
     }
@@ -887,7 +887,7 @@ class ZbServiceHandle implements ServiceHandle {
   }
 }
 
-function compileReadyRegex(config: ScriptConfig): Regex? {
+function compileReadyRegex(config: TaskConfig): Regex? {
   let svc = config.service;
   if (svc == null) {
     return null;
@@ -900,14 +900,14 @@ function compileReadyRegex(config: ScriptConfig): Regex? {
     return new Regex(pattern);
   } catch (e) {
     throw new ConfigError(
-      `script "${refKey(config.ref)}": invalid readyWhen.lineMatches regex "${pattern}": ${e.message}`,
+      `task "${refKey(config.ref)}": invalid readyWhen.lineMatches regex "${pattern}": ${e.message}`,
     );
   }
 }
 
 async function startService(
   root: String,
-  config: ScriptConfig,
+  config: TaskConfig,
   readyRegex: Regex?,
   hasher: FileHasher,
   executions: HashMap<String, StepExecution>,
@@ -987,7 +987,7 @@ async function startService(
 
 async function runForegroundService(
   root: String,
-  config: ScriptConfig,
+  config: TaskConfig,
   readyRegex: Regex?,
   salt: String,
   hasher: FileHasher,
@@ -1192,7 +1192,7 @@ function fallbackPackageShellCommand(
 }
 
 function buildStepInputs(
-  config: ScriptConfig,
+  config: TaskConfig,
   hasher: FileHasher,
   runnerLeaf: CoalescedRunnerLeaf? = null,
   buildRunnerLeaf: CoalescedBuildRunnerLeaf? = null,
@@ -1264,14 +1264,14 @@ function buildStepInputs(
 }
 
 /**
- * Turns collected script configs into a step graph with lazy per-step
+ * Turns collected task configs into a step graph with lazy per-step
  * input glob expansion backed by `hasher`. `foregroundServiceKey` names
  * a service invoked directly as the top-level target so it runs in the
  * foreground instead of sitting idle with zero dependents.
  */
-export function planScripts(
+export function planTasks(
   root: String,
-  configs: Array<ScriptConfig>,
+  configs: Array<TaskConfig>,
   salt: String,
   hasher: FileHasher? = null,
   foregroundServiceKey: String? = null,
@@ -1305,7 +1305,7 @@ export function planScripts(
       !concurrencyGroups.hasGroup(explicitGroup)
     ) {
       throw new ConfigError(
-        `script "${key}": unknown concurrencyGroup "${explicitGroup}"`,
+        `task "${key}": unknown concurrencyGroup "${explicitGroup}"`,
       );
     }
     let inputs = buildStepInputs(
@@ -1351,7 +1351,7 @@ export function planScripts(
         new StepKey(key),
         configFingerprint(config, salt, false, hasTestRunner, hasBuildRunner, hasPackageRunner),
         inputs,
-        (ctx) => runScript(
+        (ctx) => runTask(
           root,
           config,
           ctx,

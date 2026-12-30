@@ -1,8 +1,8 @@
 # zebra
 
-An incremental script and service runner for Zena (`zena-package.json`), standalone Zebra (`zebra.json`), and [Wireit](https://github.com/google/wireit) (`package.json`) workspaces, built on `zena-lang:workflow`.
+An incremental task and service runner for Zena (`zena-package.json`), standalone Zebra (`zebra.json`), and [Wireit](https://github.com/google/wireit) (`package.json`) workspaces, built on `zena-lang:workflow`.
 
-Zebra runs a dependency graph of scripts and long-running services with declared inputs, outputs, and dependencies, rerunning only what changed. For each script, Zebra content-hashes the declared inputs and asks the workflow engine what to do: nothing (when the previous run recorded the same fingerprints and declared outputs are intact), restore from the local content-addressed cache, or execute the command (`sh -c` in the package directory with `node_modules/.bin` on `PATH`).
+Zebra runs a dependency graph of tasks and long-running services with declared inputs, outputs, and dependencies, rerunning only what changed. For each task, Zebra content-hashes the declared inputs and asks the workflow engine what to do: nothing (when the previous run recorded the same fingerprints and declared outputs are intact), restore from the local content-addressed cache, or execute the command (`sh -c` in the package directory with `node_modules/.bin` on `PATH`).
 
 ## Installation
 
@@ -21,11 +21,11 @@ zena test [-j <jobs>] [-w|--watch] [--force] [--no-cache] [-v|--verbose] [-- <ar
 zena build --migrate [--dry-run] [-f|--force] [<package-dir>...]
 ```
 
-- `<target>` can be a script name in the current package (`zena build test`, `zena run check`), a package directory (`zena build ./packages/app`, which runs `build`), or `<package-dir>:<script>` (`zena build ./packages/app:test`). With no `<target>`, `zena build` runs the current package's `build` script and `zena test` runs its `test` script.
+- `<target>` can be a task name in the current package (`zena build test`, `zena run check`), a package directory (`zena build ./packages/app`, which runs `build`), or `<package-dir>:<task>` (`zena build ./packages/app:test`). With no `<target>`, `zena build` runs the current package's `build` task and `zena test` runs its `test` task.
 - `-- <args>...` appends shell-quoted arguments to the entry target's command only, running that entry step uncached without overwriting its saved freshness record.
 - `-j` / `--jobs <n>` bounds parallel command execution (defaulting to `ZEBRA_PARALLEL`, `WIREIT_PARALLEL`, or `ZENA_AVAILABLE_PARALLELISM`).
 - `-w` / `--watch` watches input globs, lockfiles, and package manifests for changes, re-running affected steps incrementally while keeping unchanged services alive in a `ServicePool` across rebuilds.
-- `-f` / `--force` bypasses freshness and cached outputs to rerun scripts unconditionally.
+- `-f` / `--force` bypasses freshness and cached outputs to rerun tasks unconditionally.
 - `--no-cache` disables restoring outputs from `.zebra/blobs/` when a step is not fresh.
 - `-v` / `--verbose` prints every step (including `fresh` and `skipped`) and any captured stdout/stderr on the rail.
 - `--migrate` converts Wireit blocks in `package.json` into `zena-package.json` (when present) or `zebra.json`.
@@ -34,9 +34,9 @@ zena build --migrate [--dry-run] [-f|--force] [<package-dir>...]
 
 ```zena
 import { buildTarget, reportBuild } from 'zena-lang:zebra/runner';
-import { ScriptRef } from 'zena-lang:zebra/wireit-config';
+import { TaskRef } from 'zena-lang:zebra/wireit-config';
 
-let outcome = await buildTarget('.', new ScriptRef('packages/app', 'build'), {
+let outcome = await buildTarget('.', new TaskRef('packages/app', 'build'), {
   parallelism: 4,
 });
 let exitCode = reportBuild(outcome);
@@ -44,7 +44,7 @@ let exitCode = reportBuild(outcome);
 
 ## Configuration (`zena-package.json` and `zebra.json`)
 
-Zena packages configure scripts and filesets directly in `zena-package.json`. Non-Zena projects can use a standalone `zebra.json` (with an optional `"workspace": {"packages": [...]}` at the workspace root). Both support `//` and `/* ... */` comments:
+Zena packages configure tasks and filesets directly in `zena-package.json`. Non-Zena projects can use a standalone `zebra.json` (with an optional `"workspace": {"packages": [...]}` at the workspace root). Both support `//` and `/* ... */` comments:
 
 ```jsonc
 {
@@ -55,7 +55,7 @@ Zena packages configure scripts and filesets directly in `zena-package.json`. No
   "filesets": {
     "assets": ["assets/**"],
   },
-  "scripts": {
+  "tasks": {
     "build": {
       "command": "zena build src/main.zena -o out/app.wasm",
       "output": ["out/app.wasm"],
@@ -70,25 +70,25 @@ Zena packages configure scripts and filesets directly in `zena-package.json`. No
 }
 ```
 
-- **Declarative `zena:build` steps**: Scripts in `zena-package.json` and `zebra.json` can set `"type": "zena:build"` with either `"entry"` + `"output"` or `"entries": [{entry, output, ...}]` (supporting `target`, `opt`, `debug`, `wit`, `world`, `extensionWit`, `importedStringConstants`, `compactImports`, and optional `compiler`) to compile Zena targets in-process through `BuildStepRunner`. Compatible entries in a step share one `CompileSession` (`zena build --batch`), incompatible entries run concurrently under the `compile` concurrency group, and `files`, `output`, and `source` dependencies are derived automatically.
-- **Declarative `zena:package` targets**: Targets in `zena-package.json` and `zebra.json` can set `"type": "zena:package"` (conventionally named as a noun such as `"package"` or a sub-package name like `"json"`, with optional `"entries"`, `"target"` / `"targets"`, `"compiler"`, `"emitZir"`, `"tests"`, `"debug"`, `"testFiles"`, and `"testDependencies"`). A single `zena:package` target macro-expands into `<name>` (type-checks and warms `.zir` via `zena check --emit-zir`), `<name>:check` (type-checks without emitting `.zir`), and `<name>:test` (when `"tests"` is set, depends on `<name>` and runs tests via `TestStepRunner`), skipping any sibling explicitly overridden in `scripts`. `zena build <pkg>`, `zena check <pkg>:<noun>`, and `zena test <pkg>` dispatch to these actions automatically.
-- **Declarative `ts:build` steps**: Scripts can set `"type": "ts:build"` (with optional `"tsconfig"`, `"output"`, and `"args"`) to derive `tsc` command, `files`, `output`, and `clean` directly from `tsconfig.json` and any workspace-relative `"extends"` chain. Every read tsconfig file is automatically tracked by Zebra's plan cache and `--watch` mode.
-- **Declarative `rust:build` steps**: Scripts can set `"type": "rust:build"` (with optional `manifest`, `package`, `profile`, `target`, `targetDir`, `features`, `noDefaultFeatures`, `allFeatures`, `bins`, `output`, and `args`) to parse `Cargo.toml`, locate the enclosing Cargo workspace, follow transitive `path` dependencies, and derive `cargo build`, `files`, `output`, `clean: "false"`, and `concurrencyGroup: "cargo"`. Every read `Cargo.toml` is tracked automatically by Zebra's plan cache and `--watch` mode.
-- **Declarative `zena:test` steps and default `test` target**: Scripts in `zena-package.json` and `zebra.json` can set `"type": "zena:test"` (with optional `"tests": true`, `"tests": "test/*_test.zena"`, or `"tests": ["test/*_test.zena", ...]` — defaulting to `["test/**/*_test.zena", "tests/**/*_test.zena"]` when omitted — and optional `"debug": true` for `-g`) to run Zena tests in-process through `TestStepRunner`. Test pattern globs merge into `files`, and `zena-package.json` `"zena:test"` steps automatically depend on `source`. When a `zena-package.json` omits a `test` script (and no fallback `package.json` defines `test`), Zebra synthesizes a `"type": "zena:test"` target over `test/**/*_test.zena` and `tests/**/*_test.zena`.
-- **Automatic `source` fileset**: Every package with `zena-package.json` exposes an automatic `source` fileset covering its library `.zena` files (from `"source"`, defaulting to `"src"` and excluding `*_test.zena`, `test/**`, and `tests/**`), `zena-package.json`, any `"wit"` dependencies, and the `source` filesets of all `"path"` dependencies. Scripts opt into it via `"dependencies": ["source"]` (or `"../pkg:source"`).
+- **Declarative `zena:build` steps**: Tasks in `zena-package.json` and `zebra.json` can set `"type": "zena:build"` with either `"entry"` + `"output"` or `"entries": [{entry, output, ...}]` (supporting `target`, `opt`, `debug`, `wit`, `world`, `extensionWit`, `importedStringConstants`, `compactImports`, and optional `compiler`) to compile Zena targets in-process through `BuildStepRunner`. Compatible entries in a step share one `CompileSession` (`zena build --batch`), incompatible entries run concurrently under the `compile` concurrency group, and `files`, `output`, and `source` dependencies are derived automatically.
+- **Declarative `zena:package` targets**: Tasks in `zena-package.json` and `zebra.json` can set `"type": "zena:package"` (conventionally named as a noun such as `"package"` or a sub-package name like `"json"`, with optional `"entries"`, `"target"` / `"targets"`, `"compiler"`, `"emitZir"`, `"tests"`, `"debug"`, `"testFiles"`, and `"testDependencies"`). A single `zena:package` target macro-expands into `<name>` (type-checks and warms `.zir` via `zena check --emit-zir`), `<name>:check` (type-checks without emitting `.zir`), and `<name>:test` (when `"tests"` is set, depends on `<name>` and runs tests via `TestStepRunner`), skipping any sibling explicitly overridden in `tasks`. `zena build <pkg>`, `zena check <pkg>:<noun>`, and `zena test <pkg>` dispatch to these actions automatically.
+- **Declarative `ts:build` steps**: Tasks can set `"type": "ts:build"` (with optional `"tsconfig"`, `"output"`, and `"args"`) to derive `tsc` command, `files`, `output`, and `clean` directly from `tsconfig.json` and any workspace-relative `"extends"` chain. Every read tsconfig file is automatically tracked by Zebra's plan cache and `--watch` mode.
+- **Declarative `rust:build` steps**: Tasks can set `"type": "rust:build"` (with optional `manifest`, `package`, `profile`, `target`, `targetDir`, `features`, `noDefaultFeatures`, `allFeatures`, `bins`, `output`, and `args`) to parse `Cargo.toml`, locate the enclosing Cargo workspace, follow transitive `path` dependencies, and derive `cargo build`, `files`, `output`, `clean: "false"`, and `concurrencyGroup: "cargo"`. Every read `Cargo.toml` is tracked automatically by Zebra's plan cache and `--watch` mode.
+- **Declarative `zena:test` steps and default `test` target**: Tasks in `zena-package.json` and `zebra.json` can set `"type": "zena:test"` (with optional `"tests": true`, `"tests": "test/*_test.zena"`, or `"tests": ["test/*_test.zena", ...]` — defaulting to `["test/**/*_test.zena", "tests/**/*_test.zena"]` when omitted — and optional `"debug": true` for `-g`) to run Zena tests in-process through `TestStepRunner`. Test pattern globs merge into `files`, and `zena-package.json` `"zena:test"` steps automatically depend on `source`. When a `zena-package.json` omits a `test` task (and no fallback `package.json` defines `test`), Zebra synthesizes a `"type": "zena:test"` target over `test/**/*_test.zena` and `tests/**/*_test.zena`.
+- **Automatic `source` fileset**: Every package with `zena-package.json` exposes an automatic `source` fileset covering its library `.zena` files (from `"source"`, defaulting to `"src"` and excluding `*_test.zena`, `test/**`, and `tests/**`), `zena-package.json`, any `"wit"` dependencies, and the `source` filesets of all `"path"` dependencies. Tasks opt into it via `"dependencies": ["source"]` (or `"../pkg:source"`).
 - **Named `filesets`**: Entries accept either a glob array shorthand (`"wit": ["wit/**/*.wit"]`) or `{"files": [...], "dependencies": [...]}` and compose transitively without spawning commands.
-- **Caching and tracking**: Task scripts cache automatically whenever `files`, `output`, or a fileset dependency is declared, defaulting `output` to `[]` when omitted. Setting `"cache": "local"` caches outputs in the local (or shared worktree) `DiskCache` while skipping remote caches such as GitHub Actions Cache. Setting `"cache": false` opts a step out of freshness and caching while keeping its `files` globs active in `--watch` mode. Omitting `files`, `output`, and fileset dependencies on a command step leaves it untracked so it runs every time. String entries (`"fmt": "zena fmt --check ."`) are shorthands for always-run commands.
-- **Locks**: `locks` defaults to `["zena-lock.json"]` and may be set at the package root or overridden per script (`"locks": []` disables lockfile hashing).
-- **Services**: Scripts with `"service": true` or `"service": {"readyWhen": {"lineMatches": "..."}}` start on demand when a dependent executes, wait for readiness when configured, are shared across dependents, and are stopped as a Unix process group (`SIGTERM` then `SIGKILL`) when dependents finish. Invoking a service directly as the top-level target runs its dependencies and streams the service in the foreground.
-- **Wireit fallback**: When a package directory has no `zebra.json` and no `"scripts"` block in `zena-package.json`, Zebra falls back to `package.json` Wireit scripts while still serving filesets from `zena-package.json`. Dependencies can cross freely between `zena-package.json`, `zebra.json`, and `package.json` packages.
+- **Caching and tracking**: Tasks cache automatically whenever `files`, `output`, or a fileset dependency is declared, defaulting `output` to `[]` when omitted. Setting `"cache": "local"` caches outputs in the local (or shared worktree) `DiskCache` while skipping remote caches such as GitHub Actions Cache. Setting `"cache": false` opts a step out of freshness and caching while keeping its `files` globs active in `--watch` mode. Omitting `files`, `output`, and fileset dependencies on a command step leaves it untracked so it runs every time. String entries (`"fmt": "zena fmt --check ."`) are shorthands for always-run commands.
+- **Locks**: `locks` defaults to `["zena-lock.json"]` and may be set at the package root or overridden per task (`"locks": []` disables lockfile hashing).
+- **Services**: Tasks with `"service": true` or `"service": {"readyWhen": {"lineMatches": "..."}}` start on demand when a dependent executes, wait for readiness when configured, are shared across dependents, and are stopped as a Unix process group (`SIGTERM` then `SIGKILL`) when dependents finish. Invoking a service directly as the top-level target runs its dependencies and streams the service in the foreground.
+- **Wireit fallback**: When a package directory has no `zebra.json` and no `"tasks"` block in `zena-package.json`, Zebra falls back to `package.json` Wireit scripts while still serving filesets from `zena-package.json`. Dependencies can cross freely between `zena-package.json`, `zebra.json`, and `package.json` packages.
 
 ## Cache Layout (`.zebra/` and Shared Worktree Cache)
 
 Per-checkout state stays inside the workspace so each checkout or Git worktree tracks its own working tree independently:
 
-- `<pkg>/.zebra/state.json` — freshness records for that package's scripts (the last cache key and output manifest). A run that finds one it cannot read prints a warning naming it and goes on without its records, so those scripts are restored from the cache or run again.
+- `<pkg>/.zebra/state.json` — freshness records for that package's tasks (the last cache key and output manifest). A run that finds one it cannot read prints a warning naming it and goes on without its records, so those tasks are restored from the cache or run again.
 - `<root>/.zebra/hashes.json` — the `(mtime, size)` to `sha256` file hash memo shared across packages (with a 20ms racy-timestamp guard).
-- `<root>/.zebra/plans/<hash>.plan` — `stat`-verified cached `ScriptConfig` closures keyed by target entry.
+- `<root>/.zebra/plans/<hash>.plan` — `stat`-verified cached `TaskConfig` closures keyed by target entry.
 
 Content-addressed cache entries (`blobs/sha256-<hex>` and per-step manifests `steps/<sha256(step)>/cache/<key>.json`) are shared across linked Git worktrees automatically:
 
@@ -109,7 +109,7 @@ Sharing Cargo's own `target/` directory (`CARGO_TARGET_DIR` or `CARGO_BUILD_BUIL
 Three mechanisms make Zebra-cached native binaries work across worktrees:
 
 - **Executable permissions**: Output manifests record `"executable": true` for executable files (via `zena:host/permissions`), `DiskCache` sets the executable bit on the temporary file before renaming it into place, and freshness verification checks that the permission bit still matches on disk.
-- **Local-only caching (`"cache": "local"`)**: Large native binaries can set `"cache": "local"` on a script or declarative rule (such as `"type": "rust:build"`) so `TieredCache` stores and restores them through the local or shared-worktree `DiskCache` while skipping remote caches such as GitHub Actions Cache.
+- **Local-only caching (`"cache": "local"`)**: Large native binaries can set `"cache": "local"` on a task or declarative rule (such as `"type": "rust:build"`) so `TieredCache` stores and restores them through the local or shared-worktree `DiskCache` while skipping remote caches such as GitHub Actions Cache.
 - **Relocatable asset lookup**: Because a binary built in Worktree A can be restored into Worktree B, host binaries cached this way should resolve checkout paths from the running executable's location (`current_exe()`) before falling back to compile-time paths such as `CARGO_MANIFEST_DIR`.
 
 ### GitHub Actions Remote Cache
@@ -165,10 +165,10 @@ Machines differ in speed, so the summary first takes the median, over the steps 
 - `zebra/ts-rule` — TypeScript `ts:build` rule (`TsBuildRuleResolver`, `TS_BUILD_RULE_TYPE`).
 - `zebra/rust-rule` — Rust `rust:build` rule (`RustBuildRuleResolver`, `RUST_BUILD_RULE_TYPE`, `CARGO_CONCURRENCY_GROUP`).
 - `zebra/zebra-config` — `zena-package.json` and `zebra.json` parsing (`ZebraWorkspace`), synthesized `source` filesets, and Wireit migration (`migrateWorkspaceToZebra`, `convertPackageJsonToZebraJson`, `mergeWireitIntoZenaPackageJson`).
-- `zebra/wireit-config` — `package.json` Wireit parsing (`WireitWorkspace`) and shared script configuration types (`ScriptConfig`, `ScriptRef`, `DependencySpec`, `ServiceConfig`, `EnvBinding`, `ConfigError`, `refKey`, `resolveDependency`).
+- `zebra/wireit-config` — `package.json` Wireit parsing (`WireitWorkspace`) and shared task configuration types (`TaskConfig`, `TaskRef`, `DependencySpec`, `ServiceConfig`, `EnvBinding`, `ConfigError`, `refKey`, `resolveDependency`).
 - `zebra/plan-cache` — `.zebra/plans/` snapshot serialization and `stat`-verified warm plan loading (`loadOrCollectConfigs`, `PlanLoadStats`, `ConfigProbe`).
 - `zebra/timings` — What each step of a build took (`BuildTimings`, `StepTiming`, `StepResult`), the `ZEBRA_TIMINGS` file's JSON, and `summarizeTimings`, which sets one build beside earlier ones.
-- `zebra/builder` — Translates `ScriptConfig` closures into `workflow` steps and execution callbacks (`planScripts`, `StepExecution`, `lockfileCandidates`).
+- `zebra/builder` — Translates `TaskConfig` closures into `workflow` steps and execution callbacks (`planTasks`, `StepExecution`, `lockfileCandidates`).
 - `zebra/disk-cache`, `zebra/github-cache`, and `zebra/state-json` — `.zebra/` blob/manifest storage (`DiskCache`, `TieredCache`, `stateDirOf`), GitHub Actions remote caching (`GitHubActionsCache`, `GitHubCacheConfig`, `CacheMode`, `resolveCacheMode`, `resolveGitHubCacheConfig`), and JSON serialization for state, manifests, and hash memos.
 - `zebra/fs-walk` and `zebra/fs-util` — Input glob discovery (`FileHasher`, `expandGlobs`, `hashFile`, `validateGlobs`, `splitBase`) and workspace path utilities.
 - `zebra/shell` — POSIX shell argument quoting (`shellQuote`, `appendShellArgs`). Zebra's terminal output uses `zena-lang:terminal` (`packages/terminal`): colors, the Clack-style rail layout and the spinner.
