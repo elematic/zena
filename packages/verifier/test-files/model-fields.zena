@@ -247,6 +247,27 @@ export spec function forallPreservedByPush(xs: ImmutableList<i32>, x: i32): bool
   return forall (let i in 0..ys.length) (ys[i] >= 0);
 }
 
+// 5b. Extension class with a derived `spec` model field.
+export final extension class IntBuf on array<var i32> {
+  @intrinsic('array.len')
+  declare length: i32;
+  @intrinsic('array.get')
+  declare operator [](index: i32): i32;
+  @intrinsic('array.set')
+  declare operator []=(index: i32, value: i32): void;
+
+  spec contents = ImmutableList.of<i32>(this as FixedArray<i32>, this.length);
+
+  new(length: i32, value: i32) : super(__array_new(length, value));
+
+  setAt(index: i32, value: i32): void
+    requires (0 <= index && index < this.length)
+    spec ensures (this.contents == old(this.contents).set(index, value))
+  {
+    this[index] = value;
+  }
+}
+
 // 6. Negative cases (must NOT be proved).
 export spec function brokenListPush(xs: ImmutableList<i32>): boolean
   ensures (result)
