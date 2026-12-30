@@ -19,7 +19,7 @@ import {
 import {
   ValType, ValTypeVoid, ValTypeI32, ValTypeI64, ValTypeF32, ValTypeF64, ValTypeI8, ValTypeI16, ValTypeV128, ValTypeAnyRef, ValTypeStructRef, ValTypeEqRef, ValTypeRefNull, ValTypeRef, ValTypeRefExtern, ValTypeExternRef, ValTypeNullRef, isNullableAnyRef, valTypeToOpcode, valTypeEquals, WasmType,
 } from './wasm.zena';
-import { compareStrings, containsErasedType, presentWordCount, presentWordName, getSignatureKey, instantiatedAliasTarget, specializesApart } from './codegen-utils.zena';
+import { compareStrings, containsErasedType, presentWordCount, presentWordName, getSignatureKey, holdsStringPattern, instantiatedAliasTarget, specializesApart } from './codegen-utils.zena';
 import {
   getMemberRootClass, getClassKey, getClassMethodKey, getInterfaceKey, InterfaceKey, CellKey, ClosureKey,
   unwrapAliases,
@@ -2230,11 +2230,16 @@ export function eraseTypeParameters(wasm: WasmModule, t: Type): Type {
         if (let (true, done) = wasm.erasures.get(ct.uid)) {
           return done;
         }
+        let keepStrPatterns = (ct.genericSource ?? ct).testsTypeParameter;
         let args = typeArguments;
         let newArgs = new Array<Type>();
         var changed = false;
         for (let arg in args) {
-          let sub = eraseTypeArgument(wasm, arg);
+          let sub = if (keepStrPatterns) {
+            eraseTypeArgPreservingStringPatterns(wasm, arg)
+          } else {
+            eraseTypeArgument(wasm, arg)
+          };
           if (sub !== arg) { changed = true; }
           newArgs.push(sub);
         }
@@ -2481,6 +2486,55 @@ export function eraseTypeParameters(wasm: WasmModule, t: Type): Type {
  */
 export function eraseTypeArgument(wasm: WasmModule, t: Type): Type {
   return eraseTypeArgumentAt(wasm, t, 0);
+}
+
+/**
+ * Like `eraseTypeArgument`, but keeps string/template literal types (and
+ * unions of them) intact for generic classes whose bodies test or cast a type
+ * parameter (#2086).
+ */
+function eraseTypeArgPreservingStringPatterns(wasm: WasmModule, t: Type, depth: i32 = 0): Type {
+  if (depth > 16 || !holdsStringPattern(t, depth)) {
+    return eraseTypeArgument(wasm, t);
+  }
+  return match (t) {
+    case StringLiteralType: t
+    case TemplateLiteralType {texts, types}: {
+      let newTypes = new Array<Type>(types.length);
+      var changed = false;
+      for (let sub in types) {
+        let es = eraseTypeArgPreservingStringPatterns(wasm, sub, depth + 1);
+        if (es !== sub) { changed = true; }
+        newTypes.push(es);
+      }
+      if (changed) new TemplateLiteralType(texts, newTypes) as Type else t
+    }
+    case UnionType {types}: {
+      let newTypes = new Array<Type>(types.length);
+      var changed = false;
+      for (let m in types) {
+        let em = eraseTypeArgPreservingStringPatterns(wasm, m, depth + 1);
+        if (em !== m) { changed = true; }
+        newTypes.push(em);
+      }
+      if (changed) normalizeUnionType(newTypes, wasm.interner) else t
+    }
+    case TypeAliasType as ta: {
+      if (specializesApart(ta)) {
+        eraseTypeArgument(wasm, t)
+      } else {
+        let tps = ta.typeParameters;
+        let args = ta.typeArguments;
+        let target = if (tps != null && args != null) {
+          substituteTypeParamsInCodegen(wasm, tps, args, ta.target)
+        } else {
+          ta.target
+        };
+        eraseTypeArgPreservingStringPatterns(wasm, target, depth + 1)
+      }
+    }
+    case _: eraseTypeArgument(wasm, t)
+  };
 }
 
 function eraseTypeArgumentAt(wasm: WasmModule, t: Type, depth: i32): Type {

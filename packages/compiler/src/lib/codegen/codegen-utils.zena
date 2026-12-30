@@ -448,6 +448,84 @@ function joinKeys(keys: Array<String>) {
   return String.fromParts(parts);
 }
 
+/**
+ * Whether `t` directly is or contains (through unions or transparent aliases)
+ * a `StringLiteralType` or `TemplateLiteralType`. Bounded by `depth` so
+ * recursive aliases never loop.
+ */
+export function holdsStringPattern(t: Type, depth: i32 = 0): boolean {
+  if (depth > 16) {
+    return false;
+  }
+  return match (t) {
+    case StringLiteralType | TemplateLiteralType: true
+    case UnionType {types}: {
+      for (let m in types) {
+        if (holdsStringPattern(m, depth + 1)) { return true; }
+      }
+      false
+    }
+    case TypeAliasType as ta: {
+      if (specializesApart(ta)) {
+        false
+      } else {
+        holdsStringPattern(ta.target, depth + 1)
+      }
+    }
+    case _: false
+  };
+}
+
+/**
+ * Specialization key that keeps string/template literal types distinct from
+ * `String` for generic classes whose bodies test or cast a type parameter
+ * (`ClassType.testsTypeParameter`, #2086).
+ */
+function getTypeKeyPreservingStringPatterns(t: Type, depth: i32 = 0): String {
+  if (depth > 16 || !holdsStringPattern(t, depth)) {
+    return getTypeKeyForSpecialization(t);
+  }
+  return match (t) {
+    case StringLiteralType {value}: `strlit(${i32ToString(value.length)}:${value})`
+    case TemplateLiteralType {texts, types}: {
+      let parts = new Array<String>.fixed(texts.length * 2 + 1, "");
+      parts[0] = 'tpl(';
+      var idx = 1;
+      for (var i = 0; i < texts.length; i += 1) {
+        if (i > 0) {
+          parts[idx] = `,${getTypeKeyPreservingStringPatterns(types[i - 1], depth + 1)},`;
+          idx += 1;
+        }
+        parts[idx] = `${i32ToString(texts[i].length)}:${texts[i]}`;
+        idx += 1;
+      }
+      parts[idx] = ')';
+      String.fromParts(parts)
+    }
+    case UnionType {types}: {
+      let unique = new Array<String>();
+      for (let m in types) {
+        let mk = getTypeKeyPreservingStringPatterns(m, depth + 1);
+        var seen = false;
+        for (let u in unique) {
+          if (u == mk) { seen = true; break; }
+        }
+        if (!seen) { unique.push(mk); }
+      }
+      sortKeys(unique);
+      `union(${joinKeys(unique)})`
+    }
+    case TypeAliasType as ta: {
+      if (specializesApart(ta)) {
+        aliasKeyForSpecialization(ta)
+      } else {
+        getTypeKeyPreservingStringPatterns(ta.target, depth + 1)
+      }
+    }
+    case _: getTypeKeyForSpecialization(t)
+  };
+}
+
 function getTypeKeyForSpecializationRaw(type: Type): String {
   return match (type) {
     case I32Type: "i32"
@@ -477,13 +555,18 @@ function getTypeKeyForSpecializationRaw(type: Type): String {
       };
       let {typeArguments} = ct;
       if (typeArguments != null && typeArguments.length > 0 && isConcrete(ct)) {
+        let keepStrPatterns = (ct.genericSource ?? ct).testsTypeParameter;
         let args = typeArguments;
         let parts = new Array<String>.fixed(1 + 2 * args.length, "");
         parts[0] = base;
         var i = 0;
         while (i < args.length) {
           parts[1 + 2 * i] = "_";
-          parts[2 + 2 * i] = getTypeKeyForSpecialization(args[i]);
+          parts[2 + 2 * i] = if (keepStrPatterns) {
+            getTypeKeyPreservingStringPatterns(args[i])
+          } else {
+            getTypeKeyForSpecialization(args[i])
+          };
           i += 1;
         }
         String.fromParts(parts)

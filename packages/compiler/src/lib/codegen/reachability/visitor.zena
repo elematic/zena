@@ -1056,14 +1056,14 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
 
   #noteEqualityTypes(rawLt: Type | null, rawRt: Type | null,
       isIdentity: boolean, model: SemanticModel): void {
+    // An operand that can hold a fat pointer of any interface is
+    // unwrapped through `FatPtrBase` (#layoutTypeTests) for both `===`
+    // and `==` (#1881).
+    if ((rawLt != null && this.#holdsAnyInterfaceValue(rawLt)) ||
+        (rawRt != null && this.#holdsAnyInterfaceValue(rawRt))) {
+      this.pass.wasm.identityOpenSite = true;
+    }
     if (isIdentity) {
-      // An operand that can hold a fat pointer of any interface is
-      // unwrapped through `FatPtrBase` (#layoutTypeTests), which exists
-      // only when some compare has one.
-      if ((rawLt != null && this.#holdsAnyInterfaceValue(rawLt)) ||
-          (rawRt != null && this.#holdsAnyInterfaceValue(rawRt))) {
-        this.pass.wasm.identityOpenSite = true;
-      }
       return;
     }
     let eqLt = if (rawLt != null) unwrapExtensionForEq(this.pass.wasm, rawLt) else null;
@@ -4018,9 +4018,17 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       }
     }
     for (let gt in summary.genericTests) {
-      typeLowerer.discoverType(resolveType(gt.sourceType), model);
-      typeLowerer.discoverType(resolveType(gt.targetType), model);
+      let resolvedSrc = resolveType(gt.sourceType);
+      let resolvedTgt = resolveType(gt.targetType);
+      typeLowerer.discoverType(resolvedSrc, model);
+      typeLowerer.discoverType(resolvedTgt, model);
       this.#noteTypeTest(gt.targetType, gt.sourceType, resolveType);
+      if (isDirectTemplateCheckType(resolvedTgt)) {
+        this.#reachTemplatePattern(resolvedTgt, model, resolveType, gt.isCast);
+        if (gt.isCast) {
+          this.noteStringLiteral(templateFailureMessage(resolvedTgt));
+        }
+      }
     }
 
     // 7. Template-literal / string-pattern runtime matchers.
