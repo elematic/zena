@@ -547,6 +547,14 @@ async function verifyManifestOutputs(
   return true;
 }
 
+/** CLI action invoking a Zebra target, used to validate typed rule kinds. */
+export enum TargetAction {
+  Any,
+  Build,
+  Test,
+  Check,
+}
+
 /** Options for `buildTarget`. Every field is optional. */
 export type BuildOptions = {
   /** Maximum concurrent script executions (`<= 0` uses `defaultParallelism()`). */
@@ -573,6 +581,8 @@ export type BuildOptions = {
   buildRunner?: BuildStepRunner?,
   /** Optional in-process executor for native `"type": "zena:package"` steps. */
   packageRunner?: PackageStepRunner?,
+  /** CLI action (`Build`, `Test`, `Check`, or `Any`) used to validate typed rule kinds. */
+  action?: TargetAction,
 };
 
 /** Options for `watchTarget`. Every field is optional. */
@@ -607,6 +617,8 @@ export type WatchOptions = {
   buildRunner?: BuildStepRunner?,
   /** Optional in-process executor for native `"type": "zena:package"` steps. */
   packageRunner?: PackageStepRunner?,
+  /** CLI action (`Build`, `Test`, `Check`, or `Any`) used to validate typed rule kinds. */
+  action?: TargetAction,
 };
 
 type RunTargetOptions = {
@@ -626,7 +638,54 @@ type RunTargetOptions = {
   testRunner: TestStepRunner?,
   buildRunner: BuildStepRunner?,
   packageRunner: PackageStepRunner?,
+  action: TargetAction,
 };
+
+function validateEntryAction(
+  entryKey: String,
+  configs: Array<ScriptConfig>,
+  action: TargetAction,
+) {
+  if (action == TargetAction.Any) {
+    return;
+  }
+  for (let config in configs) {
+    if (refKey(config.ref) != entryKey) {
+      continue;
+    }
+    let rule = config.rule;
+    if (action == TargetAction.Build && rule is ZenaTestRule) {
+      throw new ConfigError(
+        `target "${entryKey}" is a zena:test target; run it with "zena test" or "zena run"`,
+      );
+    }
+    if (action == TargetAction.Test) {
+      if (rule is ZenaBuildRule) {
+        throw new ConfigError(
+          `target "${entryKey}" is a zena:build target; run it with "zena build" or "zena run"`,
+        );
+      }
+      if (rule is ZenaPackageRule) {
+        throw new ConfigError(
+          `target "${entryKey}" is a zena:package target; run it with "zena build" or "zena run"`,
+        );
+      }
+    }
+    if (action == TargetAction.Check) {
+      if (rule is ZenaTestRule) {
+        throw new ConfigError(
+          `target "${entryKey}" is a zena:test target; run it with "zena test" or "zena run"`,
+        );
+      }
+      if (rule is ZenaBuildRule) {
+        throw new ConfigError(
+          `target "${entryKey}" is a zena:build target; run it with "zena build" or "zena run"`,
+        );
+      }
+    }
+    return;
+  }
+}
 
 async function runTargetOnce(
   root: String,
@@ -650,6 +709,7 @@ async function runTargetOnce(
     testRunner,
     buildRunner,
     packageRunner,
+    action,
   } = options;
   listenSignals();
   let startNs = monotonic() as i64;
@@ -668,6 +728,7 @@ async function runTargetOnce(
     configPathsOut,
     planStatsOut,
   );
+  validateEntryAction(entryKey, loadedConfigs, action);
   let hasExtraArgs = extraArgs != null && extraArgs.length > 0;
   var configs = loadedConfigs;
   if (hasExtraArgs) {
@@ -962,7 +1023,7 @@ export async function buildTarget(
   entry: ScriptRef,
   options: BuildOptions = {},
 ): Future<BuildOutcome> {
-  let {parallelism = 0, force = false, useCache = true} = options;
+  let {parallelism = 0, force = false, useCache = true, action = TargetAction.Any} = options;
   var remoteCache: StepCache? = null;
   if (let {remoteCache as r} = options) {
     remoteCache = r;
@@ -1016,6 +1077,7 @@ export async function buildTarget(
     testRunner,
     buildRunner,
     packageRunner,
+    action,
   });
 }
 
@@ -1159,6 +1221,7 @@ export async function watchTarget(
     useCache = true,
     pollIntervalMs = 150 as i64,
     verbose = false,
+    action = TargetAction.Any,
   } = options;
   var onIteration: ((iteration: i32, outcome: BuildOutcome) => Future<boolean>)? = null;
   if (let {onIteration as cb} = options) {
@@ -1217,6 +1280,7 @@ export async function watchTarget(
         testRunner,
         buildRunner,
         packageRunner,
+        action,
       });
       if (checkSignal() != 0) {
         return outcome;
