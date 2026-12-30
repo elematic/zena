@@ -423,7 +423,13 @@ function captureSlotOf(origin: i32) {
   return CAPTURE_ORIGIN_BASE - origin;
 }
 
-final class OpenCallEdge {
+/**
+ * An instruction of a body that runs `callee`: a call, or a read or an
+ * assignment that runs an accessor. `origins` has one entry for each
+ * value the instruction hands the callee, in the order of the callee's
+ * parameters (`openCallOperands` gives the values themselves).
+ */
+export final class OpenCallEdge {
   inst: i32;
   callee: OpenFunction;
   origins: FixedArray<i32>;
@@ -441,6 +447,23 @@ export final class OpenWriteBound {
   callsReturning = new GrowableArray<OpenCallEdge>();
   callsLeaving = new GrowableArray<OpenCallEdge>();
   var catches = false;
+  /**
+   * The instructions of the body that write into an object themselves,
+   * a field or an element: each instruction, then the value that is
+   * the object. For an analysis that follows where the object came
+   * from (`open-captured-writes.zena`).
+   */
+  var objectWrites: GrowableArray<i32> | null = null;
+
+  noteObjectWrite(inst: i32, object: i32): void {
+    let known = this.objectWrites;
+    if (known == null) {
+      this.objectWrites = growable([inst, object]);
+    } else {
+      known.push(inst);
+      known.push(object);
+    }
+  }
 
   resultDependsOn: OpenStateSet | null {
     get {
@@ -494,26 +517,20 @@ export final class OpenWriteBounds {
   #funcs = new HashMap<String, OpenFunction>();
   #instanceDepGlobalInit = new HashMap<String, boolean>();
 
-  new(this.openProgram, options: OpenWriteOptions | null = null)
+  /**
+   * With `seed` false no bound is computed, and the bounds stay empty:
+   * for a caller that asks only what single bodies do themselves
+   * (`ownBound`), and so does not pay for the whole program.
+   */
+  new(this.openProgram, options: OpenWriteOptions | null = null, seed: boolean = true)
     : options = options ?? new OpenWriteOptions() {
-    // Seed with all functions currently in `openProgram`, and transitively
-    // discover lazily-loaded callees so fixed-point propagation has every
-    // reachable same-package (or cross-package when allowed) body.
-    var processed = 0;
-    while (processed < this.openProgram.functions.length) {
-      let fn = this.openProgram.functions[processed];
-      processed += 1;
-      if (this.#bounds.has(fn.key)) { continue; }
-      this.#funcs[fn.key] = fn;
-      let body = this.openProgram.ensureLowered(fn);
-      if (body != null) {
-        this.#bounds[fn.key] = this.#ownAccesses(fn, body);
-      } else {
-        this.#bounds[fn.key] = this.#bodylessBound(fn);
-      }
+    if (seed) {
+      // Seed with all functions currently in `openProgram`, and transitively
+      // discover lazily-loaded callees so fixed-point propagation has every
+      // reachable same-package (or cross-package when allowed) body.
+      this.#processNewFunctions();
+      this.#converge();
     }
-
-    this.#converge();
   }
 
   of(func: OpenFunction): inline (true, OpenWriteBound) | (false, _) {
@@ -593,6 +610,17 @@ export final class OpenWriteBounds {
     }
     this.#instanceDepGlobalInit[gKey] = result;
     return result;
+  }
+
+  /**
+   * What the body of `func` does itself, with nothing taken in from the
+   * functions it calls: its own reads and writes, and its calls as
+   * `callsLeaving`. Null when `func` has no body. The result is not
+   * kept.
+   */
+  ownBound(func: OpenFunction): OpenWriteBound | null {
+    let body = this.openProgram.ensureLowered(func);
+    return if (body != null) this.#ownAccesses(func, body) else null;
   }
 
   /** Ensures `func` (and any newly discovered callees) has a converged bound. */
@@ -970,6 +998,7 @@ export final class OpenWriteBounds {
         if (op == IrOp.array_set || op == IrOp.array_copy) {
           let start = body.a[inst];
           let cause = new OpenCause(func, inst, null);
+          bound.noteObjectWrite(inst, body.extra[start]);
           for (let set in written) {
             addOpenElements(set, body, kinds, body.extra[start], cause);
           }
@@ -1141,6 +1170,7 @@ export final class OpenWriteBounds {
       let owner = declaringClassOfField(ct, ref.key) ?? ct;
       let fieldKey = new OpenFieldKey(owner, canonicalFieldNameOf(ct, ref.key), true);
       let cause = new OpenCause(func, inst, null);
+      bound.noteObjectWrite(inst, body.extra[start]);
       for (let set in written) {
         addOpenField(set, fieldKey, recvOrigin, cause);
       }
@@ -1360,6 +1390,9 @@ export final class OpenWriteBounds {
           let cause = new OpenCause(func, inst, null);
           if (isWrite) {
             let fk = new OpenFieldKey(owner, key, true);
+            if (argc > 0) {
+              bound.noteObjectWrite(inst, body.extra[start + 1]);
+            }
             for (let set in written) { addOpenField(set, fk, recvOrigin, cause); }
           } else if (fieldInfo == null || fieldInfo.isMutable) {
             let fk = new OpenFieldKey(owner, key, true);
@@ -1438,6 +1471,9 @@ export final class OpenWriteBounds {
           return;
         }
         if (key == '[]=' || key == 'set' || key == 'fill' || key == 'copyFrom' || key == 'swap') {
+          if (argc > 0) {
+            bound.noteObjectWrite(inst, body.extra[start + 1]);
+          }
           if (recvOrigin != NEW_OBJECT) {
             for (let set in written) {
               addOpenPlace(set.elements, recvOrigin, cause);
@@ -1469,7 +1505,7 @@ export final class OpenWriteBounds {
         }
       }
       case OpenRefIntrinsic {name}: {
-        this.#handleIntrinsic(func, body, kinds, inst, name, written, read);
+        this.#handleIntrinsic(func, body, kinds, bound, inst, name, written, read);
       }
       case OpenRefCellGet: {
         let start = body.a[inst];
@@ -1592,6 +1628,7 @@ export final class OpenWriteBounds {
     func: OpenFunction,
     body: OpenBody,
     kinds: FixedArray<i32>,
+    bound: OpenWriteBound,
     inst: i32,
     name: String,
     written: FixedArray<OpenStateSet>,
@@ -1613,6 +1650,7 @@ export final class OpenWriteBounds {
     if (name == '__array_set' || name == '__byte_array_set' || name == 'array.set' ||
         name == 'array.fill' || name.startsWith('array.init')) {
       if (argc > 0) {
+        bound.noteObjectWrite(inst, body.extra[start + 1]);
         for (let set in written) {
           addOpenElements(set, body, kinds, body.extra[start + 1], cause);
         }
@@ -1623,6 +1661,7 @@ export final class OpenWriteBounds {
     }
     if (name == '__byte_array_copy' || name == 'array.copy') {
       if (argc >= 3) {
+        bound.noteObjectWrite(inst, body.extra[start + 1]);
         for (let set in written) {
           addOpenElements(set, body, kinds, body.extra[start + 1], cause);
         }
@@ -2359,6 +2398,36 @@ function openOriginOf(body: OpenBody, kinds: FixedArray<i32>, value: i32): i32 {
     }
   }
   return ANY_OBJECT;
+}
+
+/**
+ * The values that the instruction of an `OpenCallEdge` hands its
+ * callee, in the order of the edge's `origins`: the object for a read
+ * that runs a getter, the object and the value for an assignment that
+ * runs a setter, the value for an assignment of a module accessor, both
+ * sides of an `==`, and the counted arguments of every other call, the
+ * receiver first.
+ */
+export function openCallOperands(body: OpenBody, inst: i32): FixedArray<i32> {
+  let op = body.op(inst);
+  if (op == IrOp.open_member_get || op == IrOp.global_set) {
+    let one: FixedArray<i32> = [body.a[inst]];
+    return one;
+  }
+  if (op == IrOp.global_get) {
+    return new FixedArray<i32>(0, -1);
+  }
+  let start = body.a[inst];
+  if (op == IrOp.open_member_set || op == IrOp.open_eq) {
+    let two: FixedArray<i32> = [body.extra[start], body.extra[start + 1]];
+    return two;
+  }
+  let count = body.extra[start];
+  let operands = new FixedArray<i32>(count, -1);
+  for (var i = 0; i < count; i += 1) {
+    operands[i] = body.extra[start + 1 + i];
+  }
+  return operands;
 }
 
 function collectCallArgOrigins(body: OpenBody, kinds: FixedArray<i32>, inst: i32): FixedArray<i32> {

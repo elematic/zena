@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposal. Steps 1 to 4 of its
+Proposal. Steps 1 to 5 of its
 [implementation order](#implementation-order) are built. A module
 variable and a
 `static` field can be declared `local`
@@ -21,7 +21,9 @@ every function that gets the type, so the first example below is an
 error today. `run` and `map` of a `WorkerPool` take a function of a
 `sendable` type, and the library type `SendableFunction<F>`, which
 they took before, is removed. The error for a closure that changes an
-object it captured (step 5) is not built.
+object it captured is built too, for the writes the compiler can
+trace back to the captured variable
+([What the compiler checks](#what-the-compiler-checks)).
 
 Five things in this document are decided.
 [Decision 4 of concurrency.md](./concurrency.md#decisions) records two
@@ -255,25 +257,88 @@ and these rules are built today:
 an object that it reaches from a captured variable, through any number
 of fields, in its body or in a function it calls. The worker would
 change its copy, and the object in the instance that sent the closure
-would stay as it was. This rule is decided and not built
-([concurrency.md](./concurrency.md#closures-that-cross)). It is
-checked for each closure by itself: the compiler follows the objects
-that the closure's captured variables hold through the calls the body
-makes. The compiler's analysis of writes follows the objects that a
-function's parameters hold, and it cannot follow a closure's captured
-variables yet. One cost is known: a closure that sorts the array it
-captured and returns it is an error, and the author has to call a
-function that returns a sorted copy.
+would stay as it was. The rule is decided
+([concurrency.md](./concurrency.md#closures-that-cross)):
 
-A write through a parameter is proposed to be allowed
-([decision 6](#decisions)). In
+```zena
+let totals = new GrowableArray<i32>();
+await pool.run(() => {
+  totals.push(hashFile(path)); // error: the worker's copy of `totals` grows
+});
+```
+
+The error is at the closure. It names the captured variable and the
+calls that lead to the write: "This closure crosses to another
+instance, and it calls 'push', which writes an element of an array.
+That writes to an object the closure reached from 'totals', which it
+captured."
+
+The check is built
+([open-captured-writes.zena](../../packages/compiler/src/lib/codegen/ir/open-captured-writes.zena))
+for the writes that the compiler can trace back to a captured
+variable. It looks at each closure that crosses and captured
+something. For every assignment to a field or to an array element, in
+the closure's body and in the functions the body calls, it works out
+where the body got the object that is assigned to. The assignment is
+an error when the object came from a captured variable by these steps:
+
+- a read of a field, of an array element, or of a part of a tuple or a
+  record;
+- a cast, and a `for`-in over an array or a collection;
+- a local variable, including one that holds either of two objects
+  after an `if`;
+- a call that takes the object, as its receiver or as an argument. The
+  compiler goes on in the function that is called, to any depth. For a
+  call through an interface it goes on in the method of every class of
+  the program that implements the interface;
+- the result of a call, when the function returns an argument or an
+  object it read out of one, as a lookup in a map does;
+- a closure that the body creates. The compiler treats the new closure
+  as called, and goes on from the variables that the new closure
+  captured.
+
+An object that came from a captured variable in another way is not
+traced, and a write to it compiles: the worker changes its copy and
+nothing says so. These are the known cases:
+
+- A callback writes through its own parameter:
+  `items.map((item) => { item.count += 1; return item; })` for a
+  captured `items`. `map` calls the callback through the parameter
+  that holds it, and the compiler does not trace an object into a
+  call of that kind. So it does not know that `item` is an element of
+  `items`.
+- The closure puts a captured object into an object or an array that
+  it made, reads the object back out, and writes to it.
+- The closure hands a captured object to a function value that it did
+  not create, such as one it read from a field, and that function
+  writes to the object.
+- The closure assigns a captured object to a local `var` inside a
+  `try`, and writes to the object through that variable. A local
+  variable that is assigned inside a `try` is not traced.
+
+So every error is for a write that the compiler traced from the
+captured variable to the assignment. Where a local variable holds
+either of two objects after an `if`, and one of them came from a
+captured variable, a write through it is an error whichever branch
+the program takes. Some writes to a captured object are not errors.
+[Decision 9](#decisions) is whether to report only what was traced, as
+now, or every write that the compiler cannot rule out.
+
+One cost of forbidding these writes is known: a closure that sorts
+the array it captured and returns it is an error, and the author has
+to call a function that returns a sorted copy.
+
+A write through a parameter of the function that crosses compiles,
+and the proposal is to keep it so ([decision 6](#decisions)). In
 `pool.map(buffers, (buffer) => fill(buffer))`, each worker fills its
 own copy of a buffer, and the arrays in `buffers` stay as they were.
 That write is lost as a write through a captured variable is. The
-recommendation rests on how the two read. A captured variable has the
-name of a variable a few lines above the closure, and a reader expects
-a write to it to show there. A parameter is a new name for a value
-that the function was handed. Forbidding the write would also make a
+recommendation rests on what a person reading the program expects. A
+captured variable has the name of a variable a few lines above the
+closure, and the reader expects a write to it to show in that
+variable after the call. A parameter is a new name for a value that
+the function was handed, and the reader has no such variable in
+view. Forbidding the write would also make a
 top-level function an error at `pool.map` whenever it writes to its
 parameter.
 
@@ -283,8 +348,8 @@ The type checker has the type as the sections above describe it
 ([sendable-function.zena](../../packages/compiler/src/lib/checker/sendable-function.zena)):
 the syntax, the four ways to get a value, and both subtype rules. The
 checks of what a closure captures, and the check of module state
-([Reach](#reach)), run wherever a function gets the type. The check of
-what a function writes is not built. Four choices were made while
+([Reach](#reach)), run wherever a function gets the type, and so does
+the check of what a closure writes. Four choices were made while
 building:
 
 - **`sendable` is not a reserved word.** The parser reads it as a
@@ -832,18 +897,20 @@ and the recommendation where it is not. Rows 1 to 4 are decided.
 The others are open, and the sections above describe the first option
 of each.
 The decided rule for a write through a captured value has no row here:
-it is part of decision 4 of concurrency.md.
+it is part of decision 4 of concurrency.md. Row 9 is about how much of
+it the compiler enforces.
 
-| #   | Question                                                        | Options                                                                                                                                                                                                                                                                                                                                      |
-| --- | --------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1   | What code that runs in a worker may do with module state        | **It may not read or assign ordinary module state, in the body of a function that crosses or in anything that body calls.** / Only the body is checked: one helper function defeats it. / Module variables are allowed: lost writes compile.                                                                                                 |
-| 2   | How the check treats a call whose target the body does not name | **By reach: every function value and object in a worker was made by code in the reach or came in a message.** No modifier on declarations or interface members. / A declared promise, `sendable` on interface members and on the types of function parameters: errors at the class that breaks it, and a modifier on most interface members. |
-| 3   | How a program writes the type of a function that can be sent    | **A modifier of a function type, `sendable (item: A) => R`,** a subtype of the ordinary type, with `sendable` before an arrow for a value that has no annotation. / The library type `SendableFunction<F>` that `run` took before. / Only the generic type `Isolated<Worker, F>` of isolated-functions.md, with no modifier.                 |
-| 4   | The word for module state that each instance has its own of     | **`local`**, after "thread-local": `local var`, `local let`, `static local var`. It can be misread as a variable inside a function. / `worker var`: the first instance has one too, and it is not called a worker. / A decorator, `@local`.                                                                                                  |
-| 5   | Whether a `sendable` function is a Sendable value               | **Yes, in a later step.** A channel could then carry one, a record could hold one, and a closure that crosses could capture one. / No: a function crosses only through `zena:worker`'s own functions, as today.                                                                                                                              |
-| 6   | A write through a parameter of a function that crosses          | **Allowed.** A parameter is a new name for a value the function was handed, and a top-level function that writes to its parameter can be passed by name. / An error, as a write through a captured value is: the write is lost in the same way.                                                                                              |
-| 7   | A module `let` whose initializer calls a host function          | **It counts as module state,** so worker code reads it only when it is `local`. / It is a constant when its type is: `let started = now()` then has a different value in each instance and nothing says so.                                                                                                                                  |
-| 8   | When `readonly` function types are built                        | **After `sendable`, when a contract clause has to pass an arrow function,** with the same syntax and conversion rules. / Together with `sendable`. / Not at all: a read-only function stays unable to call a function value.                                                                                                                 |
+| #   | Question                                                        | Options                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| --- | --------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | What code that runs in a worker may do with module state        | **It may not read or assign ordinary module state, in the body of a function that crosses or in anything that body calls.** / Only the body is checked: one helper function defeats it. / Module variables are allowed: lost writes compile.                                                                                                                                                                                                                                                                                                                                                                                |
+| 2   | How the check treats a call whose target the body does not name | **By reach: every function value and object in a worker was made by code in the reach or came in a message.** No modifier on declarations or interface members. / A declared promise, `sendable` on interface members and on the types of function parameters: errors at the class that breaks it, and a modifier on most interface members.                                                                                                                                                                                                                                                                                |
+| 3   | How a program writes the type of a function that can be sent    | **A modifier of a function type, `sendable (item: A) => R`,** a subtype of the ordinary type, with `sendable` before an arrow for a value that has no annotation. / The library type `SendableFunction<F>` that `run` took before. / Only the generic type `Isolated<Worker, F>` of isolated-functions.md, with no modifier.                                                                                                                                                                                                                                                                                                |
+| 4   | The word for module state that each instance has its own of     | **`local`**, after "thread-local": `local var`, `local let`, `static local var`. It can be misread as a variable inside a function. / `worker var`: the first instance has one too, and it is not called a worker. / A decorator, `@local`.                                                                                                                                                                                                                                                                                                                                                                                 |
+| 5   | Whether a `sendable` function is a Sendable value               | **Yes, in a later step.** A channel could then carry one, a record could hold one, and a closure that crosses could capture one. / No: a function crosses only through `zena:worker`'s own functions, as today.                                                                                                                                                                                                                                                                                                                                                                                                             |
+| 6   | A write through a parameter of a function that crosses          | **Allowed.** A parameter is a new name for a value the function was handed, and a top-level function that writes to its parameter can be passed by name. / An error, as a write through a captured value is: the write is lost in the same way.                                                                                                                                                                                                                                                                                                                                                                             |
+| 7   | A module `let` whose initializer calls a host function          | **It counts as module state,** so worker code reads it only when it is `local`. / It is a constant when its type is: `let started = now()` then has a different value in each instance and nothing says so.                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| 8   | When `readonly` function types are built                        | **After `sendable`, when a contract clause has to pass an arrow function,** with the same syntax and conversion rules. / Together with `sendable`. / Not at all: a read-only function stays unable to call a function value.                                                                                                                                                                                                                                                                                                                                                                                                |
+| 9   | Which writes through a captured value are errors                | **The writes the compiler traced from the captured variable** ([What the compiler checks](#what-the-compiler-checks)). Every error is for a traced write, and some writes to a captured object compile. This is what is built. / Every write, unless the compiler can show that the object written to was made by the closure. No write to a captured object compiles, and some closures that write only to their own objects are errors: one that calls a function value it did not create, which the compiler has to assume writes to a captured object, and one that fills a list it read back out of an object it made. |
 
 ## Implementation order
 
@@ -866,8 +933,10 @@ it is part of decision 4 of concurrency.md.
    is removed. This step is built
    ([What is built of the type](#what-is-built-of-the-type),
    [Representation](#representation)).
-5. The error for a write through a captured value.
+5. The error for a write through a captured value. This step is built
+   for the writes the compiler can trace
+   ([What the compiler checks](#what-the-compiler-checks)).
 6. A `sendable` function as a Sendable value, if decision 5 is yes.
 
-Each step lands with tests under `tests/language/`, and steps 3 and 4
+Each step lands with tests under `tests/language/`, and steps 3 to 5
 with changes to the language reference and the website.

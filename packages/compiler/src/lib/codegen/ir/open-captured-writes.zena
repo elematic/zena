@@ -1,0 +1,520 @@
+/**
+ * Which of the objects that a closure captured it writes to
+ * (`docs/design/sendable-functions.md`, "What the function writes").
+ *
+ * A closure that crosses to a worker gets a copy of each variable it
+ * captured. A write to an object it reaches from such a variable
+ * changes the copy, so it is an error. `OpenCapturedWrites` finds the
+ * writes on pre-reachability Open ZIR, with zero
+ * `wasm.zena`/`wasm-module.zena` imports.
+ *
+ * It keeps two facts for each body it comes to (`ObjectFlow`). A body
+ * starts with its parameters and, for a closure, its captured
+ * variables: these are its roots.
+ *
+ * - The roots it writes through: a field or an element that the body
+ *   assigns is in an object the body reached from the root.
+ * - The roots its result is reached from.
+ *
+ * An object is reached from a root when the body reads it out of the
+ * root's value: through casts, fields, array elements, the parts of
+ * tuples and records, a `for`-in over it, a branch that joins two
+ * values, and the result of a call whose callee returns part of an
+ * argument. A call hands the callee's facts to the caller: a callee
+ * that writes through its second parameter writes through the roots of
+ * the caller's second argument. A closure that a body creates counts as
+ * called, and its captured variables are the values the body put in
+ * its context.
+ *
+ * The analysis reports a write only when it followed the object from
+ * the root to the write, so it does not report these:
+ *
+ * - a write in a callback through the callback's own parameter, as in
+ *   `items.forEach((item) => { item.count += 1; })`;
+ * - a write to an object that the body read back out of an object or
+ *   an array it made, or out of a tuple or a record with a second part
+ *   that can change (`soleWritablePart`);
+ * - a write through a `var` that `promoteOpenVars` left in a slot, such
+ *   as one that is assigned in a `try`;
+ * - a write under a call that `OpenWriteBounds` does not resolve to a
+ *   body, such as a call of a function value.
+ */
+import { HashMap } from 'zena:collections';
+import { growable } from 'zena:core';
+import {
+  OpenBody, OpenRef, OpenRefArrayMethod, OpenRefArrayPatOp, OpenRefBoolTupleAdapt,
+  OpenRefCellGet, OpenRefCellNew, OpenRefClosureCtxGet, OpenRefClosureNew,
+  OpenRefFunc, OpenRefGenericAs, OpenRefIfacePack, OpenRefIfaceRepack,
+  OpenRefIfaceUnwrap, OpenRefInlineBox, OpenRefInlineConvert, OpenRefInlineGet,
+  OpenRefInlineRecordNew, OpenRefInlineTupleNew, OpenRefInlineUnbox,
+  OpenRefInterfaceMethod, OpenRefIntrinsic, OpenRefIterElem, OpenRefIterInit,
+  OpenRefIterNext, OpenRefMember, OpenRefRecordAdapt, OpenRefRecordField,
+  OpenRefRecordNew, OpenRefRecordSpread, OpenRefRecordUnionAdapt,
+  OpenRefRecordUnionField, OpenRefStaticMethod, OpenRefSuperMember,
+  OpenRefSuperMethod, OpenRefTupleAdapt, OpenRefTupleGet, OpenRefTupleNew,
+  OpenRefTupleRest, OpenRefTupleSpread, OpenRefUnwrapUnionPair, OpenSemantic,
+} from './open-ir.zena';
+import { OpenFunction, OpenProgram } from './open-program.zena';
+import {
+  OpenCause, OpenWriteBounds, isImmutableType, lookupFieldInfo, openCallOperands,
+} from './open-writes.zena';
+import { IrOp, isIrTerminator } from './opcodes.zena';
+
+/**
+ * A root is a number: a parameter is its index, and the captured
+ * variable in slot `slot` of a closure's context is `-1 - slot`.
+ */
+function captureRoot(slot: i32) {
+  return -1 - slot;
+}
+
+/** An instruction of a body that runs, or creates, the body of `target`. */
+final class FlowEdge {
+  inst: i32;
+  target: ObjectFlow;
+
+  new(this.inst, this.target);
+}
+
+/** One body, and what the analysis knows about it so far. */
+final class ObjectFlow {
+  fn: OpenFunction;
+  var body: OpenBody | null = null;
+  /** `OpenWriteBound.objectWrites` of the body. */
+  var writes: GrowableArray<i32> | null = null;
+  calls = new GrowableArray<FlowEdge>();
+  closures = new GrowableArray<FlowEdge>();
+  /** The values the body returns. A tail call is its own instruction. */
+  returned = new GrowableArray<i32>();
+  /** The bodies that call or create this one, which a new fact here can change. */
+  dependents = new GrowableArray<ObjectFlow>();
+  var queued = false;
+
+  writtenRoots = new GrowableArray<i32>();
+  writtenCauses = new GrowableArray<OpenCause>();
+  returnedRoots = new GrowableArray<i32>();
+
+  var #callsAt: HashMap<i32, GrowableArray<ObjectFlow>> | null = null;
+  var #incoming: HashMap<i32, GrowableArray<i32>> | null = null;
+
+  new(this.fn);
+
+  /** The bodies that the instruction `inst` runs. */
+  calleesAt(inst: i32): GrowableArray<ObjectFlow> | null {
+    var byInst = this.#callsAt;
+    if (byInst == null) {
+      byInst = new HashMap<i32, GrowableArray<ObjectFlow>>();
+      for (let call in this.calls) {
+        if (let (true, known) = byInst.get(call.inst)) {
+          known.push(call.target);
+        } else {
+          byInst[call.inst] = growable([call.target]);
+        }
+      }
+      this.#callsAt = byInst;
+    }
+    return byInst.get(inst) ?? null;
+  }
+
+  /** The values that branches pass for `parameter`, a parameter of a block other than the first. */
+  incomingOf(parameter: i32): GrowableArray<i32> | null {
+    var byParameter = this.#incoming;
+    if (byParameter == null) {
+      byParameter = new HashMap<i32, GrowableArray<i32>>();
+      let body = this.body;
+      if (body != null) {
+        for (let block in body.blocks) {
+          let insts = block.insts;
+          if (insts.length == 0) { continue; }
+          let last = insts[insts.length - 1];
+          if (!isIrTerminator(body.op(last))) { continue; }
+          for (let successor in body.successors(last)) {
+            let parameters = body.blocks[successor.target].params;
+            for (var k = 0; k < successor.argCount && k < parameters.length; k += 1) {
+              let passed = body.extra[successor.argStart + k];
+              if (let (true, known) = byParameter.get(parameters[k])) {
+                known.push(passed);
+              } else {
+                byParameter[parameters[k]] = growable([passed]);
+              }
+            }
+          }
+        }
+      }
+      this.#incoming = byParameter;
+    }
+    return byParameter.get(parameter) ?? null;
+  }
+}
+
+/** A write by a closure to an object it reached from a variable it captured. */
+export final class CapturedWrite {
+  /**
+   * The captured variable's slot in the closure's context: its place
+   * among the variables that `analyzeCaptures` lists, after `this`
+   * when the closure captures it.
+   */
+  slot: i32;
+  /** The instruction that writes, under the calls that lead to it. */
+  cause: OpenCause;
+
+  new(this.slot, this.cause);
+}
+
+/**
+ * The writes of closures to objects they reached from the variables
+ * they captured, over one `OpenProgram`. The facts of every body it
+ * comes to are kept, so asking about a second closure costs only the
+ * bodies the first did not lead to.
+ */
+export final class OpenCapturedWrites {
+  #program: OpenProgram;
+  /** Resolves the calls of a body. It keeps no bounds of its own. */
+  #resolver: OpenWriteBounds;
+  #flows = new HashMap<String, ObjectFlow>();
+  #unbuilt = new GrowableArray<ObjectFlow>();
+  #work = new GrowableArray<ObjectFlow>();
+  #seen = new GrowableArray<i32>();
+  #stack = new GrowableArray<i32>();
+
+  new(this.#program) : #resolver = new OpenWriteBounds(this.#program, null, false);
+
+  /** The writes of `closure`, one for each captured variable it writes through. */
+  of(closure: OpenFunction): GrowableArray<CapturedWrite> {
+    let flow = this.#flowOf(closure);
+    this.#settle();
+    let found = new GrowableArray<CapturedWrite>();
+    for (var i = 0; i < flow.writtenRoots.length; i += 1) {
+      let root = flow.writtenRoots[i];
+      if (root < 0) {
+        found.push(new CapturedWrite(-1 - root, flow.writtenCauses[i]));
+      }
+    }
+    return found;
+  }
+
+  #flowOf(fn: OpenFunction): ObjectFlow {
+    if (let (true, known) = this.#flows.get(fn.key)) {
+      return known;
+    }
+    let flow = new ObjectFlow(fn);
+    this.#flows[fn.key] = flow;
+    this.#unbuilt.push(flow);
+    return flow;
+  }
+
+  /** Reads the body of `flow`: its writes, its calls, the closures it creates and what it returns. */
+  #build(flow: ObjectFlow): void {
+    let fn = flow.fn;
+    let body = this.#program.ensureLowered(fn);
+    let bound = this.#resolver.ownBound(fn);
+    if (body == null || bound == null) { return; }
+    flow.body = body;
+    flow.writes = bound.objectWrites;
+    for (let edge in bound.callsLeaving) {
+      // The facts of the callee are about its parameters by index, so
+      // the instruction has to hand it one value for each.
+      if (openCallOperands(body, edge.inst).length != edge.origins.length) { continue; }
+      let callee = this.#flowOf(edge.callee);
+      flow.calls.push(new FlowEdge(edge.inst, callee));
+      callee.dependents.push(flow);
+    }
+    for (let block in body.blocks) {
+      for (let inst in block.insts) {
+        let op = body.op(inst);
+        if (op == IrOp.call) {
+          let ref = refOf(body, inst);
+          if (ref is OpenRefClosureNew) {
+            let created = this.#program.resolveClosureRef(
+              fn.unitPath, ref, fn.classType ?? fn.lexicalClass,
+            );
+            if (created != null) {
+              let closure = this.#flowOf(created);
+              flow.closures.push(new FlowEdge(inst, closure));
+              closure.dependents.push(flow);
+            }
+          }
+        } else if (op == IrOp.ret) {
+          if (body.a[inst] >= 0) {
+            flow.returned.push(body.a[inst]);
+          }
+        } else if (op == IrOp.ret_multi) {
+          for (let value in openCallOperands(body, inst)) {
+            flow.returned.push(value);
+          }
+        } else if (op == IrOp.ret_call || op == IrOp.open_ret_method_call) {
+          flow.returned.push(inst);
+        }
+      }
+    }
+  }
+
+  /** Builds every body that waits, and takes facts from callees to callers until none is new. */
+  #settle(): void {
+    while (this.#unbuilt.length > 0) {
+      let flow = this.#unbuilt.pop();
+      this.#build(flow);
+      flow.queued = true;
+      this.#work.push(flow);
+    }
+    while (this.#work.length > 0) {
+      let flow = this.#work.pop();
+      flow.queued = false;
+      if (this.#update(flow)) {
+        for (let dependent in flow.dependents) {
+          if (!dependent.queued) {
+            dependent.queued = true;
+            this.#work.push(dependent);
+          }
+        }
+      }
+    }
+  }
+
+  /** Works out the facts of `flow` again. Returns whether it found a new one. */
+  #update(flow: ObjectFlow): boolean {
+    let body = flow.body;
+    if (body == null) { return false; }
+    let fn = flow.fn;
+    var grew = false;
+
+    let writes = flow.writes;
+    if (writes != null) {
+      for (var i = 0; i + 1 < writes.length; i += 2) {
+        let inst = writes[i];
+        for (let root in this.#rootsOf(flow, body, writes[i + 1])) {
+          if (!flow.writtenRoots.contains(root)) {
+            flow.writtenRoots.push(root);
+            flow.writtenCauses.push(new OpenCause(fn, inst, null));
+            grew = true;
+          }
+        }
+      }
+    }
+
+    // A callee that writes through a parameter writes through the
+    // roots of the argument.
+    for (let call in flow.calls) {
+      let callee = call.target;
+      if (callee.writtenRoots.length == 0) { continue; }
+      let operands = openCallOperands(body, call.inst);
+      for (var i = 0; i < callee.writtenRoots.length; i += 1) {
+        let parameter = callee.writtenRoots[i];
+        if (parameter < 0 || parameter >= operands.length) { continue; }
+        for (let root in this.#rootsOf(flow, body, operands[parameter])) {
+          if (!flow.writtenRoots.contains(root)) {
+            flow.writtenRoots.push(root);
+            flow.writtenCauses.push(new OpenCause(fn, call.inst, callee.writtenCauses[i]));
+            grew = true;
+          }
+        }
+      }
+    }
+
+    // A closure that writes through a captured variable writes through
+    // the roots of the value this body put in that slot of its context.
+    for (let creation in flow.closures) {
+      let closure = creation.target;
+      if (closure.writtenRoots.length == 0) { continue; }
+      let operands = openCallOperands(body, creation.inst);
+      for (var i = 0; i < closure.writtenRoots.length; i += 1) {
+        let slot = -1 - closure.writtenRoots[i];
+        if (slot < 0 || slot >= operands.length) { continue; }
+        for (let root in this.#rootsOf(flow, body, operands[slot])) {
+          if (!flow.writtenRoots.contains(root)) {
+            flow.writtenRoots.push(root);
+            flow.writtenCauses.push(new OpenCause(fn, creation.inst, closure.writtenCauses[i]));
+            grew = true;
+          }
+        }
+      }
+    }
+
+    for (let value in flow.returned) {
+      for (let root in this.#rootsOf(flow, body, value)) {
+        if (!flow.returnedRoots.contains(root)) {
+          flow.returnedRoots.push(root);
+          grew = true;
+        }
+      }
+    }
+    return grew;
+  }
+
+  /** The roots of `flow` that the object `value` is reached from. */
+  #rootsOf(flow: ObjectFlow, body: OpenBody, value: i32): GrowableArray<i32> {
+    let roots = new GrowableArray<i32>();
+    let seen = this.#seen;
+    let stack = this.#stack;
+    seen.clear();
+    stack.clear();
+    stack.push(value);
+    let count = body.instCount();
+    while (stack.length > 0) {
+      var current = stack.pop();
+      while (current >= 0 && current < count && !seen.contains(current)) {
+        seen.push(current);
+        current = this.#step(flow, body, current, roots, stack);
+      }
+    }
+    return roots;
+  }
+
+  /**
+   * One step back from `value` towards the roots. Returns the value
+   * that `value` was read out of, or -1 when there is none or several:
+   * several are pushed on `stack`, and a root is added to `roots`.
+   */
+  #step(
+    flow: ObjectFlow,
+    body: OpenBody,
+    value: i32,
+    roots: GrowableArray<i32>,
+    stack: GrowableArray<i32>,
+  ): i32 {
+    let op = body.op(value);
+    if (op == IrOp.param) {
+      let parameters = body.blocks[0].params;
+      for (var index = 0; index < parameters.length; index += 1) {
+        if (parameters[index] == value) {
+          addRoot(roots, index);
+          return -1;
+        }
+      }
+      let incoming = flow.incomingOf(value);
+      if (incoming != null) {
+        for (let passed in incoming) {
+          stack.push(passed);
+        }
+      }
+      return -1;
+    }
+    if (op == IrOp.ref_cast || op == IrOp.ref_as_non_null || op == IrOp.open_type_cast ||
+        op == IrOp.array_get || op == IrOp.array_get_u || op == IrOp.array_get_s ||
+        op == IrOp.mv_get) {
+      return body.a[value];
+    }
+    if (op == IrOp.open_member_get) {
+      let ref = refOf(body, value);
+      if (ref is OpenRefMember) {
+        let ct = ref.classType;
+        if (ct != null && lookupFieldInfo(ct, ref.key) != null) {
+          stack.push(body.a[value]);
+        }
+      }
+      // A getter, when the member has one.
+      this.#resultOfCall(flow, body, value, stack);
+      return -1;
+    }
+    if (op == IrOp.open_method_call || op == IrOp.open_ret_method_call) {
+      this.#resultOfCall(flow, body, value, stack);
+      return -1;
+    }
+    if (op != IrOp.call && op != IrOp.ret_call) {
+      return -1;
+    }
+    let ref = refOf(body, value);
+    if (ref == null) { return -1; }
+    match (ref) {
+      case OpenRefClosureCtxGet {fieldIndex}: {
+        addRoot(roots, captureRoot(fieldIndex));
+        return -1;
+      }
+      // A view of the same object, or a read out of it.
+      case OpenRefGenericAs | OpenRefIfacePack | OpenRefIfaceRepack | OpenRefIfaceUnwrap |
+          OpenRefUnwrapUnionPair | OpenRefInlineConvert | OpenRefInlineBox |
+          OpenRefInlineUnbox | OpenRefRecordAdapt | OpenRefRecordUnionAdapt |
+          OpenRefTupleAdapt | OpenRefBoolTupleAdapt | OpenRefTupleGet | OpenRefRecordField |
+          OpenRefRecordUnionField | OpenRefInlineGet | OpenRefCellGet | OpenRefCellNew |
+          OpenRefIterInit | OpenRefIterNext | OpenRefIterElem: {
+        return firstOperand(body, value);
+      }
+      case OpenRefArrayPatOp {kind}: {
+        return if (kind == 1) firstOperand(body, value) else -1;
+      }
+      case OpenRefArrayMethod {key}: {
+        return if (key == '[]' || key == 'get') firstOperand(body, value) else -1;
+      }
+      case OpenRefIntrinsic {name}: {
+        if (name == '__array_get' || name.startsWith('array.get')) {
+          return firstOperand(body, value);
+        }
+        return -1;
+      }
+      // A tuple or a record cannot be written to, so what matters of a
+      // new one is the objects in it.
+      case OpenRefTupleNew | OpenRefTupleSpread | OpenRefTupleRest | OpenRefRecordNew |
+          OpenRefRecordSpread | OpenRefInlineTupleNew | OpenRefInlineRecordNew: {
+        return soleWritablePart(body, value);
+      }
+      case OpenRefFunc | OpenRefStaticMethod | OpenRefSuperMethod | OpenRefInterfaceMethod |
+          OpenRefSuperMember: {
+        this.#resultOfCall(flow, body, value, stack);
+        return -1;
+      }
+      case _: {
+        return -1;
+      }
+    }
+  }
+
+  /**
+   * The result of the call `inst` is reached from an argument when a
+   * callee's result is reached from that parameter.
+   */
+  #resultOfCall(flow: ObjectFlow, body: OpenBody, inst: i32, stack: GrowableArray<i32>): void {
+    let callees = flow.calleesAt(inst);
+    if (callees == null) { return; }
+    var operands: FixedArray<i32> | null = null;
+    for (let callee in callees) {
+      for (let parameter in callee.returnedRoots) {
+        if (parameter < 0) { continue; }
+        var handed = operands;
+        if (handed == null) {
+          handed = openCallOperands(body, inst);
+          operands = handed;
+        }
+        if (parameter < handed.length) {
+          stack.push(handed[parameter]);
+        }
+      }
+    }
+  }
+}
+
+function addRoot(roots: GrowableArray<i32>, root: i32): void {
+  if (!roots.contains(root)) {
+    roots.push(root);
+  }
+}
+
+function refOf(body: OpenBody, inst: i32): OpenRef | null {
+  let index = body.b[inst];
+  return if (index >= 0 && index < body.refTable.length) body.refTable[index] else null;
+}
+
+/**
+ * The part of the new tuple or record `inst` that a write can go
+ * through, when exactly one part can hold an object that changes: the
+ * value of `(true, value)`. It is -1 for a tuple of two such parts. A
+ * read out of that tuple may give either, and the analysis does not
+ * follow which, so that a write to one part is not reported as a write
+ * to the other.
+ */
+function soleWritablePart(body: OpenBody, inst: i32): i32 {
+  var sole = -1;
+  for (let part in openCallOperands(body, inst)) {
+    if (part < 0 || part >= body.instCount()) { continue; }
+    let type = body.resultType(part);
+    if (type is OpenSemantic && isImmutableType(type.type)) { continue; }
+    if (sole >= 0) { return -1; }
+    sole = part;
+  }
+  return sole;
+}
+
+/** The first of the counted operands of a call, or -1 when it has none. */
+function firstOperand(body: OpenBody, inst: i32): i32 {
+  let start = body.a[inst];
+  return if (body.extra[start] > 0) body.extra[start + 1] else -1;
+}

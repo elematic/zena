@@ -477,7 +477,9 @@ work();
 
 Such an arrow captures only `let` variables of Sendable types, and the
 other instance gets a copy of each. Neither it nor anything it calls may
-use a library variable that can change, unless the variable is `local`. A
+use a library variable that can change, unless the variable is `local`, or
+write to an object reached from a captured variable, since the write would
+change the copy. A
 value of an ordinary function type never becomes `sendable`, and a
 `sendable () => Dog` is not a `sendable () => Animal`.
 

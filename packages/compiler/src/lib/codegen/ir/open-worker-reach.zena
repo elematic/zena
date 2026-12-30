@@ -8,18 +8,21 @@
  * leads to may either: state declared `local` is the state each
  * instance is meant to have for itself.
  *
- * `workerStateUses` walks the program twice, on pre-reachability Open
- * ZIR (`OpenProgram`), with zero `wasm.zena`/`wasm-module.zena`
- * imports:
+ * The program is walked twice, on pre-reachability Open ZIR
+ * (`OpenProgram`), with zero `wasm.zena`/`wasm-module.zena` imports:
  *
- * 1. From every function of the libraries being checked, to find the
- *    crossing points: a closure or a function's name that gets a
- *    `sendable` function type, and a function's name written for a
- *    `FunctionId<F>` parameter.
- * 2. From the functions that cross, to collect the reach, which is all
- *    the code that can run in a worker. Each use of ordinary module
- *    state in it is reported at a crossing point, with the calls that
- *    lead from the function that crosses to the use.
+ * 1. `workerCrossings`: from every function of the libraries being
+ *    checked, to find the crossing points: a closure or a function's
+ *    name that gets a `sendable` function type, and a function's name
+ *    written for a `FunctionId<F>` parameter.
+ * 2. `workerStateUses`: from the functions that cross, to collect the
+ *    reach, which is all the code that can run in a worker. Each use of
+ *    ordinary module state in it is reported at a crossing point, with
+ *    the calls that lead from the function that crosses to the use.
+ *
+ * `workerCapturedWrites` reports a second rule at the same crossing
+ * points: a closure that crosses may not write to an object it reached
+ * from a variable it captured (`open-captured-writes.zena`).
  *
  * Both walks are `OpenReach`. It follows the bodies a body names and
  * the closures it creates (`OpenProgram.forEachEdge`). A call through
@@ -40,7 +43,10 @@ import {
   RecordType, TupleType, Type, TypeAliasType, UnionType, unwrapAliases,
 } from '../../types.zena';
 import { protocolMemberKeys } from '../../well-known.zena';
+import { analyzeCaptures } from '../../analysis/capture.zena';
 import { getClassKey } from '../codegen-utils.zena';
+import { OpenCapturedWrites } from './open-captured-writes.zena';
+import { describeOpenCause } from './open-effects.zena';
 import { OpenRefFuncValue, OpenRefSendableFunction } from './open-ir.zena';
 import { lowerPurityExprToOpenIr } from './open-lower.zena';
 import {
@@ -72,6 +78,16 @@ export final class WorkerCrossing {
 /** One use of ordinary module state by code that runs in a worker. */
 export final class WorkerStateUse {
   /** The crossing point the use is reported at. */
+  crossing: WorkerCrossing;
+  /** The error's text. */
+  message: String;
+
+  new(this.crossing, this.message);
+}
+
+/** A write by a closure that crosses, to an object it reached from a variable it captured. */
+export final class WorkerCapturedWrite {
+  /** The crossing point the write is reported at. */
   crossing: WorkerCrossing;
   /** The error's text. */
   message: String;
@@ -531,20 +547,17 @@ function crossingsIn(
 }
 
 /**
- * Every use of ordinary module state by code that runs in a worker, in
- * a program whose libraries `localPaths` are the ones being checked.
- * A variable is reported once for each crossing point that leads to it.
+ * The crossing points that the libraries being checked, `localPaths`,
+ * lead to: in their own functions, and in everything those lead to.
  */
-export function workerStateUses(
+export function workerCrossings(
   program: OpenProgram,
   localPaths: GrowableArray<String>,
-): GrowableArray<WorkerStateUse> {
+): GrowableArray<WorkerCrossing> {
   let local = new HashSet<String>();
   for (let path in localPaths) {
     local.add(path);
   }
-
-  // The crossing points that the checked libraries lead to.
   let crossings = new Array<WorkerCrossing>();
   let forward = new OpenReach(program);
   // `functions` grows while the walk lowers bodies, so the roots are
@@ -561,7 +574,18 @@ export function workerStateUses(
   forward.run((step, summary) => {
     crossingsIn(program, step.fn, summary, crossings);
   });
+  return crossings;
+}
 
+/**
+ * Every use of ordinary module state by code that runs in a worker: by
+ * the functions that cross at `crossings`, and by what they lead to. A
+ * variable is reported once for each crossing point that leads to it.
+ */
+export function workerStateUses(
+  program: OpenProgram,
+  crossings: GrowableArray<WorkerCrossing>,
+): GrowableArray<WorkerStateUse> {
   let uses = new Array<WorkerStateUse>();
   if (crossings.length == 0) {
     return uses;
@@ -606,6 +630,47 @@ export function workerStateUses(
     }
   }
   return uses;
+}
+
+/**
+ * Every write by a closure that crosses at `crossings` to an object it
+ * reached from a variable it captured
+ * (`docs/design/sendable-functions.md`, "What the function writes").
+ * The other instance has a copy of the variable's value, so the write
+ * would not show where the closure was written. A closure is reported
+ * once for each captured variable it writes through, at its first
+ * crossing point.
+ */
+export function workerCapturedWrites(
+  program: OpenProgram,
+  crossings: GrowableArray<WorkerCrossing>,
+): GrowableArray<WorkerCapturedWrite> {
+  let found = new Array<WorkerCapturedWrite>();
+  let asked = new HashSet<String>();
+  var writes: OpenCapturedWrites | null = null;
+  for (let crossing in crossings) {
+    let node = crossing.target.node;
+    // Only a closure that captured something has a context to write through.
+    if (crossing.environment == null || !(node is FunctionExpression)) { continue; }
+    if (!asked.add(crossing.target.key)) { continue; }
+    var analysis = writes;
+    if (analysis == null) {
+      analysis = new OpenCapturedWrites(program);
+      writes = analysis;
+    }
+    let captured = analyzeCaptures(node, crossing.target.model);
+    // A closure that crosses does not capture `this`, so the slots of
+    // its context are its captured variables in order.
+    for (let write in analysis.of(crossing.target)) {
+      if (captured.capturesThis || write.slot >= captured.captures.length) { continue; }
+      let {name} = captured.captures[write.slot];
+      found.push(new WorkerCapturedWrite(
+        crossing,
+        `This closure crosses to another instance, and it ${describeOpenCause(write.cause, false)}. That writes to an object the closure reached from '${name}', which it captured. The other instance has a copy of the object, so the write does not show here. Return the value from the closure, and write it here.`,
+      ));
+    }
+  }
+  return found;
 }
 
 /**

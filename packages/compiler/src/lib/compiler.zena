@@ -49,7 +49,9 @@ import { Diagnostic, DiagnosticCode, DiagnosticSeverity, SourceSpan, spanOf } fr
 import {
   OpenAnalysisSession, OpenPurityChecker, describeOpenCause, openCauseLocation,
 } from './codegen/ir/open-effects.zena';
-import { workerStateUses } from './codegen/ir/open-worker-reach.zena';
+import {
+  WorkerCrossing, workerCapturedWrites, workerCrossings, workerStateUses,
+} from './codegen/ir/open-worker-reach.zena';
 import { SemanticModel } from './semantic-model.zena';
 import { nowMs, performance } from './time.zena';
 import {
@@ -1731,7 +1733,9 @@ function checkPurityObligations(
 /**
  * Reports each use of ordinary module state by code that runs in a
  * worker, at the place where the function that leads to it crosses
- * (docs/design/sendable-functions.md, "Reach").
+ * (docs/design/sendable-functions.md, "Reach"), and each write by a
+ * closure that crosses to an object it reached from a variable it
+ * captured ("What the function writes"), at the closure.
  *
  * Like a purity verdict, this depends on bodies in every library, so
  * every check settles it again, and first takes out what the settling
@@ -1760,6 +1764,8 @@ function checkWorkerReach(
       let {model, diagnostics} = checkResult;
       dropDiagnostics(diagnostics, DiagnosticCode.WorkerModuleState);
       dropDiagnostics(model.diagnostics, DiagnosticCode.WorkerModuleState);
+      dropDiagnostics(diagnostics, DiagnosticCode.WorkerCapturedWrite);
+      dropDiagnostics(model.diagnostics, DiagnosticCode.WorkerCapturedWrite);
       // A `sendable` function type needs no library, so a program can
       // have a function that crosses without `zena:worker`.
       if (file.path.startsWith('zena:worker/') || model.hasSendableFunctions) {
@@ -1792,8 +1798,7 @@ function checkWorkerReach(
     analysis.ensureUnits(targetPaths);
   }
 
-  for (let use in workerStateUses(analysis.openProgram, targetPaths)) {
-    let {crossing} = use;
+  let report = (crossing: WorkerCrossing, code: DiagnosticCode, message: String) => {
     if (let (true, checkResult) = allResults.get(crossing.unitPath)) {
       let loc = crossing.site.loc;
       let span: SourceSpan | null = if (loc != null) {
@@ -1801,13 +1806,21 @@ function checkWorkerReach(
       } else {
         null
       };
-      let diagnostic = new Diagnostic(
-        DiagnosticCode.WorkerModuleState, use.message, DiagnosticSeverity.Error, span
-      );
+      let diagnostic = new Diagnostic(code, message, DiagnosticSeverity.Error, span);
       checkResult.diagnostics.push(diagnostic);
       checkResult.model.addDiagnostic(diagnostic);
     }
+  };
+  let crossings = workerCrossings(analysis.openProgram, targetPaths);
+  for (let use in workerStateUses(analysis.openProgram, crossings)) {
+    report(use.crossing, DiagnosticCode.WorkerModuleState, use.message);
   }
+  let tWrites = nowMs();
+  for (let write in workerCapturedWrites(analysis.openProgram, crossings)) {
+    report(write.crossing, DiagnosticCode.WorkerCapturedWrite, write.message);
+  }
+  // A part of "check-worker-reach".
+  performance.add("check-captured-writes", nowMs() - tWrites);
   return analysis;
 }
 

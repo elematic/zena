@@ -1,0 +1,128 @@
+// @mode: check
+
+// What a closure that crosses may do with the variables it captured
+// without an error (docs/design/sendable-functions.md, "What the
+// function writes"): read them, in its body and in what it calls, and
+// write to objects it makes. `captured_writes.zena` has the errors.
+
+import {HashMap} from 'zena:collections';
+import {Sendable} from 'zena:core';
+
+class Counter implements Sendable {
+  var count = 0;
+
+  bump(): void {
+    this.count += 1;
+  }
+}
+
+class Team implements Sendable {
+  lead = new Counter();
+  members = new GrowableArray<Counter>();
+  var size: i32;
+
+  // A constructor writes the fields of the object it makes, and not the
+  // objects it is given.
+  new(first: Counter) : size = 1 {
+    this.size = first.count;
+  }
+}
+
+function later<R>(work: sendable () => R): void {}
+
+function each(work: sendable (counter: Counter) => void): void {}
+
+function bump(counter: Counter): void {
+  counter.count += 1;
+}
+
+function total(team: Team): i32 {
+  var sum = team.lead.count;
+  for (let member in team.members) {
+    sum += member.count;
+  }
+  return sum;
+}
+
+// It returns a new object, which is not reached from `team`.
+function copyOfLead(team: Team): Counter {
+  let copy = new Counter();
+  copy.count = team.lead.count;
+  return copy;
+}
+
+export function main(): void {
+  let counter = new Counter();
+  let team = new Team(counter);
+  let sizes = new FixedArray<i32>(4, 0);
+  let names = new GrowableArray<String>();
+  let seen = new HashMap<String, i32>();
+
+  later(() => counter.count + sizes[0] + names.length + total(team));
+
+  // Writes to objects the closure makes, some of them from what it
+  // captured.
+  later(() => {
+    let own = new Counter();
+    own.bump();
+    bump(own);
+    let built = new Team(counter);
+    built.lead.count = 2;
+    built.size = 3;
+    let copied = copyOfLead(team);
+    copied.bump();
+    let list = new GrowableArray<String>();
+    list.push('a');
+    let found = new HashMap<String, i32>();
+    found['a'] = seen.size;
+    let scratch = new FixedArray<i32>(sizes.length, 0);
+    scratch[0] = sizes[0];
+    // A tuple of a new object and a captured one: the write is to the
+    // new one.
+    let pair = (new Counter(), counter);
+    pair[0].count = 1;
+    return own.count + copied.count + list.length + found.size + scratch[0] + pair[1].count;
+  });
+
+  // Reading the library's collections writes nothing: looking up,
+  // iterating, formatting and copying.
+  later(() => {
+    var sum = seen.size + (seen.get('a') ?? 0);
+    if (seen.has('b')) {
+      sum += 1;
+    }
+    for (let {key, value} in seen) {
+      sum += key.utf8.length + value;
+    }
+    for (let name in names) {
+      sum += name.utf8.length;
+    }
+    let upper = names.map((name) => name.toUpperCase());
+    let label = `${counter.count} of ${names.length}`;
+    let copy = new GrowableArray<String>();
+    for (let name in names) {
+      copy.push(name);
+    }
+    let first = team.members.length > 0 && team.members[0] == counter;
+    return sum + upper.length + label.utf8.length + copy.length + sizes.length +
+      (if (first) 1 else 0);
+  });
+
+  // A write through a parameter is not a write through a captured
+  // variable.
+  each((given) => {
+    given.count += 1;
+    given.bump();
+  });
+
+  // A closure that the closure creates may write to what the closure
+  // made.
+  later(() => {
+    let own = new Counter();
+    let again = () => {
+      own.bump();
+      return counter.count;
+    };
+    return again() + own.count;
+  });
+}
