@@ -1,14 +1,14 @@
 /**
  * Declarative Zebra build and test rule resolution (`"type": "<rule>"`).
  *
- * Each rule implements `RuleResolver` and resolves a script entry in
- * `zebra.json` or `zena-package.json` into a `ScriptConfig`. Reading language
+ * Each rule implements `RuleResolver` and resolves a task entry in
+ * `zebra.json` or `zena-package.json` into a `TaskConfig`. Reading language
  * configuration files (such as `zena-package.json`, `tsconfig.json`, or
  * `Cargo.toml`) through `RuleResolveContext.readFile` automatically registers
  * those files in Zebra's plan snapshot probes so edits invalidate cached plans.
  *
  * Rules that invoke external toolchains (such as future `ts:build` and
- * `rust:build` rules) can resolve directly to a `ScriptConfig` with derived
+ * `rust:build` rules) can resolve directly to a `TaskConfig` with derived
  * `command`, `files`, `output`, `dependencies`, and `concurrencyGroup`. Rules
  * with in-process runners (`zena:test`, `zena:build`) attach a typed
  * `RuleConfig` payload executed by `builder.zena`.
@@ -23,8 +23,8 @@ import {
   DependencySpec,
   EnvBinding,
   RuleConfig,
-  ScriptConfig,
-  ScriptRef,
+  TaskConfig,
+  TaskRef,
   ZENA_BUILD_RULE_TYPE,
   ZENA_PACKAGE_RULE_TYPE,
   ZENA_TEST_RULE_TYPE,
@@ -61,12 +61,12 @@ export {RustBuildRuleResolver} from './rust-rule.zena';
 export {TsBuildRuleResolver} from './ts-rule.zena';
 
 /**
- * Context passed to `RuleResolver.resolve` while resolving a `"type"` script.
+ * Context passed to `RuleResolver.resolve` while resolving a `"type"` task.
  * Any file read through `readFile` is tracked by `plan-cache.zena` as a config
  * probe for warm-startup invalidation and watch mode.
  */
 export class RuleResolveContext {
-  ref: ScriptRef;
+  ref: TaskRef;
   manifestPath: String;
   where: String;
   defaultLocks: Array<String>;
@@ -87,10 +87,10 @@ export class RuleResolveContext {
   );
 }
 
-/** Pluggable resolver for declarative `"type": "<name>"` scripts. */
+/** Pluggable resolver for declarative `"type": "<name>"` tasks. */
 export interface RuleResolver {
   ruleType: String { get; }
-  resolve(entry: JsonObject, ctx: RuleResolveContext): Future<ScriptConfig>;
+  resolve(entry: JsonObject, ctx: RuleResolveContext): Future<TaskConfig>;
 }
 
 /** Registry mapping rule `"type"` names to their `RuleResolver`. */
@@ -118,7 +118,7 @@ export class RuleRegistry {
   }
 }
 
-/** Common script fields shared by declarative rules. */
+/** Common task fields shared by declarative rules. */
 export class CommonRuleFields {
   dependencies: GrowableArray<DependencySpec>;
   files: GrowableArray<String>;
@@ -150,7 +150,7 @@ function isCommonRuleKey(key: String) {
 }
 
 /**
- * Validates script keys and parses common fields (`dependencies`, `files`,
+ * Validates task keys and parses common fields (`dependencies`, `files`,
  * `clean`, `env`, `locks`, `cache`, `concurrencyGroup`) shared across rules.
  */
 export function parseCommonRuleFields(
@@ -169,16 +169,16 @@ export function parseCommonRuleFields(
     }
     if (key == 'command') {
       throw new ConfigError(
-        `script "${ctx.where}": "type": "${ruleType}" cannot be combined with "command"`,
+        `task "${ctx.where}": "type": "${ruleType}" cannot be combined with "command"`,
       );
     }
     if (key == 'service') {
       throw new ConfigError(
-        `script "${ctx.where}": "type": "${ruleType}" cannot be combined with "service"`,
+        `task "${ctx.where}": "type": "${ruleType}" cannot be combined with "service"`,
       );
     }
     throw new ConfigError(
-      `script "${ctx.where}" in ${ctx.manifestPath} has unsupported key "${key}" for "type": "${ruleType}"`,
+      `task "${ctx.where}" in ${ctx.manifestPath} has unsupported key "${key}" for "type": "${ruleType}"`,
     );
   });
 
@@ -186,14 +186,14 @@ export function parseCommonRuleFields(
   let rawDeps = entry['dependencies'];
   if (rawDeps != null) {
     if (!(rawDeps is JsonArray)) {
-      throw new ConfigError(`script "${ctx.where}": dependencies must be an array`);
+      throw new ConfigError(`task "${ctx.where}": dependencies must be an array`);
     }
     for (var i = 0; i < rawDeps.length; i += 1) {
       deps.push(parseDependency(ctx.ref.packageDir, ctx.where, rawDeps[i]));
     }
   }
 
-  let explicitFiles = stringList(entry['files'], `script "${ctx.where}": files`);
+  let explicitFiles = stringList(entry['files'], `task "${ctx.where}": files`);
   let files = new GrowableArray<String>();
   let seenFiles = new HashSet<String>();
   for (let glob in explicitFiles) {
@@ -208,8 +208,8 @@ export function parseCommonRuleFields(
   var locks = ctx.defaultLocks;
   let rawLocks = entry['locks'];
   if (rawLocks != null) {
-    locks = stringList(rawLocks, `script "${ctx.where}": locks`);
-    validateLockFilenames(`script "${ctx.where}"`, 'locks', locks);
+    locks = stringList(rawLocks, `task "${ctx.where}": locks`);
+    validateLockFilenames(`task "${ctx.where}"`, 'locks', locks);
   }
 
   let (cacheEnabled, remoteCacheEnabled) = parseCacheOption(
@@ -222,7 +222,7 @@ export function parseCommonRuleFields(
   if (rawGroup != null) {
     if (!(rawGroup is String) || rawGroup == '') {
       throw new ConfigError(
-        `script "${ctx.where}": concurrencyGroup must be a non-empty string`,
+        `task "${ctx.where}": concurrencyGroup must be a non-empty string`,
       );
     }
     concurrencyGroup = rawGroup;
@@ -246,13 +246,13 @@ export function addSourceDepIfAbsent(
   packageDir: String,
   deps: GrowableArray<DependencySpec>,
 ): void {
-  let sourceKey = refKey(new ScriptRef(packageDir, 'source'));
+  let sourceKey = refKey(new TaskRef(packageDir, 'source'));
   for (let dep in deps) {
     if (refKey(dep.ref) == sourceKey) {
       return;
     }
   }
-  deps.push(new DependencySpec(new ScriptRef(packageDir, 'source'), true));
+  deps.push(new DependencySpec(new TaskRef(packageDir, 'source'), true));
 }
 
 function addFileUnique(
@@ -290,10 +290,10 @@ export class ZenaTestRuleResolver implements RuleResolver {
     get { return ZENA_TEST_RULE_TYPE; }
   }
 
-  async resolve(entry: JsonObject, ctx: RuleResolveContext): Future<ScriptConfig> {
+  async resolve(entry: JsonObject, ctx: RuleResolveContext): Future<TaskConfig> {
     if (entry['output'] != null) {
       throw new ConfigError(
-        `script "${ctx.where}": "type": "${ZENA_TEST_RULE_TYPE}" cannot declare "output"`,
+        `task "${ctx.where}": "type": "${ZENA_TEST_RULE_TYPE}" cannot declare "output"`,
       );
     }
     let common = parseCommonRuleFields(
@@ -311,29 +311,29 @@ export class ZenaTestRuleResolver implements RuleResolver {
     } else if (rawTests is Box<boolean>) {
       if (!rawTests.value) {
         throw new ConfigError(
-          `script "${ctx.where}": tests must be true, a pattern string, or an array of patterns`,
+          `task "${ctx.where}": tests must be true, a pattern string, or an array of patterns`,
         );
       }
       defaultTestFiles = true;
     } else if (rawTests is String) {
       if (rawTests == '') {
-        throw new ConfigError(`script "${ctx.where}": tests pattern must not be empty`);
+        throw new ConfigError(`task "${ctx.where}": tests pattern must not be empty`);
       }
       tests = [rawTests];
     } else if (rawTests is JsonArray) {
-      let parsedTests = stringList(rawTests, `script "${ctx.where}": tests`);
+      let parsedTests = stringList(rawTests, `task "${ctx.where}": tests`);
       if (parsedTests.length == 0) {
-        throw new ConfigError(`script "${ctx.where}": tests must name at least one pattern`);
+        throw new ConfigError(`task "${ctx.where}": tests must name at least one pattern`);
       }
       for (let pat in parsedTests) {
         if (pat == '') {
-          throw new ConfigError(`script "${ctx.where}": tests pattern must not be empty`);
+          throw new ConfigError(`task "${ctx.where}": tests pattern must not be empty`);
         }
       }
       tests = parsedTests;
     } else {
       throw new ConfigError(
-        `script "${ctx.where}": tests must be true, a pattern string, or an array of patterns`,
+        `task "${ctx.where}": tests must be true, a pattern string, or an array of patterns`,
       );
     }
 
@@ -341,12 +341,12 @@ export class ZenaTestRuleResolver implements RuleResolver {
     let rawDebug = entry['debug'];
     if (rawDebug != null) {
       if (!(rawDebug is Box<boolean>)) {
-        throw new ConfigError(`script "${ctx.where}": debug must be a boolean`);
+        throw new ConfigError(`task "${ctx.where}": debug must be a boolean`);
       }
       testDebug = rawDebug.value;
     }
 
-    if (ctx.hasZenaManifest && ctx.ref.script != 'source') {
+    if (ctx.hasZenaManifest && ctx.ref.task != 'source') {
       addSourceDepIfAbsent(ctx.ref.packageDir, common.dependencies);
     }
 
@@ -359,7 +359,7 @@ export class ZenaTestRuleResolver implements RuleResolver {
       }
     }
 
-    return new ScriptConfig(
+    return new TaskConfig(
       ctx.ref,
       true,
       null,
@@ -543,7 +543,7 @@ export class ZenaBuildRuleResolver implements RuleResolver {
     get { return ZENA_BUILD_RULE_TYPE; }
   }
 
-  async resolve(entry: JsonObject, ctx: RuleResolveContext): Future<ScriptConfig> {
+  async resolve(entry: JsonObject, ctx: RuleResolveContext): Future<TaskConfig> {
     let common = parseCommonRuleFields(
       entry,
       ctx,
@@ -564,7 +564,7 @@ export class ZenaBuildRuleResolver implements RuleResolver {
       ZENA_BUILD_RULE_TYPE,
     );
 
-    let where = `script "${ctx.where}"`;
+    let where = `task "${ctx.where}"`;
     let emptyDefaults = new BuildOptionDefaults(
       null,
       null,
@@ -683,11 +683,11 @@ export class ZenaBuildRuleResolver implements RuleResolver {
       addFileUnique(common.files, common.seenFiles, compiler);
     }
 
-    if (ctx.hasZenaManifest && ctx.ref.script != 'source') {
+    if (ctx.hasZenaManifest && ctx.ref.task != 'source') {
       addSourceDepIfAbsent(ctx.ref.packageDir, common.dependencies);
     }
 
-    return new ScriptConfig(
+    return new TaskConfig(
       ctx.ref,
       true,
       null,
@@ -721,7 +721,7 @@ export class ZenaPackageRuleResolver implements RuleResolver {
     get { return ZENA_PACKAGE_RULE_TYPE; }
   }
 
-  async resolve(entry: JsonObject, ctx: RuleResolveContext): Future<ScriptConfig> {
+  async resolve(entry: JsonObject, ctx: RuleResolveContext): Future<TaskConfig> {
     return this.#resolvePackage(entry, ctx, false);
   }
 
@@ -734,7 +734,7 @@ export class ZenaPackageRuleResolver implements RuleResolver {
     baseName: String,
     action: String,
     ctx: RuleResolveContext,
-  ): ScriptConfig? {
+  ): TaskConfig? {
     if (action == 'check') {
       return this.#resolvePackage(entry, ctx, true);
     }
@@ -748,8 +748,8 @@ export class ZenaPackageRuleResolver implements RuleResolver {
     entry: JsonObject,
     ctx: RuleResolveContext,
     forceNoEmitZir: boolean,
-  ): ScriptConfig {
-    let where = `script "${ctx.where}"`;
+  ): TaskConfig {
+    let where = `task "${ctx.where}"`;
     if (entry['output'] != null) {
       throw new ConfigError(
         `${where}: "type": "${ZENA_PACKAGE_RULE_TYPE}" cannot declare "output"`,
@@ -875,11 +875,11 @@ export class ZenaPackageRuleResolver implements RuleResolver {
     if (compiler != null) {
       addFileUnique(common.files, common.seenFiles, compiler);
     }
-    if (ctx.hasZenaManifest && ctx.ref.script != 'source') {
+    if (ctx.hasZenaManifest && ctx.ref.task != 'source') {
       addSourceDepIfAbsent(ctx.ref.packageDir, common.dependencies);
     }
 
-    return new ScriptConfig(
+    return new TaskConfig(
       ctx.ref,
       true,
       null,
@@ -904,8 +904,8 @@ export class ZenaPackageRuleResolver implements RuleResolver {
     entry: JsonObject,
     baseName: String,
     ctx: RuleResolveContext,
-  ): ScriptConfig? {
-    let where = `script "${ctx.where}"`;
+  ): TaskConfig? {
+    let where = `task "${ctx.where}"`;
     let patterns = parseOptionalPackageTestPatterns(entry['tests'], where);
     if (patterns == null) {
       return null;
@@ -941,7 +941,7 @@ export class ZenaPackageRuleResolver implements RuleResolver {
 
     // Depend on the package's build node first so `.zir` is warm before tests compile.
     let deps = new GrowableArray<DependencySpec>();
-    let baseRef = new ScriptRef(ctx.ref.packageDir, baseName);
+    let baseRef = new TaskRef(ctx.ref.packageDir, baseName);
     let seenDeps = new HashSet<String>();
     seenDeps.add(refKey(baseRef));
     deps.push(new DependencySpec(baseRef, false));
@@ -965,7 +965,7 @@ export class ZenaPackageRuleResolver implements RuleResolver {
       }
     }
 
-    return new ScriptConfig(
+    return new TaskConfig(
       ctx.ref,
       true,
       null,

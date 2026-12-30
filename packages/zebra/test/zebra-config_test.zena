@@ -19,8 +19,8 @@ import {
   EnvBinding,
   EnvExternal,
   EnvLiteral,
-  ScriptConfig,
-  ScriptRef,
+  TaskConfig,
+  TaskRef,
   ServiceConfig,
   ZENA_BUILD_RULE_TYPE,
   ZENA_PACKAGE_RULE_TYPE,
@@ -52,12 +52,12 @@ class MockLangRule implements RuleResolver {
     get { return 'mock:build'; }
   }
 
-  async resolve(entry: JsonObject, ctx: RuleResolveContext): Future<ScriptConfig> {
+  async resolve(entry: JsonObject, ctx: RuleResolveContext): Future<TaskConfig> {
     let common = parseCommonRuleFields(entry, ctx, new GrowableArray<String>(), 'mock:build');
     let langCfg = await ctx.readFile('packages/demo/lang.cfg');
     let outName = if (langCfg != null) langCfg.trim() else 'default.out';
     common.files.push('src/**/*.lang');
-    return new ScriptConfig(
+    return new TaskConfig(
       ctx.ref,
       true,
       'mockc',
@@ -120,7 +120,7 @@ export let tests = suite('zebra-config and plan-cache', () => {
       return null;
     });
 
-    let testCfg = await ws.scriptConfig(new ScriptRef('', 'test'));
+    let testCfg = await ws.taskConfig(new TaskRef('', 'test'));
     isTrue(testCfg.fingerprintable, 'task with files is tracked without output: []');
     isFalse(testCfg.isFileset);
     equal(testCfg.output.length, 0);
@@ -128,33 +128,33 @@ export let tests = suite('zebra-config and plan-cache', () => {
     equal(testCfg.packageLocks.length, 1);
     equal(testCfg.packageLocks[0], 'zena-lock.json');
 
-    let buildCfg = await ws.scriptConfig(new ScriptRef('', 'build'));
+    let buildCfg = await ws.taskConfig(new TaskRef('', 'build'));
     isTrue(buildCfg.fingerprintable, 'task with output + fileset dep caches without files: []');
     equal(buildCfg.files.length, 0);
     equal(buildCfg.output.length, 1);
 
-    let fsCfg = await ws.scriptConfig(new ScriptRef('', 'sources'));
+    let fsCfg = await ws.taskConfig(new TaskRef('', 'sources'));
     isTrue(fsCfg.isFileset);
     isNull(fsCfg.command);
     isTrue(fsCfg.fingerprintable);
     equal(fsCfg.files.length, 1);
     equal(fsCfg.files[0], 'src/**/*.zena');
 
-    let uncached = await ws.scriptConfig(new ScriptRef('', 'check:always'));
+    let uncached = await ws.taskConfig(new TaskRef('', 'check:always'));
     isFalse(uncached.cacheEnabled);
     isFalse(uncached.fingerprintable);
     equal(uncached.files.length, 1);
 
-    let cargo = await ws.scriptConfig(new ScriptRef('', 'cargo'));
+    let cargo = await ws.taskConfig(new TaskRef('', 'cargo'));
     isFalse(cargo.filesDeclared);
     isFalse(cargo.fingerprintable);
 
-    let fmt = await ws.scriptConfig(new ScriptRef('', 'fmt'));
+    let fmt = await ws.taskConfig(new TaskRef('', 'fmt'));
     isFalse(fmt.isWireit);
     isFalse(fmt.fingerprintable);
     equal(fmt.command, 'zena fmt --check');
 
-    let group = await ws.scriptConfig(new ScriptRef('', 'all'));
+    let group = await ws.taskConfig(new TaskRef('', 'all'));
     isNull(group.command);
     isTrue(group.fingerprintable);
     isFalse(group.isFileset);
@@ -202,13 +202,13 @@ export let tests = suite('zebra-config and plan-cache', () => {
     });
 
     // Workspace root has no `name` or `source`, so `:source` tracks only zena-package.json.
-    let rootSource = await ws.scriptConfig(new ScriptRef('', 'source'));
+    let rootSource = await ws.taskConfig(new TaskRef('', 'source'));
     isTrue(rootSource.isFileset);
     equal(rootSource.files.length, 1);
     equal(rootSource.files[0], 'zena-package.json');
 
     // `packages/core` has `"source": "."` + `"wit": "./wit"`.
-    let coreSource = await ws.scriptConfig(new ScriptRef('packages/core', 'source'));
+    let coreSource = await ws.taskConfig(new TaskRef('packages/core', 'source'));
     isTrue(coreSource.isFileset);
     isTrue(hasStr(coreSource.files, 'zena-package.json'));
     isTrue(hasStr(coreSource.files, '../../zena-package.json'));
@@ -219,7 +219,7 @@ export let tests = suite('zebra-config and plan-cache', () => {
     isTrue(hasStr(coreSource.files, './wit/**/*.wit'));
 
     // `packages/app` defaults `source` to `src` and depends on `packages/core:source`.
-    let closure = await ws.collect([new ScriptRef('packages/app', 'build')]);
+    let closure = await ws.collect([new TaskRef('packages/app', 'build')]);
     equal(closure.length, 4);
     equal(refKey(closure[0].ref), 'packages/app:build');
     equal(refKey(closure[1].ref), 'packages/app:assets');
@@ -278,7 +278,7 @@ export let tests = suite('zebra-config and plan-cache', () => {
       return null;
     });
 
-    let closure = await ws.collect([new ScriptRef('packages/native', 'build')]);
+    let closure = await ws.collect([new TaskRef('packages/native', 'build')]);
     equal(closure.length, 4);
     equal(refKey(closure[0].ref), 'packages/native:build');
     equal(refKey(closure[1].ref), 'packages/native:source');
@@ -291,7 +291,7 @@ export let tests = suite('zebra-config and plan-cache', () => {
       );
     }
 
-    let splitCheck = await ws.scriptConfig(new ScriptRef('packages/split', 'check'));
+    let splitCheck = await ws.taskConfig(new TaskRef('packages/split', 'check'));
     isTrue(splitCheck.fingerprintable, 'zebra.json script depending on zena-package.json :source is tracked');
   });
 
@@ -308,12 +308,12 @@ export let tests = suite('zebra-config and plan-cache', () => {
       }
       return null;
     });
-    let a = await ws.scriptConfig(new ScriptRef('', 'a'));
+    let a = await ws.taskConfig(new TaskRef('', 'a'));
     equal(a.packageLocks.length, 2);
     equal(a.packageLocks[0], 'zena-lock.json');
     equal(a.packageLocks[1], 'Cargo.lock');
 
-    let b = await ws.scriptConfig(new ScriptRef('', 'b'));
+    let b = await ws.taskConfig(new TaskRef('', 'b'));
     equal(b.packageLocks.length, 0);
   });
 
@@ -332,22 +332,22 @@ export let tests = suite('zebra-config and plan-cache', () => {
       return null;
     });
 
-    let defCfg = await ws.scriptConfig(new ScriptRef('', 'default'));
+    let defCfg = await ws.taskConfig(new TaskRef('', 'default'));
     isTrue(defCfg.cacheEnabled);
     isTrue(defCfg.remoteCacheEnabled);
     isTrue(defCfg.fingerprintable);
 
-    let localCfg = await ws.scriptConfig(new ScriptRef('', 'local-only'));
+    let localCfg = await ws.taskConfig(new TaskRef('', 'local-only'));
     isTrue(localCfg.cacheEnabled);
     isFalse(localCfg.remoteCacheEnabled);
     isTrue(localCfg.fingerprintable);
 
-    let offCfg = await ws.scriptConfig(new ScriptRef('', 'disabled'));
+    let offCfg = await ws.taskConfig(new TaskRef('', 'disabled'));
     isFalse(offCfg.cacheEnabled);
     isFalse(offCfg.remoteCacheEnabled);
     isFalse(offCfg.fingerprintable);
 
-    let ruleCfg = await ws.scriptConfig(new ScriptRef('', 'rule-local'));
+    let ruleCfg = await ws.taskConfig(new TaskRef('', 'rule-local'));
     isTrue(ruleCfg.cacheEnabled);
     isFalse(ruleCfg.remoteCacheEnabled);
     isTrue(ruleCfg.fingerprintable);
@@ -359,7 +359,7 @@ export let tests = suite('zebra-config and plan-cache', () => {
         return if (path == 'zebra.json') json else null;
       });
       await rejects(async () => {
-        await ws.scriptConfig(new ScriptRef('', 'x'));
+        await ws.taskConfig(new TaskRef('', 'x'));
       });
     };
 
@@ -399,7 +399,7 @@ export let tests = suite('zebra-config and plan-cache', () => {
           null,
     );
     await rejects(async () => {
-      await wsMissingType.scriptConfig(new ScriptRef('', 'test'));
+      await wsMissingType.taskConfig(new TaskRef('', 'test'));
     });
 
     // Wireit block pasted into zena-package.json.
@@ -407,7 +407,7 @@ export let tests = suite('zebra-config and plan-cache', () => {
       return if (path == 'zena-package.json') `{"name": "p", "wireit": {}}` else null;
     });
     await rejects(async () => {
-      await wsZena.scriptConfig(new ScriptRef('', 'source'));
+      await wsZena.taskConfig(new TaskRef('', 'source'));
     });
   });
 
@@ -457,7 +457,7 @@ export let tests = suite('zebra-config and plan-cache', () => {
       return null;
     });
 
-    let explicit = await ws.scriptConfig(new ScriptRef('packages/explicit', 'test'));
+    let explicit = await ws.taskConfig(new TaskRef('packages/explicit', 'test'));
     equal(explicit.ruleType, ZENA_TEST_RULE_TYPE);
     let explicitTests = explicit.tests ?? new GrowableArray<String>();
     equal(explicitTests.length, 1);
@@ -469,48 +469,48 @@ export let tests = suite('zebra-config and plan-cache', () => {
     equal(explicit.dependencies.length, 1);
     equal(refKey(explicit.dependencies[0].ref), 'packages/explicit:source');
 
-    let multi = await ws.scriptConfig(new ScriptRef('packages/explicit', 'test:multi'));
+    let multi = await ws.taskConfig(new TaskRef('packages/explicit', 'test:multi'));
     let multiTests = multi.tests ?? new GrowableArray<String>();
     equal(multiTests.length, 2);
     isTrue(multi.testDebug);
     isTrue(hasStr(multi.files, 'integration/*_test.zena'));
 
-    let defTestsCfg = await ws.scriptConfig(new ScriptRef('packages/explicit', 'test:default'));
+    let defTestsCfg = await ws.taskConfig(new TaskRef('packages/explicit', 'test:default'));
     let defTests = defTestsCfg.tests ?? new GrowableArray<String>();
     equal(defTests.length, 2);
     isTrue(hasStr(defTestsCfg.files, 'test/**/*.zena'));
     isTrue(hasStr(defTestsCfg.files, 'tests/**/*.zena'));
 
-    let omittedTestsCfg = await ws.scriptConfig(new ScriptRef('packages/explicit', 'test:omitted-tests'));
+    let omittedTestsCfg = await ws.taskConfig(new TaskRef('packages/explicit', 'test:omitted-tests'));
     equal(omittedTestsCfg.ruleType, ZENA_TEST_RULE_TYPE);
     let omittedTests = omittedTestsCfg.tests ?? new GrowableArray<String>();
     equal(omittedTests.length, 2);
     isTrue(hasStr(omittedTestsCfg.files, 'test/**/*.zena'));
 
     // Zero-config zena-package.json synthesizes `test` (both default `src` and `"source": "."`).
-    let zeroSrc = await ws.scriptConfig(new ScriptRef('packages/zero-src', 'test'));
+    let zeroSrc = await ws.taskConfig(new TaskRef('packages/zero-src', 'test'));
     equal(zeroSrc.ruleType, ZENA_TEST_RULE_TYPE);
     isNotNull(zeroSrc.tests);
     isTrue(hasStr(zeroSrc.files, 'test/**/*.zena'));
     equal(zeroSrc.dependencies.length, 1);
     equal(refKey(zeroSrc.dependencies[0].ref), 'packages/zero-src:source');
 
-    let zeroDot = await ws.scriptConfig(new ScriptRef('packages/zero-dot', 'test'));
+    let zeroDot = await ws.taskConfig(new TaskRef('packages/zero-dot', 'test'));
     let dotPatterns = zeroDot.tests ?? new GrowableArray<String>();
     isTrue(hasStr(dotPatterns, '**/*_test.zena'));
 
     // When zena-package.json omits scripts and package.json defines `test`, package.json wins.
-    let fallbackTest = await ws.scriptConfig(new ScriptRef('packages/fallback-pkg', 'test'));
+    let fallbackTest = await ws.taskConfig(new TaskRef('packages/fallback-pkg', 'test'));
     isNull(fallbackTest.tests);
     equal(fallbackTest.command, 'node --test');
 
     // When package.json exists without a `test` script, zena-package.json still synthesizes `test`.
-    let synthBesidePkg = await ws.scriptConfig(new ScriptRef('packages/no-pkg-test', 'test'));
+    let synthBesidePkg = await ws.taskConfig(new TaskRef('packages/no-pkg-test', 'test'));
     isNotNull(synthBesidePkg.tests);
 
     // zebra.json without `test` does not synthesize one.
     await rejects(async () => {
-      await ws.scriptConfig(new ScriptRef('packages/only-zebra', 'test'));
+      await ws.taskConfig(new TaskRef('packages/only-zebra', 'test'));
     });
   });
 
@@ -557,6 +557,9 @@ export let tests = suite('zebra-config and plan-cache', () => {
     let converted = convertPackageJsonToZebraJson(wireitPkg, true);
     isNotNull(converted);
     let zebraText = converted ?? '';
+    isTrue(zebraText.contains('"tasks"'), zebraText);
+    isTrue(zebraText.contains('"task": "codegen"'), zebraText);
+    isFalse(zebraText.contains('"scripts"'), zebraText);
     isFalse(zebraText.contains('"output": []'), zebraText);
     isTrue(zebraText.contains('"cache": false'), zebraText);
 
@@ -569,34 +572,35 @@ export let tests = suite('zebra-config and plan-cache', () => {
     let mergedText = merged ?? '';
     isTrue(mergedText.contains('"name": "demo-pkg"'), mergedText);
     isTrue(mergedText.contains('"source": "src"'), mergedText);
+    isTrue(mergedText.contains('"tasks"'), mergedText);
 
     let ws = new ZebraWorkspace(async (path: String): Future<String?> => {
       return if (path == 'zena-package.json') mergedText else null;
     });
-    let buildCfg = await ws.scriptConfig(new ScriptRef('', 'build'));
+    let buildCfg = await ws.taskConfig(new TaskRef('', 'build'));
     isTrue(buildCfg.fingerprintable);
     equal(buildCfg.clean, 'if-file-deleted');
     equal(buildCfg.packageLocks.length, 2);
     equal(buildCfg.packageLocks[0], 'zena-lock.json');
     equal(buildCfg.packageLocks[1], 'package-lock.json');
 
-    let testCfg = await ws.scriptConfig(new ScriptRef('', 'test'));
+    let testCfg = await ws.taskConfig(new TaskRef('', 'test'));
     isTrue(testCfg.fingerprintable);
     equal(testCfg.output.length, 0);
 
-    let untracked = await ws.scriptConfig(new ScriptRef('', 'untracked-watch'));
+    let untracked = await ws.taskConfig(new TaskRef('', 'untracked-watch'));
     isFalse(untracked.fingerprintable);
     equal(untracked.files.length, 1);
 
-    let codegen = await ws.scriptConfig(new ScriptRef('', 'codegen'));
+    let codegen = await ws.taskConfig(new TaskRef('', 'codegen'));
     isTrue(codegen.fingerprintable);
     equal(codegen.packageLocks.length, 0);
 
-    let lint = await ws.scriptConfig(new ScriptRef('', 'lint'));
+    let lint = await ws.taskConfig(new TaskRef('', 'lint'));
     isFalse(lint.fingerprintable);
     equal(lint.command, 'eslint .');
 
-    let sourceFs = await ws.scriptConfig(new ScriptRef('', 'source'));
+    let sourceFs = await ws.taskConfig(new TaskRef('', 'source'));
     isTrue(sourceFs.isFileset);
   });
 
@@ -610,15 +614,15 @@ export let tests = suite('zebra-config and plan-cache', () => {
     c0Env.push(('B_EXT', new EnvExternal('fallback')));
     c0Env.push(('C_EXT_NONE', new EnvExternal(null)));
     let configs = [
-      new ScriptConfig(
-        new ScriptRef('packages/app', 'build:all'),
+      new TaskConfig(
+        new TaskRef('packages/app', 'build:all'),
         true,
         'printf "line1\nline2:ok\n" > out.txt',
         ['src/**/*.zena', '!src/ignore.zena'],
         ['out.txt'],
         true,
         true,
-        [new DependencySpec(new ScriptRef('packages/legacy', 'serve'), false)],
+        [new DependencySpec(new TaskRef('packages/legacy', 'serve'), false)],
         'if-file-deleted',
         null,
         c0Env,
@@ -626,8 +630,8 @@ export let tests = suite('zebra-config and plan-cache', () => {
         false,
         false,
       ),
-      new ScriptConfig(
-        new ScriptRef('packages/app', 'source'),
+      new TaskConfig(
+        new TaskRef('packages/app', 'source'),
         true,
         null,
         ['zena-package.json', 'src/**/*.zena'],
@@ -642,8 +646,8 @@ export let tests = suite('zebra-config and plan-cache', () => {
         true,
         true,
       ),
-      new ScriptConfig(
-        new ScriptRef('packages/legacy', 'serve'),
+      new TaskConfig(
+        new TaskRef('packages/legacy', 'serve'),
         true,
         'node server.js',
         ['server.js'],
@@ -658,15 +662,15 @@ export let tests = suite('zebra-config and plan-cache', () => {
         true,
         false,
       ),
-      new ScriptConfig(
-        new ScriptRef('packages/app', 'test'),
+      new TaskConfig(
+        new TaskRef('packages/app', 'test'),
         true,
         null,
         ['test/**/*.zena'],
         new GrowableArray<String>(),
         true,
         true,
-        [new DependencySpec(new ScriptRef('packages/app', 'source'), true)],
+        [new DependencySpec(new TaskRef('packages/app', 'source'), true)],
         'false',
         null,
         new GrowableArray<(String, EnvBinding)>(),
@@ -676,15 +680,15 @@ export let tests = suite('zebra-config and plan-cache', () => {
         new ZenaTestRule(['test/*_test.zena'], true),
         'heavy-test',
       ),
-      new ScriptConfig(
-        new ScriptRef('packages/app', 'build:wasm'),
+      new TaskConfig(
+        new TaskRef('packages/app', 'build:wasm'),
         true,
         null,
         ['src/main.zena', 'wit/app.wit'],
         ['out/app.wasm'],
         true,
         true,
-        [new DependencySpec(new ScriptRef('packages/app', 'source'), true)],
+        [new DependencySpec(new TaskRef('packages/app', 'source'), true)],
         'true',
         null,
         new GrowableArray<(String, EnvBinding)>(),
@@ -854,12 +858,12 @@ export let tests = suite('zebra-config and plan-cache', () => {
     }
 
     let ws = new ZebraWorkspace(read);
-    let scriptA = await ws.scriptConfig(new ScriptRef('', 'a'));
+    let scriptA = await ws.taskConfig(new TaskRef('', 'a'));
     equal(scriptA.concurrencyGroup, 'cargo');
 
     // Non-root packages may not declare concurrencyGroups.
     await rejects(async () => {
-      await ws.scriptConfig(new ScriptRef('packages/bad-root', 'a'));
+      await ws.taskConfig(new TaskRef('packages/bad-root', 'a'));
     });
 
     // Invalid concurrencyGroups shapes fail with ConfigError.
@@ -886,7 +890,7 @@ export let tests = suite('zebra-config and plan-cache', () => {
         null,
     );
     await rejects(async () => {
-      await wsBadScript.scriptConfig(new ScriptRef('', 'a'));
+      await wsBadScript.taskConfig(new TaskRef('', 'a'));
     });
   });
 
@@ -937,7 +941,7 @@ export let tests = suite('zebra-config and plan-cache', () => {
       return null;
     });
 
-    let one = await ws.scriptConfig(new ScriptRef('packages/app', 'build:one'));
+    let one = await ws.taskConfig(new TaskRef('packages/app', 'build:one'));
     equal(one.ruleType, ZENA_BUILD_RULE_TYPE);
     isTrue(one.fingerprintable);
     equal(one.output.length, 1);
@@ -959,7 +963,7 @@ export let tests = suite('zebra-config and plan-cache', () => {
       throws(() => { throw new Error('expected ZenaBuildRule'); });
     }
 
-    let many = await ws.scriptConfig(new ScriptRef('packages/app', 'build:many'));
+    let many = await ws.taskConfig(new TaskRef('packages/app', 'build:many'));
     equal(many.ruleType, ZENA_BUILD_RULE_TYPE);
     equal(many.output.length, 2);
     equal(many.output[0], 'out/a.wasm');
@@ -987,7 +991,7 @@ export let tests = suite('zebra-config and plan-cache', () => {
         if (path == 'zebra.json') json else null,
       );
       await rejects(async () => {
-        await badWs.scriptConfig(new ScriptRef('', 'b'));
+        await badWs.taskConfig(new TaskRef('', 'b'));
       });
     };
     await checkBad(`{"scripts": {"b": {"entry": "a.zena", "output": "a.wasm"}}}`);
@@ -1024,7 +1028,7 @@ export let tests = suite('zebra-config and plan-cache', () => {
       if (let (true, content) = files.get(path)) content else null,
     );
 
-    let pkg = await ws.scriptConfig(new ScriptRef('packages/pkg', 'pkg'));
+    let pkg = await ws.taskConfig(new TaskRef('packages/pkg', 'pkg'));
     equal(pkg.ruleType, ZENA_PACKAGE_RULE_TYPE);
     isNull(pkg.command);
     equal(pkg.output.length, 0);
@@ -1039,7 +1043,7 @@ export let tests = suite('zebra-config and plan-cache', () => {
       throws(() => { throw new Error('expected ZenaPackageRule'); });
     }
 
-    let sub = await ws.scriptConfig(new ScriptRef('packages/pkg', 'sub'));
+    let sub = await ws.taskConfig(new TaskRef('packages/pkg', 'sub'));
     isTrue(hasStr(sub.files, 'src/a.zena'));
     isTrue(hasStr(sub.files, 'src/b.zena'));
     isTrue(hasStr(sub.files, '../compiler/out/cli.wasm'));
@@ -1054,7 +1058,7 @@ export let tests = suite('zebra-config and plan-cache', () => {
       throws(() => { throw new Error('expected ZenaPackageRule'); });
     }
 
-    let single = await ws.scriptConfig(new ScriptRef('packages/pkg', 'single'));
+    let single = await ws.taskConfig(new TaskRef('packages/pkg', 'single'));
     let singleRule = single.rule;
     if (singleRule is ZenaPackageRule) {
       equal(singleRule.entries.length, 1);
@@ -1083,7 +1087,7 @@ export let tests = suite('zebra-config and plan-cache', () => {
         if (path == 'zebra.json') json else null,
       );
       await rejects(async () => {
-        await badWs.scriptConfig(new ScriptRef('', 'p'));
+        await badWs.taskConfig(new TaskRef('', 'p'));
       });
     };
     await checkBad(`{"scripts": {"p": {"type": "zena:package", "output": ["a.zir"]}}}`);
@@ -1124,7 +1128,7 @@ export let tests = suite('zebra-config and plan-cache', () => {
     );
 
     // Base noun builds and emits .zir.
-    let pkg = await ws.scriptConfig(new ScriptRef('packages/lib', 'package'));
+    let pkg = await ws.taskConfig(new TaskRef('packages/lib', 'package'));
     let pkgRule = pkg.rule;
     if (pkgRule is ZenaPackageRule) {
       isTrue(pkgRule.emitZir);
@@ -1133,7 +1137,7 @@ export let tests = suite('zebra-config and plan-cache', () => {
     }
 
     // Derived :check runs without emitting .zir.
-    let chk = await ws.scriptConfig(new ScriptRef('packages/lib', 'package:check'));
+    let chk = await ws.taskConfig(new TaskRef('packages/lib', 'package:check'));
     equal(chk.ruleType, ZENA_PACKAGE_RULE_TYPE);
     let chkRule = chk.rule;
     if (chkRule is ZenaPackageRule) {
@@ -1146,7 +1150,7 @@ export let tests = suite('zebra-config and plan-cache', () => {
     }
 
     // Derived :test depends on the base noun + testDependencies and uses ZenaTestRule.
-    let tst = await ws.scriptConfig(new ScriptRef('packages/lib', 'package:test'));
+    let tst = await ws.taskConfig(new TaskRef('packages/lib', 'package:test'));
     equal(tst.ruleType, ZENA_TEST_RULE_TYPE);
     isTrue(tst.testDebug);
     isTrue(hasStr(tst.files, 'test/**/*_test.zena'));
@@ -1171,7 +1175,7 @@ export let tests = suite('zebra-config and plan-cache', () => {
     }
 
     // Explicit script entry overrides macro-expanded sibling.
-    let customChk = await ws.scriptConfig(new ScriptRef('packages/lib', 'custom:check'));
+    let customChk = await ws.taskConfig(new TaskRef('packages/lib', 'custom:check'));
     equal(customChk.command, 'echo custom-check');
   });
 
@@ -1191,11 +1195,85 @@ export let tests = suite('zebra-config and plan-cache', () => {
       return null;
     }, registry);
 
-    let cfg = await ws.scriptConfig(new ScriptRef('packages/demo', 'build'));
+    let cfg = await ws.taskConfig(new TaskRef('packages/demo', 'build'));
     equal(cfg.command, 'mockc');
     equal(cfg.output.length, 1);
     equal(cfg.output[0], 'dist/app.out');
     isTrue(hasStr(cfg.files, 'src/**/*.lang'));
     isTrue(hasStr(probed, 'packages/demo/lang.cfg'));
+  });
+
+  test('zena-package.json and zebra.json support "tasks" and {"task": ...}, accept legacy "scripts" alias, and reject mixing both', async () => {
+    let files = {
+      'packages/app/zena-package.json' => `{
+        "name": "app",
+        "tasks": {
+          "build": {
+            "command": "echo build",
+            "files": ["src/**/*.zena"],
+            "dependencies": [
+              "source",
+              {"task": "gen", "cascade": false}
+            ]
+          },
+          "gen": {
+            "command": "echo gen",
+            "files": [],
+            "output": ["out/gen.zena"]
+          }
+        }
+      }`,
+      'packages/legacy-zebra/zebra.json' => `{
+        "scripts": {
+          "build": {
+            "command": "echo legacy",
+            "files": [],
+            "dependencies": [{"script": "prep", "cascade": false}]
+          },
+          "prep": "echo prep"
+        }
+      }`,
+      'packages/both-top/zena-package.json' => `{
+        "name": "both-top",
+        "tasks": {"build": "true"},
+        "scripts": {"test": "true"}
+      }`,
+      'packages/both-dep/zebra.json' => `{
+        "tasks": {
+          "build": {
+            "command": "true",
+            "dependencies": [{"task": "a", "script": "b"}]
+          }
+        }
+      }`,
+      'packages/overlap/zebra.json' => `{
+        "filesets": {"x": ["a"]},
+        "tasks": {"x": {"command": "true"}}
+      }`,
+    };
+    let ws = new ZebraWorkspace(async (path): Future<String?> =>
+      if (let (true, content) = files.get(path)) content else null,
+    );
+
+    let appBuild = await ws.taskConfig(new TaskRef('packages/app', 'build'));
+    isTrue(appBuild.fingerprintable);
+    equal(appBuild.dependencies.length, 2);
+    equal(refKey(appBuild.dependencies[1].ref), 'packages/app:gen');
+    isFalse(appBuild.dependencies[1].cascade);
+
+    let legacyBuild = await ws.taskConfig(new TaskRef('packages/legacy-zebra', 'build'));
+    equal(legacyBuild.dependencies.length, 1);
+    equal(refKey(legacyBuild.dependencies[0].ref), 'packages/legacy-zebra:prep');
+    isFalse(legacyBuild.dependencies[0].cascade);
+
+    await rejects(async () => {
+      await ws.taskConfig(new TaskRef('packages/both-top', 'build'));
+    });
+    await rejects(async () => {
+      await ws.taskConfig(new TaskRef('packages/both-dep', 'build'));
+    });
+    await rejects(async () => {
+      await ws.taskConfig(new TaskRef('packages/overlap', 'x'));
+    });
   });
 });

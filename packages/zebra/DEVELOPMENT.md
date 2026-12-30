@@ -13,7 +13,7 @@ packages/zebra/
 │   ├── runner.zena             # Config -> plan -> engine run -> state & rail report
 │   ├── zebra-config.zena       # zena-package.json / zebra.json parsing & --migrate
 │   ├── plan-cache.zena         # .zebra/plans/ snapshot serialization & warm loading
-│   ├── wireit-config.zena      # package.json wireit parsing & ScriptConfig types
+│   ├── wireit-config.zena      # package.json wireit parsing & TaskConfig types
 │   ├── builder.zena            # Script configs -> workflow steps & process execution
 │   ├── fs-walk.zena            # Glob base-directory walk & (mtime, size) hash memo
 │   ├── fs-util.zena            # Workspace path & directory helpers
