@@ -1687,6 +1687,23 @@ let fail = (msg: String) => {
 }; // (msg: String) => never
 ```
 
+A method has its return type written out. Without one it returns `void`, or
+what the method it overrides returns.
+
+A `return` in a function or method that returns `void` takes no value, except
+one of type `void`, such as a call of a function that returns `void`. In an
+`async` function of type `Future<void>`, a future is a value too: `await` it.
+
+```zena
+function log(line: String): void {
+  return line.length; // Error: cannot return 'i32'
+}
+
+async function saveAll(): Future<void> {
+  return save(); // Error: cannot return 'Future<void>', write 'await save()'
+}
+```
+
 ### Function Body
 
 Function bodies can be a single expression or a block statement.
