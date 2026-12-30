@@ -1574,22 +1574,16 @@ export function registerClassDeclaration(ctx: CheckerContext, cd: ClassDeclarati
                   );
                 }
 
-                let newOverloads = new Array<FunctionType>();
-                if (!hasSameSignature(superMethod, methodType) &&
-                    superMethod !== narrowedEquality) {
-                  newOverloads.push(superMethod);
-                }
-                let {overloads} = superMethod;
-                if (overloads != null) {
-                  let superOvs = overloads;
-                  for (let overload in superOvs) {
-                    if (!hasSameSignature(overload, methodType) &&
-                        overload !== narrowedEquality) {
-                      newOverloads.push(overload);
-                    }
+                // The signatures the class has: this one, and every
+                // inherited one that it does not override.
+                let newOverloads = growable<FunctionType>([methodType]);
+                for (let overload in superMethod.overloads ?? growable([superMethod])) {
+                  if (!hasSameSignature(overload, methodType) &&
+                      overload !== narrowedEquality) {
+                    newOverloads.push(overload);
                   }
                 }
-                if (newOverloads.length > 0) {
+                if (newOverloads.length > 1) {
                   methodType.overloads = newOverloads;
                 }
 
@@ -1646,11 +1640,9 @@ export function registerClassDeclaration(ctx: CheckerContext, cd: ClassDeclarati
                 // sibling classes. The subclass gets its own member,
                 // led by the new signature and carrying the inherited
                 // ones, as an override does.
-                let ownOverloads = growable<FunctionType>([inheritedMethod]);
-                if (inheritedMethod.overloads != null) {
-                  for (let inh in inheritedMethod.overloads as GrowableArray<FunctionType>) {
-                    ownOverloads.push(inh);
-                  }
+                let ownOverloads = growable<FunctionType>([methodType]);
+                for (let inherited in inheritedMethod.overloads ?? growable([inheritedMethod])) {
+                  ownOverloads.push(inherited);
                 }
                 methodType.overloads = ownOverloads;
                 // A new signature beside inherited ones: its own slot.
