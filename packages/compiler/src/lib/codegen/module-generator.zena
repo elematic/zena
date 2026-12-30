@@ -70,7 +70,7 @@ import {
   lowerInterfaceConstructorToOpenIrResult, lowerMethodToOpenIrResult,
   lowerModuleAccessorToOpenIrResult,
 } from './ir/open-lower.zena';
-import { specializeClassInvariantBody, specializeOpenBody } from './ir/open-specialize.zena';
+import { ensureNodeBodyChecked, specializeClassInvariantBody, specializeOpenBody } from './ir/open-specialize.zena';
 import { verifyIr } from './ir/verifier.zena';
 import { runGvn } from './ir/gvn.zena';
 import { runSimplify } from './ir/simplify.zena';
@@ -2036,7 +2036,7 @@ export final class ModuleGenerator {
     needSources: boolean,
     label: String,
     build: () => OpenLowerResult,
-    checkNodeId: i32 = -1,
+    checkNode: Node | null = null,
   ): OpenBody | null {
     let modelCache = if (modelLocal) openCacheOf(model) else null;
     if (modelCache != null) {
@@ -2049,12 +2049,7 @@ export final class ModuleGenerator {
         return cached;
       }
     }
-    if (checkNodeId >= 0) {
-      let deferred = model.deferredBodies;
-      if (deferred != null) {
-        deferred.checkBodyOfNode(checkNodeId);
-      }
-    }
+    ensureNodeBodyChecked(model, checkNode);
     let res = build();
     let built = res.body;
     if (built != null) {
@@ -2114,7 +2109,7 @@ export final class ModuleGenerator {
         func.model.sourcePath,
         func.model,
         needSources,
-      ));
+      ), modAcc as Node);
       if (openBody == null) {
         return null;
       }
@@ -2144,7 +2139,7 @@ export final class ModuleGenerator {
           func.model,
           needSources,
           openDecl,
-        ));
+        ), node as Node);
         if (openBody == null) {
           return null;
         }
@@ -2163,7 +2158,7 @@ export final class ModuleGenerator {
         func.model.sourcePath,
         func.model,
         needSources,
-      ));
+      ), node as Node);
       if (openBody == null) {
         return null;
       }
@@ -2178,7 +2173,7 @@ export final class ModuleGenerator {
         func.model.sourcePath,
         func.model,
         needSources,
-      ));
+      ), node as Node);
       if (openBody == null) {
         return null;
       }
@@ -2217,7 +2212,7 @@ export final class ModuleGenerator {
             func.model.sourcePath,
             func.model,
             needSources,
-          ), node.id as i32);
+          ), node as Node);
           if (openBody == null) {
             return null;
           }
@@ -2235,7 +2230,7 @@ export final class ModuleGenerator {
         func.model,
         needSources,
         openDecl,
-      ), node.id as i32);
+      ), node as Node);
       if (openBody == null) {
         return null;
       }
@@ -2262,7 +2257,7 @@ export final class ModuleGenerator {
         func.model,
         needSources,
         openDecl,
-      ), (node as Node).id as i32);
+      ), node as Node);
       if (openBody == null) {
         return null;
       }
