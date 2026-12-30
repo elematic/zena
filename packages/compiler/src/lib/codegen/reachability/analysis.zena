@@ -690,7 +690,8 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
         // A STATIC is exempt: it takes no receiver and cannot name the
         // class's type parameters, so a copy on the template is a whole
         // function rather than half of one — `Holder.answer()` names it
-        // with no way to spell arguments.
+        // with no way to spell arguments. A closure written in a static is
+        // exempt with it.
         if (func.classType != null && !isConcrete(func.classType as ClassType) &&
             !func.isStatic) {
           throw new Error("non-concrete function reached: " + (if (func.name != null) func.name as String else "<null>"));
@@ -5696,6 +5697,14 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
             typeArguments as Array<Type>, funcTypeNode);
       }
       
+      let isOpenClass = classType != null &&
+          (classType.typeParameters?.length ?? 0) > 0 &&
+          (classType.typeArguments == null || !isConcrete(classType));
+      // A static member names none of its class's type parameters, so the
+      // class has one of it, and its closures are functions there.
+      let isInOpenStatic = isOpenClass && isInStaticMember(model, funcExpr);
+      let isGenericTemplate = isOpenClass && !isInOpenStatic;
+
       let params = growable<ValType>([new ValTypeStructRef()]); // ctx
       let returns = new Array<ValType>();
 
@@ -5707,10 +5716,8 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
         // keys then differ, and lowering finds no pair struct. A walk of
         // a template is not a value and discovers nothing (see "An
         // Erasure Is Not a Specialization" in CONTEXT.md).
-        let walkingTemplate = (enclosingFnParams != null && typeArguments == null) ||
-            (classType != null && classType.typeParameters != null &&
-              (classType.typeParameters as Array<TypeParameterType>).length > 0 &&
-              (classType.typeArguments == null || !isConcrete(classType)));
+        let walkingTemplate = isGenericTemplate ||
+            (enclosingFnParams != null && typeArguments == null);
         if (!walkingTemplate) {
           this.typeLowerer.discoverType(funcTypeNode, model);
         }
@@ -5727,6 +5734,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
       wasmFunc.isClosure = true;
       wasmFunc.isReferenceTaken = true;
       wasmFunc.classType = classType;
+      wasmFunc.isStatic = isInOpenStatic;
       if (closureKey.specializesFunction()) {
         // The impl's body mentions the enclosing function's type
         // parameters too; carrying the binding here is what routes
@@ -5821,11 +5829,6 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
         fields.push(new WasmField("capture_" + i32ToString(symId as i32), fieldType, false));
       }
       
-      let typeParameters = classType?.typeParameters;
-      let isGenericTemplate = classType != null &&
-                              typeParameters != null &&
-                              typeParameters.length > 0 &&
-                              (classType.typeArguments == null || !isConcrete(classType));
       // The walk of a generic function's own body — its parameters
       // still open — is the FUNCTION-axis template, not a function:
       // registered so the erased shape exists, never emitted. The real
@@ -6806,6 +6809,22 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
     performance.add("codegen-discovery-queues-nodes", 0.0,
         this.visitor.discoveredNodes - nodesAtStart);
   }
+}
+
+/** Whether `node` is written in a static member of a class. */
+function isInStaticMember(model: SemanticModel, node: Node): boolean {
+  var current: Node | null = node;
+  while (current != null) {
+    match (current) {
+      case MethodDefinition {isStatic} | AccessorDeclaration {isStatic} | FieldDefinition {isStatic}: {
+        return isStatic;
+      }
+      case ClassDeclaration: { return false; }
+      case _: {}
+    }
+    current = model.getParent(current);
+  }
+  return false;
 }
 
 /**
