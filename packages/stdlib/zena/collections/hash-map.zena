@@ -10,6 +10,7 @@
 import { KeyNotFoundError, NonNegative, Sendable, hash, equals, IterableUtils } from 'zena:core';
 import { clz } from 'zena:math';
 import { MapEntry, next } from './map.zena';
+import { ImmutableMap } from './immutable-map.zena';
 
 /** HashMap's internal symbols, some overridden by OrderedMap. */
 symbol newEntry;
@@ -69,6 +70,7 @@ final class OrderedEntry<K, V> extends MapEntry<K, V> {
 export class HashMap<K extends Hashable, V> with IterableUtils<MapEntry<K, V>> implements Map<K, V> {
   var #buckets: FixedArray<MapEntry<K, V> | null>;
   var #size: NonNegative = 0;
+  spec var entries = ImmutableMap.empty<K, V>();
 
   spec invariant (this.#size >= 0);
   spec invariant (this.#buckets.length > 0 && (this.#buckets.length & (this.#buckets.length - 1)) == 0);
@@ -78,7 +80,7 @@ export class HashMap<K extends Hashable, V> with IterableUtils<MapEntry<K, V>> i
 
   new(capacity: i32 = 16)
     requires (capacity <= 0x40000000)
-    spec ensures (this.#size == 0)
+    spec ensures (this.#size == 0 && this.entries == ImmutableMap.empty<K, V>())
     : #buckets = __array_new_empty<MapEntry<K, V> | null>(getPowerOfTwoCapacity(capacity)) as FixedArray<MapEntry<K, V> | null>;
 
   /** The number of entries in the map. */
@@ -102,7 +104,9 @@ export class HashMap<K extends Hashable, V> with IterableUtils<MapEntry<K, V>> i
     return null;
   }
 
-  final [insertEntry](key: K, h: i32, value: V): V {
+  final [insertEntry](key: K, h: i32, value: V): V
+    spec ensures (this.entries === old(this.entries))
+  {
     var buckets = this.#buckets;
     if (this.#size >= buckets.length - (buckets.length >> 2)) {
       this.[resizeTable]();
@@ -118,15 +122,23 @@ export class HashMap<K extends Hashable, V> with IterableUtils<MapEntry<K, V>> i
     return value;
   }
 
-  operator []=(key: K, value: V): void {
+  operator []=(key: K, value: V): void
+    spec ensures (this.entries == old(this.entries).set(key, value))
+  {
     let h = hash(key);
     let existing = this.#findEntry(key, h);
     if (existing != null) {
       existing.value = value;
+      spec {
+        this.entries = this.entries.set(key, value);
+      }
       return;
     }
 
     this.[insertEntry](key, h, value);
+    spec {
+      this.entries = this.entries.set(key, value);
+    }
   }
 
   /**
@@ -139,9 +151,16 @@ export class HashMap<K extends Hashable, V> with IterableUtils<MapEntry<K, V>> i
     if (existing != null) {
       let value = updater(existing.value);
       existing.value = value;
+      spec {
+        this.entries = this.entries.set(key, value);
+      }
       return value;
     }
-    return this.[insertEntry](key, h, ifAbsent());
+    let value = this.[insertEntry](key, h, ifAbsent());
+    spec {
+      this.entries = this.entries.set(key, value);
+    }
+    return value;
   }
 
   /** The value for `key`. Throws KeyNotFoundError if the key is absent. */
@@ -188,7 +207,9 @@ export class HashMap<K extends Hashable, V> with IterableUtils<MapEntry<K, V>> i
   }
 
   /** Removes `key`. Returns whether it was present. */
-  delete(key: K): boolean {
+  delete(key: K): boolean
+    spec ensures (this.entries == old(this.entries).remove(key))
+  {
     let buckets = this.#buckets;
     let index = hash(key) & (buckets.length - 1);
     var entry = buckets[index];
@@ -206,25 +227,36 @@ export class HashMap<K extends Hashable, V> with IterableUtils<MapEntry<K, V>> i
         if (this.#size > 0) {
           this.#size -= 1;
         }
+        spec {
+          this.entries = this.entries.remove(key);
+        }
         return true;
       }
       prev = entry;
       entry = following;
+    }
+    spec {
+      this.entries = this.entries.remove(key);
     }
     return false;
   }
 
   /** Removes every entry. */
   clear(): void
-    spec ensures (this.#size == 0)
+    spec ensures (this.#size == 0 && this.entries == ImmutableMap.empty<K, V>())
   {
     this.#buckets = __array_new_empty<MapEntry<K, V> | null>(16) as FixedArray<MapEntry<K, V> | null>;
     this.#size = 0;
+    spec {
+      this.entries = ImmutableMap.empty<K, V>();
+    }
   }
 
   // Doubles the table. The new bucket array is installed before rehashing, so
   // an override sees the table it is filling in `this`.
-  final [resizeTable](): void {
+  final [resizeTable](): void
+    spec ensures (this.entries === old(this.entries))
+  {
     let oldBuckets = this.#buckets;
     if (oldBuckets.length >= 0x40000000) {
       throw new Error('HashMap capacity overflow');
@@ -238,12 +270,35 @@ export class HashMap<K extends Hashable, V> with IterableUtils<MapEntry<K, V>> i
    * Builds the entry to store for a newly inserted key, and records it in
    * whatever secondary structure the table keeps.
    */
-  [newEntry](key: K, value: V, nextEntry: MapEntry<K, V> | null): MapEntry<K, V> {
+  [newEntry](key: K, value: V, nextEntry: MapEntry<K, V> | null): MapEntry<K, V>
+    spec ensures (this.entries === old(this.entries))
+  {
     return new MapEntry<K, V>(key, value, nextEntry);
   }
 
   /** Called with each entry as it leaves the table, already unlinked. */
-  [entryRemoved](_entry: MapEntry<K, V>): void {}
+  [entryRemoved](_entry: MapEntry<K, V>): void
+    spec ensures (this.entries === old(this.entries))
+  {}
+
+  #rehashBucket(
+    start: MapEntry<K, V> | null,
+    newBuckets: FixedArray<MapEntry<K, V> | null>,
+    mask: i32,
+  ): void
+    spec ensures (this.entries === old(this.entries))
+  {
+    spec let saved = this.entries;
+    var entry = start;
+    while (entry != null)
+      spec invariant (this.entries === saved)
+    {
+      let current = entry;
+      let index = hash(current.key) & mask;
+      newBuckets[index] = this.[newEntry](current.key, current.value, newBuckets[index]);
+      entry = current.[next];
+    }
+  }
 
   /**
    * Moves the entries of `oldBuckets` into `newBuckets`.
@@ -255,17 +310,16 @@ export class HashMap<K extends Hashable, V> with IterableUtils<MapEntry<K, V>> i
   [rehash](
     oldBuckets: FixedArray<MapEntry<K, V> | null>,
     newBuckets: FixedArray<MapEntry<K, V> | null>
-  ): void {
+  ): void
+    spec ensures (this.entries === old(this.entries))
+  {
     let mask = newBuckets.length - 1;
+    spec let saved = this.entries;
     var i = 0;
-    while (i < oldBuckets.length) {
-      var entry = oldBuckets[i];
-      while (entry != null) {
-        let current = entry;
-        let index = hash(current.key) & mask;
-        newBuckets[index] = this.[newEntry](current.key, current.value, newBuckets[index]);
-        entry = current.[next];
-      }
+    while (i < oldBuckets.length)
+      spec invariant (this.entries === saved)
+    {
+      this.#rehashBucket(oldBuckets[i], newBuckets, mask);
       i += 1;
     }
   }
@@ -330,6 +384,7 @@ export final class OrderedMap<K extends Hashable, V> extends HashMap<K, V> {
 
   new(capacity: i32 = 16)
     requires (capacity <= 0x40000000)
+    spec ensures (this.entries == ImmutableMap.empty<K, V>())
     : super(capacity);
 
   /** Stores a list node, and appends it. New keys always go last. */
@@ -411,7 +466,9 @@ export final class OrderedMap<K extends Hashable, V> extends HashMap<K, V> {
   }
 
   /** Removes every entry. */
-  clear(): void {
+  clear(): void
+    spec ensures (this.entries == ImmutableMap.empty<K, V>())
+  {
     super.clear();
     this.#head = null;
     this.#tail = null;

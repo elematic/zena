@@ -1,5 +1,6 @@
 import { FilteredIterable } from './iterable-utils.zena';
 import { GrowableArrayIterator } from './growable-array-iterator.zena';
+import { ImmutableList } from './immutable-list.zena';
 import { NonNegative } from './numbers.zena';
 import { Sendable } from './sendable.zena';
 import { sortElements } from './sort.zena';
@@ -11,6 +12,7 @@ export final class GrowableArray<T> implements MutableArray<T>, Iterable<T> {
   var #buffer: FixedArray<T>;
   var #length: NonNegative = 0;
 
+  spec contents = ImmutableList.of(this.#buffer, this.#length);
   spec invariant (0 <= this.#length && this.#length <= this.#buffer.length);
 
   // An array can be sent to a worker when its elements can.
@@ -25,6 +27,7 @@ export final class GrowableArray<T> implements MutableArray<T>, Iterable<T> {
    * generic bodies — see the issue linked from `growable` below.)
    */
   new(capacity: i32 = 8, adopting: FixedArray<T> | null = null)
+    spec ensures (if (adopting == null) this.contents == ImmutableList.empty<T>() else this.contents == adopting.contents)
     : #buffer = adopting ?? (__array_new_empty<T>(if (capacity > 0) capacity else 0) as FixedArray<T>) {
     if (adopting != null) {
       this.#length = this.#buffer.length;
@@ -81,6 +84,7 @@ export final class GrowableArray<T> implements MutableArray<T>, Iterable<T> {
 
   push(value: T): void
     spec ensures (this.length == old(this.length) + 1)
+    spec ensures (this.contents == old(this.contents).push(value))
   {
     if (this.#length == this.#buffer.length) {
       this.#grow();
@@ -92,6 +96,8 @@ export final class GrowableArray<T> implements MutableArray<T>, Iterable<T> {
   pop(): T
     requires (this.length > 0)
     spec ensures (this.length == old(this.length) - 1)
+    spec ensures (result === old(this.contents)[old(this.length) - 1])
+    spec ensures (this.contents == old(this.contents).pop())
   {
     let next = this.#length - 1;
     let value = this.#buffer[next];
@@ -106,18 +112,23 @@ export final class GrowableArray<T> implements MutableArray<T>, Iterable<T> {
    */
   clear(): void
     spec ensures (this.length == 0)
+    spec ensures (this.contents == ImmutableList.empty<T>())
   {
     this.#length = 0;
   }
 
-  operator [](index: i32): T {
+  operator [](index: i32): T
+    spec ensures (result === this.contents[index])
+  {
     if (index < 0 || index >= this.#length) {
       throw new IndexOutOfBoundsError(index, this.#length);
     }
     return this.#buffer[index];
   }
 
-  operator []=(index: i32, value: T): void {
+  operator []=(index: i32, value: T): void
+    spec ensures (this.contents == old(this.contents).set(index, value))
+  {
     if (index < 0 || index >= this.#length) {
       throw new IndexOutOfBoundsError(index, this.#length);
     }
@@ -267,12 +278,20 @@ export final class GrowableArray<T> implements MutableArray<T>, Iterable<T> {
     return new GrowableArrayIterator<T>(this.#buffer, this.#length);
   }
 
-  #grow(): void {
+  #grow(): void
+    spec requires (0 <= this.#length && this.#length <= this.#buffer.length)
+    spec ensures (this.contents == old(this.contents) && this.#length < this.#buffer.length)
+  {
     // Doubling zero must still grow, or the post-grow write traps.
     let newCapacity = if (this.#buffer.length == 0) { 8 } else { this.#buffer.length * 2 };
+    spec let orig = this.contents;
     let newBuffer = __array_new_empty<T>(newCapacity) as FixedArray<T>;
     var i = 0;
-    while (i < this.#length) {
+    while (i < this.#length)
+      spec invariant (0 <= i && i <= this.#length)
+      spec invariant (forall (let k in 0..i) (newBuffer[k] === orig[k]))
+      spec invariant (forall (let k in 0..this.#length) (this.#buffer[k] === orig[k]))
+    {
       newBuffer[i] = this.#buffer[i];
       i += 1;
     }

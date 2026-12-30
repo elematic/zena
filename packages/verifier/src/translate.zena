@@ -165,6 +165,13 @@ export final class Question {
    * (`Translator.#grant`).
    */
   var granted: Term;
+  /**
+   * Deferred quantifier and collection element axioms reachable from `fails`.
+   * Kept apart so queries that prove without them never bit-blast them.
+   */
+  var hasAxioms: boolean = false;
+  var requiresAxioms: boolean = false;
+  var axioms: Term = 0 as Term;
 
   new(this.stage, this.fails, this.turnStart, this.granted);
 }
@@ -653,6 +660,8 @@ final class QuantifierRecord {
   body: Term;
   /** Inner quantifiers appearing inside `body` (may reference `paramVar`). */
   children: GrowableArray<QuantifierRecord>;
+  /** Whether a Skolem witness is needed (false for assumed `forall` in callee `ensures`). */
+  needsWitness: boolean;
 
   new(
     this.kind,
@@ -671,6 +680,7 @@ final class QuantifierRecord {
     this.domainTerm,
     this.body,
     this.children,
+    this.needsWitness = true,
   );
 }
 
@@ -727,6 +737,7 @@ final class CollectionAxiom {
   srcElems: Term;
   elemWidth: i32;
   eqVar: Term;
+  needsWitness: boolean;
 
   new(
     this.kind,
@@ -738,6 +749,7 @@ final class CollectionAxiom {
     this.srcElems = 0 as Term,
     this.elemWidth = 0,
     this.eqVar = 0 as Term,
+    this.needsWitness = true,
   );
 }
 
@@ -759,6 +771,10 @@ final class CollectionState {
   var setHas = 0 as Term;
   var hasSetHas = false;
   axioms = new GrowableArray<CollectionAxiom>();
+  var readDepth: i32 = 0;
+  listReaders = new GrowableArray<Term>();
+  mapReaders = new GrowableArray<Term>();
+  setReaders = new GrowableArray<Term>();
   mapKeys = new GrowableArray<Term>();
   mapKeySet = new HashSet<i32>();
   setKeys = new GrowableArray<Term>();
@@ -1017,7 +1033,7 @@ function subjectName(subject: Parameter | Expression | null): String | null {
   return pathOf(subject);
 }
 
-function objectReturnedBy(body: OpenBody, returnBlock: i32): i32 {
+function objectReturnedBy(body: OpenBody, returnBlock: i32, isExtension: boolean = false): i32 {
   var made = -1;
   for (let block in body.blocks) {
     let insts = block.insts;
@@ -1035,12 +1051,63 @@ function objectReturnedBy(body: OpenBody, returnBlock: i32): i32 {
       made = value;
     }
   }
-  if (made >= 0 && body.op(made) == IrOp.call) {
-    if (openRefAt(body, made) is OpenRefCtorAlloc) {
+  if (made >= 0) {
+    if (isExtension || openArrayAllocAt(body, made)[0] > 0) {
+      return made;
+    }
+    if (body.op(made) == IrOp.call && openRefAt(body, made) is OpenRefCtorAlloc) {
       return made;
     }
   }
   return -1;
+}
+
+function isFreshAllocationValue(body: OpenBody, inst: i32, depth: i32 = 0): boolean {
+  if (inst < 0 || inst >= body.instCount() || depth > 8) {
+    return false;
+  }
+  if (openArrayAllocAt(body, inst)[0] > 0) {
+    return true;
+  }
+  let op = body.op(inst);
+  if (op == IrOp.call && openRefAt(body, inst) is OpenRefCtorAlloc) {
+    return true;
+  }
+  if (op == IrOp.ref_cast || op == IrOp.open_type_cast || op == IrOp.ref_as_non_null) {
+    return isFreshAllocationValue(body, body.a[inst], depth + 1);
+  }
+  if (op == IrOp.param) {
+    let bIdx = body.instBlock[inst];
+    let params = body.blocks[bIdx].params;
+    var paramPos = -1;
+    for (var i = 0; i < params.length; i += 1) {
+      if (params[i] == inst) {
+        paramPos = i;
+        break;
+      }
+    }
+    if (paramPos < 0 || bIdx == 0) {
+      return false;
+    }
+    var foundEdge = false;
+    for (let block in body.blocks) {
+      let insts = block.insts;
+      if (insts.length == 0) {
+        continue;
+      }
+      for (let succ in body.successors(insts[insts.length - 1])) {
+        if (succ.target != bIdx || paramPos >= succ.argCount) {
+          continue;
+        }
+        foundEdge = true;
+        if (!isFreshAllocationValue(body, body.extra[succ.argStart + paramPos], depth + 1)) {
+          return false;
+        }
+      }
+    }
+    return foundEdge;
+  }
+  return false;
 }
 
 final class Fill {
@@ -1614,6 +1681,7 @@ final class Translator {
    */
   var #supposed: Term;
   var #supposedInClause: Term;
+  #supposedInClauseStack = new GrowableArray<Term>();
   /** Whether the body's first parameter is a method's `this`. */
   #hasReceiver: boolean;
   /**
@@ -2478,6 +2546,7 @@ final class Translator {
       let op = body.op(inst);
       if (let (true, check) = this.#clauseStarts.get(inst)) {
         this.#clauseBegan[check] = reached;
+        this.#supposedInClauseStack.push(this.#supposedInClause);
         this.#supposedInClause = terms.booleanConstant(true);
       }
       if (let (true, old) = this.#oldStarts.get(inst)) {
@@ -2524,7 +2593,7 @@ final class Translator {
   /** Reads a record or tuple field from `#recordArray(key, width)`. */
   #translateRecordRead(inst: i32, record: i32, key: String): void {
     let body = this.#body;
-    let type = body.resultType(inst);
+    let type = this.#resolvedTypeOf(inst);
     let width = openTermWidth(type);
     if (!(width is Width) || !this.#isReference(record)) {
       return;
@@ -2597,7 +2666,7 @@ final class Translator {
     let view = this.#view;
     for (var index = 0; index < parameters.length; index += 1) {
       let parameter = parameters[index];
-      let type = body.resultType(parameter);
+      let type = this.#resolvedTypeOf(parameter);
       let width = openTermWidth(type);
       if (!(width is Width)) {
         continue;
@@ -2778,6 +2847,10 @@ final class Translator {
           // `br_if` (ir.md, "Clause checks").
           throw new Error(`the check %${inst} has no first instruction`);
         }
+        if (this.#supposedInClauseStack.length > 0) {
+          let outer = this.#supposedInClauseStack.pop();
+          this.#supposedInClause = terms.and(outer, this.#supposedInClause);
+        }
       }
       this.#formulas[inst] = new ClauseFormula(began, holds, isTrue, this.#granted);
       if (clause.kind == ContractKind.Decreases) {
@@ -2925,7 +2998,12 @@ final class Translator {
    * on down: a body that is read leaves its caller what it wrote to
    * the fields it names.
    */
-  #collectState(body: OpenBody, withCallees: boolean, reading: Reading | null): void {
+  #collectState(
+    body: OpenBody,
+    withCallees: boolean,
+    reading: Reading | null,
+    typeSubst: HashMap<TypeParameterType, Type> | null = this.#view?.typeSubst ?? null,
+  ): void {
     let openProg = this.#openProgram;
     let openWorld = this.#openWorld;
     for (let block in body.blocks) {
@@ -2951,20 +3029,34 @@ final class Translator {
         if (arrIfaceRecv >= 0 && arrIfaceKey != null) {
           this.#addArray(arrIfaceKey);
         }
-        let (derivedOwner, derivedKey, _) = openDerivedSpecFieldAt(body, inst);
+        let (derivedOwner, derivedKey, derivedRecv) = openDerivedSpecFieldAt(body, inst);
         if (derivedOwner != null) {
-          let dk = `${classKeyOf(derivedOwner.canonical())}::${derivedKey}`;
+          if (derivedRecv >= 0) {
+            this.#addArray(openArrayKeyOfValue(body, derivedRecv, typeSubst));
+          }
+          let derivedBody = openProg.derivedSpecFieldBody(derivedOwner, derivedKey);
+          var derivedSubst = typeSubst;
+          if (derivedBody != null && derivedRecv >= 0 && derivedBody.blocks.length > 0 && derivedBody.blocks[0].params.length > 0) {
+            let recvArgs = new GrowableArray<i32>();
+            recvArgs.push(derivedRecv);
+            derivedSubst = collectCallTypeSubst(derivedBody, body, recvArgs, typeSubst) ?? typeSubst;
+          }
+          var dk = `${classKeyOf(derivedOwner.canonical())}::${derivedKey}`;
+          if (derivedSubst != null && derivedSubst.size > 0) {
+            for (let entry in derivedSubst) {
+              dk = `${dk}:${entry.key.name}=${openArrayElemKey(entry.value)}`;
+            }
+          }
           if (!this.#visitedDerivedFields.has(dk)) {
             this.#visitedDerivedFields.add(dk);
-            let derivedBody = openProg.derivedSpecFieldBody(derivedOwner, derivedKey);
             if (derivedBody != null) {
-              this.#collectState(derivedBody, false, null);
+              this.#collectState(derivedBody, false, null, derivedSubst);
             }
           }
         }
         let colOp = openCollectionOpAt(body, inst);
         if (colOp != null && colOp.kind == OpenCollectionOpKind.ListOf && colOp.arg0 >= 0) {
-          this.#addArray(openArrayKeyOfValue(body, colOp.arg0));
+          this.#addArray(openArrayKeyOfValue(body, colOp.arg0, typeSubst));
         }
         let (writeSlot, _, _, _) = openFieldWriteAt(openProg, openWorld, body, inst);
         if (writeSlot != null) {
@@ -2972,17 +3064,21 @@ final class Translator {
         }
         let (accArr, _, _, _) = openArrayAccessAt(body, inst);
         if (accArr >= 0) {
-          this.#addArray(openArrayKeyOfValue(body, accArr));
+          this.#addArray(openArrayKeyOfValue(body, accArr, typeSubst));
         }
         let copyDest = openArrayCopyDestAt(body, inst);
         if (copyDest >= 0) {
-          this.#addArray(openArrayKeyOfValue(body, copyDest));
+          this.#addArray(openArrayKeyOfValue(body, copyDest, typeSubst));
         }
-        let (allocKind, _, _, allocKey) = openArrayAllocAt(body, inst);
+        let (allocKind, _, _, allocKey) = openArrayAllocAt(body, inst, typeSubst);
         if (allocKind > 0) {
           this.#addArray(allocKey);
         }
         if (op == IrOp.call) {
+          let callArrKey = openArrayKeyOfValue(body, inst, typeSubst);
+          if (callArrKey != null) {
+            this.#addArray(callArrKey);
+          }
           let ref = openRefAt(body, inst);
           if (ref is OpenRefCtorAlloc) {
             for (let fname in ref.fieldNames) {
@@ -3016,33 +3112,37 @@ final class Translator {
           }
         }
         match (resolveOpenCall(openProg, openWorld, body, inst)) {
-          case DirectCall {callee}: {
+          case DirectCall {callee, args}: {
             this.#addStateOfResult(callee);
             let inner = reading?.of(inst);
             let read = if (inner == null) null else this.#readableBody(callee);
             if (read != null) {
-              this.#collectState(read, false, inner);
+              let readSubst = collectCallTypeSubst(read, body, args, typeSubst, inst);
+              this.#collectState(read, false, inner, readSubst);
             }
             if (withCallees) {
               let calleeBody = this.#bodyWithClauses(callee);
               if (calleeBody != null) {
-                this.#collectState(calleeBody, false, reading?.ofClauses(inst));
+                let calleeSubst = collectCallTypeSubst(calleeBody, body, args, typeSubst, inst);
+                this.#collectState(calleeBody, false, reading?.ofClauses(inst), calleeSubst);
               }
             }
           }
-          case OpenMethodCall {declared}: {
+          case OpenMethodCall {declared, args}: {
             if (withCallees && declared != null) {
               let calleeBody = this.#bodyWithClauses(declared);
               if (calleeBody != null) {
-                this.#collectState(calleeBody, false, reading?.ofClauses(inst));
+                let calleeSubst = collectCallTypeSubst(calleeBody, body, args, typeSubst, inst);
+                this.#collectState(calleeBody, false, reading?.ofClauses(inst), calleeSubst);
               }
             }
           }
-          case InterfaceCall {declared}: {
+          case InterfaceCall {declared, args}: {
             if (withCallees && declared != null) {
               let calleeBody = this.#bodyWithClauses(declared);
               if (calleeBody != null) {
-                this.#collectState(calleeBody, false, reading?.ofClauses(inst));
+                let calleeSubst = collectCallTypeSubst(calleeBody, body, args, typeSubst, inst);
+                this.#collectState(calleeBody, false, reading?.ofClauses(inst), calleeSubst);
               }
             }
           }
@@ -3374,7 +3474,7 @@ final class Translator {
       if (parameter >= args.length) {
         return true;
       }
-      let argArr = openArrayKeyOfValue(body, args[parameter]);
+      let argArr = openArrayKeyOfValue(body, args[parameter], this.#view?.typeSubst ?? null);
       // An argument held as a wider type may be an array of any type.
       if (argArr == null || argArr.key == array.key) {
         return true;
@@ -3488,7 +3588,7 @@ final class Translator {
     let (accArr, _, _, isArrWrite) = openArrayAccessAt(body, inst);
     if (accArr >= 0) {
       if (isArrWrite) {
-        let ak = openArrayKeyOfValue(body, accArr);
+        let ak = openArrayKeyOfValue(body, accArr, this.#view?.typeSubst ?? null);
         if (ak == null) {
           for (var number = 0; number < arrays.length; number += 1) {
             written[this.#elementSlotOf(number)] = true;
@@ -3501,7 +3601,7 @@ final class Translator {
     }
     let copyDest = openArrayCopyDestAt(body, inst);
     if (copyDest != -1) {
-      let ak = if (copyDest >= 0) openArrayKeyOfValue(body, copyDest) else null;
+      let ak = if (copyDest >= 0) openArrayKeyOfValue(body, copyDest, this.#view?.typeSubst ?? null) else null;
       if (ak == null) {
         for (var number = 0; number < arrays.length; number += 1) {
           written[this.#elementSlotOf(number)] = true;
@@ -3511,7 +3611,7 @@ final class Translator {
       }
       return true;
     }
-    let (allocKind, _, _, allocKey) = openArrayAllocAt(body, inst);
+    let (allocKind, _, _, allocKey) = openArrayAllocAt(body, inst, this.#view?.typeSubst ?? null);
     if (allocKind == 2 && allocKey != null) {
       if (let (true, number) = this.#arrayNumbers.get(allocKey.key)) {
         written[this.#elementSlotOf(number)] = true;
@@ -4592,6 +4692,7 @@ final class Translator {
       newDomain,
       newBody,
       newChildren,
+      orig.needsWitness,
     );
   }
 
@@ -4889,6 +4990,8 @@ final class Translator {
     this.#block = savedBlock;
     this.#heap = savedHeap;
 
+    let isAssumingView = this.#collections.readDepth > 0 || (this.#view != null && (this.#view.returnBlock >= 0 || this.#isRead));
+    let qNeedsWitness = !q.isForall || !isAssumingView;
     this.#recordQuantifier(new QuantifierRecord(
       q.kind,
       q.isForall,
@@ -4906,6 +5009,7 @@ final class Translator {
       domainTerm,
       bodyTemplate,
       children,
+      qNeedsWitness,
     ));
 
     this.#quantifierExitResults[q.exitBlock] = (q.resultVal, qVar);
@@ -4922,6 +5026,37 @@ final class Translator {
     if (!seen.has(term as i32)) {
       seen.add(term as i32);
       indices.push(term);
+    }
+  }
+
+  #collectReachableTerms(root: Term, visited: HashSet<i32>): void {
+    let terms = this.#terms;
+    if (!visited.add(root.index)) {
+      return;
+    }
+    let stack = new GrowableArray<Term>();
+    stack.push(root);
+    while (stack.length > 0) {
+      let cur = stack.pop();
+      let count = terms.argumentCount(cur);
+      if (count >= 1) {
+        let a = terms.first(cur);
+        if (visited.add(a.index)) {
+          stack.push(a);
+        }
+      }
+      if (count >= 2) {
+        let b = terms.second(cur);
+        if (visited.add(b.index)) {
+          stack.push(b);
+        }
+      }
+      if (count == 3) {
+        let c = terms.third(cur);
+        if (visited.add(c.index)) {
+          stack.push(c);
+        }
+      }
     }
   }
 
@@ -4943,198 +5078,290 @@ final class Translator {
     boolTerms.push(zero32);
     boolTerms.push(one32);
 
-    // Phase 1: build candidate pools (32-bit indices, map keys, set keys,
-    // plus 32-bit/64-bit/reference pools for `Type`-domain quantifiers).
-    let indices = new GrowableArray<Term>();
-    let seen = new HashSet<i32>();
-    this.#addCandidateIndex(indices, seen, zero32);
-    for (let idx in this.#quantifierIndices) {
-      this.#addCandidateIndex(indices, seen, idx);
-    }
-
-    let mapKeys = new GrowableArray<Term>();
-    let mapKeySeen = new HashSet<i32>();
-    let setKeys = new GrowableArray<Term>();
-    let setKeySeen = new HashSet<i32>();
-    this.#addCandidateIndex(mapKeys, mapKeySeen, zero32);
-    this.#addCandidateIndex(setKeys, setKeySeen, zero32);
-    for (let mk in this.#collections.mapKeys) {
-      this.#addCandidateIndex(mapKeys, mapKeySeen, mk);
-    }
-    for (let sk in this.#collections.setKeys) {
-      this.#addCandidateIndex(setKeys, setKeySeen, sk);
-    }
-
-    let terms32 = new GrowableArray<Term>();
-    let terms32Seen = new HashSet<i32>();
-    let terms64 = new GrowableArray<Term>();
-    let terms64Seen = new HashSet<i32>();
-    let refTerms = new GrowableArray<Term>();
-    let refTermsSeen = new HashSet<i32>();
-
-    var hasTypeQuantifier = false;
-    for (let rec in this.#quantifiers) {
-      if (rec.kind == OpenQuantifierKind.Type) {
-        hasTypeQuantifier = true;
-      }
-      for (let child in rec.children) {
-        if (child.kind == OpenQuantifierKind.Type) {
-          hasTypeQuantifier = true;
-        }
-      }
-    }
-
-    if (hasTypeQuantifier) {
-      this.#addCandidateIndex(terms32, terms32Seen, zero32);
-      this.#addCandidateIndex(terms32, terms32Seen, one32);
-      this.#addCandidateIndex(terms32, terms32Seen, minusOne32);
-      for (let c in this.#collections.consts32) {
-        this.#addCandidateIndex(terms32, terms32Seen, c);
-        this.#addCandidateIndex(terms32, terms32Seen, terms.subtract(c, one32));
-        this.#addCandidateIndex(terms32, terms32Seen, terms.add(c, one32));
-      }
-      this.#addCandidateIndex(terms64, terms64Seen, zero64);
-      this.#addCandidateIndex(terms64, terms64Seen, one64);
-      this.#addCandidateIndex(terms64, terms64Seen, minusOne64);
-      for (let t64 in this.#collections.terms64) {
-        this.#addCandidateIndex(terms64, terms64Seen, t64);
-        this.#addCandidateIndex(terms64, terms64Seen, terms.subtract(t64, one64));
-        this.#addCandidateIndex(terms64, terms64Seen, terms.add(t64, one64));
-      }
-      this.#addCandidateIndex(refTerms, refTermsSeen, this.#noObject());
-      for (let r in this.#collections.refs) {
-        this.#addCandidateIndex(refTerms, refTermsSeen, r);
-      }
-    }
-
-    let noteRecordSkolem = (rec: QuantifierRecord, sk: Term) => {
-      match (rec.kind) {
-        case OpenQuantifierKind.Range: {
-          this.#addCandidateIndex(indices, seen, rec.lo);
-          this.#addCandidateIndex(indices, seen, terms.subtract(rec.hi, one32));
-          this.#addCandidateIndex(indices, seen, sk);
-          this.#addCandidateIndex(indices, seen, terms.subtract(sk, one32));
-          this.#addCandidateIndex(indices, seen, terms.add(sk, one32));
-        }
-        case OpenQuantifierKind.Set: {
-          this.#addCandidateIndex(setKeys, setKeySeen, sk);
-          if (rec.isRefParam) {
-            this.#addCandidateIndex(refTerms, refTermsSeen, sk);
-          } else {
-            this.#addCandidateIndex(terms32, terms32Seen, sk);
-          }
-        }
-        case OpenQuantifierKind.Map: {
-          this.#addCandidateIndex(mapKeys, mapKeySeen, sk);
-          if (rec.isRefParam) {
-            this.#addCandidateIndex(refTerms, refTermsSeen, sk);
-          } else {
-            this.#addCandidateIndex(terms32, terms32Seen, sk);
-          }
-        }
-        case OpenQuantifierKind.Type: {
-          if (rec.isBoolParam) {
-            // Domain is exact `{0, 1}`.
-          } else if (rec.isRefParam) {
-            this.#addCandidateIndex(refTerms, refTermsSeen, sk);
-            this.#addCandidateIndex(mapKeys, mapKeySeen, sk);
-            this.#addCandidateIndex(setKeys, setKeySeen, sk);
-          } else if (rec.paramWidth == 64) {
-            this.#addCandidateIndex(terms64, terms64Seen, sk);
-            this.#addCandidateIndex(terms64, terms64Seen, terms.subtract(sk, one64));
-            this.#addCandidateIndex(terms64, terms64Seen, terms.add(sk, one64));
-          } else {
-            this.#addCandidateIndex(terms32, terms32Seen, sk);
-            this.#addCandidateIndex(terms32, terms32Seen, terms.subtract(sk, one32));
-            this.#addCandidateIndex(terms32, terms32Seen, terms.add(sk, one32));
-            this.#addCandidateIndex(indices, seen, sk);
-            this.#addCandidateIndex(mapKeys, mapKeySeen, sk);
-            this.#addCandidateIndex(setKeys, setKeySeen, sk);
-            if (rec.hasNarrowBounds) {
-              this.#addCandidateIndex(terms32, terms32Seen, terms.bitVectorConstant(rec.narrowMin, 32));
-              this.#addCandidateIndex(terms32, terms32Seen, terms.bitVectorConstant(rec.narrowMax, 32));
-            }
-          }
-        }
-      }
-    };
-
+    // Pre-allocate Skolem witnesses once per quantifier / collection equality.
     let skolems = new GrowableArray<Term>();
-    for (var qi = 0; qi < this.#quantifiers.length; qi += 1) {
-      let rec = this.#quantifiers[qi];
-      let sk = this.#unknown(`sk_${qi}`, Sort.bitVector(rec.paramWidth), -1);
-      skolems.push(sk);
-      noteRecordSkolem(rec, sk);
-    }
-
-    // Pre-allocate Skolem witnesses for collection equality / subset axioms and
-    // gather collection key pools so copy/update axioms instantiate at every witness.
-    let colSkolems = new GrowableArray<Term>();
-    for (var ci = 0; ci < colAxioms.length; ci += 1) {
-      let ax = colAxioms[ci];
-      if (ax.kind == CollectionAxiomKind.ListEq) {
-        let sk = this.#unknown(`csk_list_${ci}`, Sort.bitVector(32), -1);
-        colSkolems.push(sk);
-        this.#addCandidateIndex(indices, seen, sk);
-        this.#addCandidateIndex(indices, seen, terms.subtract(sk, one32));
-        this.#addCandidateIndex(indices, seen, terms.add(sk, one32));
-      } else if (ax.kind == CollectionAxiomKind.MapEq) {
-        let sk = this.#unknown(`csk_map_${ci}`, Sort.bitVector(32), -1);
-        colSkolems.push(sk);
-        this.#addCandidateIndex(mapKeys, mapKeySeen, sk);
-      } else if (ax.kind == CollectionAxiomKind.SetEq || ax.kind == CollectionAxiomKind.SetIsSubsetOf) {
-        let sk = this.#unknown(`csk_set_${ci}`, Sort.bitVector(32), -1);
-        colSkolems.push(sk);
-        this.#addCandidateIndex(setKeys, setKeySeen, sk);
-      } else {
-        colSkolems.push(0 as Term);
-        if (ax.kind == CollectionAxiomKind.ListSet) {
-          this.#addCandidateIndex(indices, seen, ax.termB);
-        }
-      }
-    }
-
-    // For nested quantifiers, pre-allocate one Skolem witness per child at the
-    // outer Skolem so sibling nested quantifiers (e.g. requires & ensures)
-    // share each other's inner Skolem witnesses.
     let childSkolemsByOuter = new GrowableArray<GrowableArray<Term>>();
     for (var qi = 0; qi < this.#quantifiers.length; qi += 1) {
       let rec = this.#quantifiers[qi];
+      let sk = if (rec.needsWitness) {
+        this.#unknown(`sk_${qi}`, Sort.bitVector(rec.paramWidth), -1)
+      } else {
+        0 as Term
+      };
+      skolems.push(sk);
       let csk = new GrowableArray<Term>();
       for (var ci = 0; ci < rec.children.length; ci += 1) {
         let child = rec.children[ci];
-        let sk = this.#unknown(`sk_${qi}_${ci}`, Sort.bitVector(child.paramWidth), -1);
-        csk.push(sk);
-        noteRecordSkolem(child, sk);
+        csk.push(this.#unknown(`sk_${qi}_${ci}`, Sort.bitVector(child.paramWidth), -1));
       }
       childSkolemsByOuter.push(csk);
     }
 
-    // Propagate shifted indices through `ListSlice` (`start + k`) and `ListConcat`
-    // (`k - la`) so chained slice/concat operations instantiate upstream copies.
-    let baseCount = indices.length;
-    for (let ax in colAxioms) {
-      if (ax.kind == CollectionAxiomKind.ListSlice) {
-        for (var i = 0; i < baseCount; i += 1) {
-          this.#addCandidateIndex(indices, seen, terms.add(ax.termA, indices[i]));
-        }
-      } else if (ax.kind == CollectionAxiomKind.ListConcat) {
-        for (var i = 0; i < baseCount; i += 1) {
-          this.#addCandidateIndex(indices, seen, terms.subtract(indices[i], ax.termA));
-        }
+    let colSkolems = new GrowableArray<Term>();
+    for (var ci = 0; ci < colAxioms.length; ci += 1) {
+      let ax = colAxioms[ci];
+      if (ax.kind == CollectionAxiomKind.ListEq && ax.needsWitness) {
+        colSkolems.push(this.#unknown(`csk_list_${ci}`, Sort.bitVector(32), -1));
+      } else if (ax.kind == CollectionAxiomKind.MapEq && ax.needsWitness) {
+        colSkolems.push(this.#unknown(`csk_map_${ci}`, Sort.bitVector(32), -1));
+      } else if ((ax.kind == CollectionAxiomKind.SetEq || ax.kind == CollectionAxiomKind.SetIsSubsetOf) && ax.needsWitness) {
+        colSkolems.push(this.#unknown(`csk_set_${ci}`, Sort.bitVector(32), -1));
+      } else {
+        colSkolems.push(0 as Term);
       }
     }
 
-    // Share 32-bit candidate pools across quantifiers and map/set axioms.
-    if (this.#quantifiers.length > 0) {
-      for (let idx in indices) {
-        this.#addCandidateIndex(mapKeys, mapKeySeen, idx);
-        this.#addCandidateIndex(setKeys, setKeySeen, idx);
-        if (hasTypeQuantifier) {
-          this.#addCandidateIndex(terms32, terms32Seen, idx);
+    // Emit only the axioms reachable from each individual question so
+    // unrelated calls or later statements never inflate another check's SMT query.
+    let attachForQuestion = (question: Question) => {
+      let used = new HashSet<i32>();
+      this.#collectReachableTerms(question.fails, used);
+
+      let activeQ = new GrowableArray<boolean>(this.#quantifiers.length);
+      for (var qi = 0; qi < this.#quantifiers.length; qi += 1) {
+        activeQ.push(false);
+      }
+      let activeCol = new GrowableArray<boolean>(colAxioms.length);
+      for (var ci = 0; ci < colAxioms.length; ci += 1) {
+        activeCol.push(false);
+      }
+      var hasActiveQ = false;
+      var hasActiveCol = false;
+      var changed = true;
+      while (changed) {
+        changed = false;
+        for (var qi = 0; qi < this.#quantifiers.length; qi += 1) {
+          if (activeQ[qi]) { continue; }
+          let rec = this.#quantifiers[qi];
+          if (used.has(rec.qVar.index)) {
+            activeQ[qi] = true;
+            hasActiveQ = true;
+            changed = true;
+            this.#collectReachableTerms(rec.body, used);
+            if (rec.kind == OpenQuantifierKind.Range) {
+              this.#collectReachableTerms(rec.lo, used);
+              this.#collectReachableTerms(rec.hi, used);
+            } else if (rec.kind == OpenQuantifierKind.Set || rec.kind == OpenQuantifierKind.Map) {
+              this.#collectReachableTerms(rec.domainTerm, used);
+            }
+          }
+        }
+        for (var ci = 0; ci < colAxioms.length; ci += 1) {
+          if (activeCol[ci]) { continue; }
+          let ax = colAxioms[ci];
+          let relevant = ((ax.eqVar as i32) != 0 && used.has(ax.eqVar.index)) ||
+            used.has(ax.res.index);
+          if (relevant) {
+            activeCol[ci] = true;
+            hasActiveCol = true;
+            changed = true;
+            if ((ax.res as i32) != 0) { this.#collectReachableTerms(ax.res, used); }
+            if ((ax.src as i32) != 0) { this.#collectReachableTerms(ax.src, used); }
+            if ((ax.other as i32) != 0) { this.#collectReachableTerms(ax.other, used); }
+            if ((ax.termA as i32) != 0) { this.#collectReachableTerms(ax.termA, used); }
+            if ((ax.termB as i32) != 0) { this.#collectReachableTerms(ax.termB, used); }
+          }
+        }
+      }
+      if (!hasActiveQ && !hasActiveCol) {
+        return;
+      }
+
+      let indices = new GrowableArray<Term>();
+      let seen = new HashSet<i32>();
+      this.#addCandidateIndex(indices, seen, zero32);
+      for (let idx in this.#quantifierIndices) {
+        if (used.has(idx.index)) {
+          this.#addCandidateIndex(indices, seen, idx);
+        }
+      }
+
+      let mapKeys = new GrowableArray<Term>();
+      let mapKeySeen = new HashSet<i32>();
+      let setKeys = new GrowableArray<Term>();
+      let setKeySeen = new HashSet<i32>();
+      this.#addCandidateIndex(mapKeys, mapKeySeen, zero32);
+      this.#addCandidateIndex(setKeys, setKeySeen, zero32);
+      for (let mk in this.#collections.mapKeys) {
+        if (used.has(mk.index)) {
+          this.#addCandidateIndex(mapKeys, mapKeySeen, mk);
+        }
+      }
+      for (let sk in this.#collections.setKeys) {
+        if (used.has(sk.index)) {
+          this.#addCandidateIndex(setKeys, setKeySeen, sk);
+        }
+      }
+
+      let terms32 = new GrowableArray<Term>();
+      let terms32Seen = new HashSet<i32>();
+      let terms64 = new GrowableArray<Term>();
+      let terms64Seen = new HashSet<i32>();
+      let refTerms = new GrowableArray<Term>();
+      let refTermsSeen = new HashSet<i32>();
+
+      var hasTypeQuantifier = false;
+      var hasMapQuantifier = false;
+      var hasSetQuantifier = false;
+      for (var qi = 0; qi < this.#quantifiers.length; qi += 1) {
+        if (!activeQ[qi]) { continue; }
+        let rec = this.#quantifiers[qi];
+        if (rec.kind == OpenQuantifierKind.Type) { hasTypeQuantifier = true; }
+        if (rec.kind == OpenQuantifierKind.Map) { hasMapQuantifier = true; }
+        if (rec.kind == OpenQuantifierKind.Set) { hasSetQuantifier = true; }
+        for (let child in rec.children) {
+          if (child.kind == OpenQuantifierKind.Type) { hasTypeQuantifier = true; }
+          if (child.kind == OpenQuantifierKind.Map) { hasMapQuantifier = true; }
+          if (child.kind == OpenQuantifierKind.Set) { hasSetQuantifier = true; }
+        }
+      }
+
+      if (hasTypeQuantifier) {
+        this.#addCandidateIndex(terms32, terms32Seen, zero32);
+        this.#addCandidateIndex(terms32, terms32Seen, one32);
+        this.#addCandidateIndex(terms32, terms32Seen, minusOne32);
+        for (let c in this.#collections.consts32) {
+          if (used.has(c.index)) {
+            this.#addCandidateIndex(terms32, terms32Seen, c);
+            this.#addCandidateIndex(terms32, terms32Seen, terms.subtract(c, one32));
+            this.#addCandidateIndex(terms32, terms32Seen, terms.add(c, one32));
+          }
+        }
+        this.#addCandidateIndex(terms64, terms64Seen, zero64);
+        this.#addCandidateIndex(terms64, terms64Seen, one64);
+        this.#addCandidateIndex(terms64, terms64Seen, minusOne64);
+        for (let t64 in this.#collections.terms64) {
+          if (used.has(t64.index)) {
+            this.#addCandidateIndex(terms64, terms64Seen, t64);
+            this.#addCandidateIndex(terms64, terms64Seen, terms.subtract(t64, one64));
+            this.#addCandidateIndex(terms64, terms64Seen, terms.add(t64, one64));
+          }
+        }
+        this.#addCandidateIndex(refTerms, refTermsSeen, this.#noObject());
+        for (let r in this.#collections.refs) {
+          if (used.has(r.index)) {
+            this.#addCandidateIndex(refTerms, refTermsSeen, r);
+          }
+        }
+      }
+
+      let noteRecordSkolem = (rec: QuantifierRecord, sk: Term) => {
+        match (rec.kind) {
+          case OpenQuantifierKind.Range: {
+            this.#addCandidateIndex(indices, seen, rec.lo);
+            this.#addCandidateIndex(indices, seen, terms.subtract(rec.hi, one32));
+            if (rec.needsWitness) {
+              this.#addCandidateIndex(indices, seen, sk);
+              this.#addCandidateIndex(indices, seen, terms.subtract(sk, one32));
+              this.#addCandidateIndex(indices, seen, terms.add(sk, one32));
+            }
+          }
+          case OpenQuantifierKind.Set: {
+            if (rec.needsWitness) {
+              this.#addCandidateIndex(setKeys, setKeySeen, sk);
+              if (rec.isRefParam) {
+                this.#addCandidateIndex(refTerms, refTermsSeen, sk);
+              } else {
+                this.#addCandidateIndex(terms32, terms32Seen, sk);
+              }
+            }
+          }
+          case OpenQuantifierKind.Map: {
+            if (rec.needsWitness) {
+              this.#addCandidateIndex(mapKeys, mapKeySeen, sk);
+              if (rec.isRefParam) {
+                this.#addCandidateIndex(refTerms, refTermsSeen, sk);
+              } else {
+                this.#addCandidateIndex(terms32, terms32Seen, sk);
+              }
+            }
+          }
+          case OpenQuantifierKind.Type: {
+            if (rec.isBoolParam) {
+              // Domain is exact `{0, 1}`.
+            } else if (rec.isRefParam) {
+              if (rec.needsWitness) {
+                this.#addCandidateIndex(refTerms, refTermsSeen, sk);
+                this.#addCandidateIndex(mapKeys, mapKeySeen, sk);
+                this.#addCandidateIndex(setKeys, setKeySeen, sk);
+              }
+            } else if (rec.paramWidth == 64) {
+              if (rec.needsWitness) {
+                this.#addCandidateIndex(terms64, terms64Seen, sk);
+                this.#addCandidateIndex(terms64, terms64Seen, terms.subtract(sk, one64));
+                this.#addCandidateIndex(terms64, terms64Seen, terms.add(sk, one64));
+              }
+            } else {
+              if (rec.needsWitness) {
+                this.#addCandidateIndex(terms32, terms32Seen, sk);
+                this.#addCandidateIndex(terms32, terms32Seen, terms.subtract(sk, one32));
+                this.#addCandidateIndex(terms32, terms32Seen, terms.add(sk, one32));
+                this.#addCandidateIndex(indices, seen, sk);
+                this.#addCandidateIndex(mapKeys, mapKeySeen, sk);
+                this.#addCandidateIndex(setKeys, setKeySeen, sk);
+              }
+              if (rec.hasNarrowBounds) {
+                this.#addCandidateIndex(terms32, terms32Seen, terms.bitVectorConstant(rec.narrowMin, 32));
+                this.#addCandidateIndex(terms32, terms32Seen, terms.bitVectorConstant(rec.narrowMax, 32));
+              }
+            }
+          }
+        }
+      };
+
+      for (var qi = 0; qi < this.#quantifiers.length; qi += 1) {
+        if (!activeQ[qi]) { continue; }
+        let rec = this.#quantifiers[qi];
+        noteRecordSkolem(rec, skolems[qi]);
+        let csk = childSkolemsByOuter[qi];
+        for (var ci = 0; ci < rec.children.length; ci += 1) {
+          noteRecordSkolem(rec.children[ci], csk[ci]);
+        }
+      }
+
+      for (var ci = 0; ci < colAxioms.length; ci += 1) {
+        if (!activeCol[ci]) { continue; }
+        let ax = colAxioms[ci];
+        if (ax.kind == CollectionAxiomKind.ListEq && ax.needsWitness) {
+          this.#addCandidateIndex(indices, seen, colSkolems[ci]);
+        } else if (ax.kind == CollectionAxiomKind.MapEq && ax.needsWitness) {
+          this.#addCandidateIndex(mapKeys, mapKeySeen, colSkolems[ci]);
+        } else if ((ax.kind == CollectionAxiomKind.SetEq || ax.kind == CollectionAxiomKind.SetIsSubsetOf) && ax.needsWitness) {
+          this.#addCandidateIndex(setKeys, setKeySeen, colSkolems[ci]);
+        } else if (ax.kind == CollectionAxiomKind.ListSet) {
+          this.#addCandidateIndex(indices, seen, ax.termB);
+        }
+      }
+
+      let baseCount = indices.length;
+      for (var ci = 0; ci < colAxioms.length; ci += 1) {
+        if (!activeCol[ci]) { continue; }
+        let ax = colAxioms[ci];
+        if (ax.kind == CollectionAxiomKind.ListSlice) {
+          for (var i = 0; i < baseCount; i += 1) {
+            this.#addCandidateIndex(indices, seen, terms.add(ax.termA, indices[i]));
+          }
+        } else if (ax.kind == CollectionAxiomKind.ListConcat) {
+          for (var i = 0; i < baseCount; i += 1) {
+            this.#addCandidateIndex(indices, seen, terms.subtract(indices[i], ax.termA));
+          }
+        }
+      }
+
+      if (hasMapQuantifier || hasTypeQuantifier) {
+        for (let idx in indices) {
+          this.#addCandidateIndex(mapKeys, mapKeySeen, idx);
+        }
+      }
+      if (hasSetQuantifier || hasTypeQuantifier) {
+        for (let idx in indices) {
+          this.#addCandidateIndex(setKeys, setKeySeen, idx);
         }
       }
       if (hasTypeQuantifier) {
+        for (let idx in indices) {
+          this.#addCandidateIndex(terms32, terms32Seen, idx);
+        }
         for (let mk in mapKeys) {
           this.#addCandidateIndex(terms32, terms32Seen, mk);
           this.#addCandidateIndex(refTerms, refTermsSeen, mk);
@@ -5144,58 +5371,119 @@ final class Translator {
           this.#addCandidateIndex(refTerms, refTermsSeen, sk);
         }
       }
-    }
 
-    // Phase 2: emit Skolem + instantiation equivalence axioms for every record.
-    let axioms = new GrowableArray<Term>();
-    for (var qi = 0; qi < this.#quantifiers.length; qi += 1) {
-      this.#emitQuantifierRecordAxioms(
-        this.#quantifiers[qi],
-        skolems[qi],
-        childSkolemsByOuter[qi],
-        indices,
-        mapKeys,
-        setKeys,
-        terms32,
-        terms64,
-        refTerms,
-        boolTerms,
-        axioms,
-        0,
-      );
-    }
-
-    // Also instantiate any `FixedArray(n, fillVal)` fill facts at every candidate
-    // index so quantifiers and `ImmutableList.of` over freshly filled arrays prove.
-    for (let fill in this.#fills) {
-      for (let idx in indices) {
-        axioms.push(
-          terms.equal(terms.select(fill.elements, this.#elementKey(fill.array, idx)), fill.value)
+      let axioms = new GrowableArray<Term>();
+      for (var qi = 0; qi < this.#quantifiers.length; qi += 1) {
+        if (!activeQ[qi]) { continue; }
+        this.#emitQuantifierRecordAxioms(
+          this.#quantifiers[qi],
+          skolems[qi],
+          childSkolemsByOuter[qi],
+          indices,
+          mapKeys,
+          setKeys,
+          terms32,
+          terms64,
+          refTerms,
+          boolTerms,
+          axioms,
+          0,
         );
       }
-    }
 
-    // Emit collection axioms over the collected index/key pools.
-    this.#emitCollectionAxioms(colAxioms, colSkolems, indices, mapKeys, setKeys, axioms, zero32, one1);
+      for (let fill in this.#fills) {
+        if (!used.has(fill.array.index)) { continue; }
+        for (let idx in indices) {
+          axioms.push(
+            terms.equal(terms.select(fill.elements, this.#elementKey(fill.array, idx)), fill.value)
+          );
+        }
+      }
 
-    if (axioms.length == 0) {
-      return;
-    }
-    var combined = axioms[0];
-    for (var i = 1; i < axioms.length; i += 1) {
-      combined = terms.and(combined, axioms[i]);
-    }
-    for (let check in this.#result.checks) {
-      for (let question in check.questions) {
+      let activeColList = new GrowableArray<CollectionAxiom>();
+      let activeColSkolems = new GrowableArray<Term>();
+      var listNeeded = false;
+      var mapNeeded = hasMapQuantifier || hasTypeQuantifier;
+      var setNeeded = hasSetQuantifier || hasTypeQuantifier;
+      for (let r in this.#collections.listReaders) {
+        if (used.has(r.index)) { listNeeded = true; break; }
+      }
+      if (!mapNeeded) {
+        for (let r in this.#collections.mapReaders) {
+          if (used.has(r.index)) { mapNeeded = true; break; }
+        }
+      }
+      if (!setNeeded) {
+        for (let r in this.#collections.setReaders) {
+          if (used.has(r.index)) { setNeeded = true; break; }
+        }
+      }
+      for (var ci = 0; ci < colAxioms.length; ci += 1) {
+        if (!activeCol[ci]) { continue; }
+        let ax = colAxioms[ci];
+        if (ax.kind == CollectionAxiomKind.ListEq && ax.needsWitness) { listNeeded = true; }
+        if (ax.kind == CollectionAxiomKind.MapEq && ax.needsWitness) { mapNeeded = true; }
+        if ((ax.kind == CollectionAxiomKind.SetEq || ax.kind == CollectionAxiomKind.SetIsSubsetOf) && ax.needsWitness) {
+          setNeeded = true;
+        }
+        activeColList.push(ax);
+        activeColSkolems.push(colSkolems[ci]);
+      }
+      if (activeColList.length > 0) {
+        this.#emitCollectionAxioms(
+          activeColList, activeColSkolems, indices, mapKeys, setKeys, axioms, zero32, one1,
+          listNeeded, mapNeeded, setNeeded,
+        );
+      }
+      if (axioms.length == 0) {
+        return;
+      }
+      var needsAxiomsUpfront = false;
+      for (var qi = 0; qi < this.#quantifiers.length; qi += 1) {
+        if (activeQ[qi] && this.#quantifiers[qi].needsWitness) {
+          needsAxiomsUpfront = true;
+          break;
+        }
+      }
+      if (!needsAxiomsUpfront) {
+        for (var ci = 0; ci < colAxioms.length; ci += 1) {
+          if (activeCol[ci] && colAxioms[ci].needsWitness &&
+              (colAxioms[ci].kind == CollectionAxiomKind.ListEq ||
+               colAxioms[ci].kind == CollectionAxiomKind.MapEq ||
+               colAxioms[ci].kind == CollectionAxiomKind.SetEq ||
+               colAxioms[ci].kind == CollectionAxiomKind.SetIsSubsetOf)) {
+            needsAxiomsUpfront = true;
+            break;
+          }
+        }
+      }
+      var combined = axioms[0];
+      for (var i = 1; i < axioms.length; i += 1) {
+        combined = terms.and(combined, axioms[i]);
+      }
+      if (needsAxiomsUpfront) {
         question.fails = terms.and(question.fails, combined);
         question.granted = terms.and(question.granted, combined);
+      } else if (question.hasAxioms) {
+        question.axioms = terms.and(question.axioms, combined);
+      } else {
+        question.axioms = combined;
+        question.hasAxioms = true;
+      }
+    };
+
+    for (let check in this.#result.checks) {
+      for (let question in check.questions) {
+        attachForQuestion(question);
       }
     }
     for (let fact in this.#result.loopFacts) {
       for (let question in fact.questions) {
-        question.fails = terms.and(question.fails, combined);
-        question.granted = terms.and(question.granted, combined);
+        attachForQuestion(question);
       }
+    }
+    for (let trap in this.#result.traps) {
+      attachForQuestion(trap.question);
     }
   }
 
@@ -5208,6 +5496,9 @@ final class Translator {
     axioms: GrowableArray<Term>,
     zero32: Term,
     one1: Term,
+    listNeeded: boolean,
+    mapNeeded: boolean,
+    setNeeded: boolean,
   ): void {
     let terms = this.#terms;
     let cols = this.#collections;
@@ -5215,7 +5506,7 @@ final class Translator {
       let ax = colAxioms[ci];
       match (ax.kind) {
         case CollectionAxiomKind.ListCopyFromArray: {
-          if (ax.elemWidth is Width) {
+          if (listNeeded && ax.elemWidth is Width) {
             let elems = cols.listElemsOf(ax.elemWidth);
             for (let k in indices) {
               let inRange = terms.and(
@@ -5229,7 +5520,7 @@ final class Translator {
           }
         }
         case CollectionAxiomKind.ListCopy: {
-          if (ax.elemWidth is Width) {
+          if (listNeeded && ax.elemWidth is Width) {
             let elems = cols.listElemsOf(ax.elemWidth);
             for (let k in indices) {
               let inRange = terms.and(
@@ -5243,7 +5534,7 @@ final class Translator {
           }
         }
         case CollectionAxiomKind.ListSet: {
-          if (ax.elemWidth is Width) {
+          if (listNeeded && ax.elemWidth is Width) {
             let elems = cols.listElemsOf(ax.elemWidth);
             for (let k in indices) {
               let inRange = terms.and(
@@ -5258,7 +5549,7 @@ final class Translator {
           }
         }
         case CollectionAxiomKind.ListSlice: {
-          if (ax.elemWidth is Width) {
+          if (listNeeded && ax.elemWidth is Width) {
             let elems = cols.listElemsOf(ax.elemWidth);
             for (let k in indices) {
               let inRange = terms.and(
@@ -5272,7 +5563,7 @@ final class Translator {
           }
         }
         case CollectionAxiomKind.ListConcat: {
-          if (ax.elemWidth is Width) {
+          if (listNeeded && ax.elemWidth is Width) {
             let elems = cols.listElemsOf(ax.elemWidth);
             let total = terms.add(ax.termA, ax.termB);
             for (let k in indices) {
@@ -5298,23 +5589,25 @@ final class Translator {
           let lenB = terms.select(lengths, ax.src);
           let sameLen = terms.equal(lenA, lenB);
           axioms.push(terms.implies(ax.eqVar, sameLen));
-          if (ax.elemWidth is Width) {
+          if (listNeeded && ax.elemWidth is Width) {
             let elems = cols.listElemsOf(ax.elemWidth);
-            let sk = colSkolems[ci];
-            let skInRange = terms.and(
-              terms.signedLessOrEqual(zero32, sk),
-              terms.signedLess(sk, lenA),
-            );
-            let skDiff = terms.distinct(
-              terms.select(elems, this.#elementKey(ax.res, sk)),
-              terms.select(elems, this.#elementKey(ax.src, sk)),
-            );
-            axioms.push(
-              terms.implies(
-                terms.not(ax.eqVar),
-                terms.or(terms.not(sameLen), terms.and(skInRange, skDiff)),
-              )
-            );
+            if (ax.needsWitness) {
+              let sk = colSkolems[ci];
+              let skInRange = terms.and(
+                terms.signedLessOrEqual(zero32, sk),
+                terms.signedLess(sk, lenA),
+              );
+              let skDiff = terms.distinct(
+                terms.select(elems, this.#elementKey(ax.res, sk)),
+                terms.select(elems, this.#elementKey(ax.src, sk)),
+              );
+              axioms.push(
+                terms.implies(
+                  terms.not(ax.eqVar),
+                  terms.or(terms.not(sameLen), terms.and(skInRange, skDiff)),
+                )
+              );
+            }
             for (let k in indices) {
               let inRange = terms.and(
                 terms.signedLessOrEqual(zero32, k),
@@ -5331,6 +5624,7 @@ final class Translator {
           }
         }
         case CollectionAxiomKind.MapEmpty: {
+          if (!mapNeeded) { continue; }
           let mHas = cols.mapHasArray();
           for (let k in mapKeys) {
             let hasK = terms.equal(terms.select(mHas, this.#elementKey(ax.res, k)), one1);
@@ -5338,6 +5632,7 @@ final class Translator {
           }
         }
         case CollectionAxiomKind.MapSet: {
+          if (!mapNeeded) { continue; }
           let mHas = cols.mapHasArray();
           let hasVals = ax.elemWidth is Width;
           let mVals = if (hasVals) cols.mapValsOf(ax.elemWidth as Width) else 0 as Term;
@@ -5358,6 +5653,7 @@ final class Translator {
           }
         }
         case CollectionAxiomKind.MapRemove: {
+          if (!mapNeeded) { continue; }
           let mHas = cols.mapHasArray();
           let hasVals = ax.elemWidth is Width;
           let mVals = if (hasVals) cols.mapValsOf(ax.elemWidth as Width) else 0 as Term;
@@ -5381,21 +5677,24 @@ final class Translator {
           let sizes = cols.mapSizesArray();
           let sameSize = terms.equal(terms.select(sizes, ax.res), terms.select(sizes, ax.src));
           axioms.push(terms.implies(ax.eqVar, sameSize));
+          if (!mapNeeded) { continue; }
           let mHas = cols.mapHasArray();
           let hasVals = ax.elemWidth is Width;
           let mVals = if (hasVals) cols.mapValsOf(ax.elemWidth as Width) else 0 as Term;
-          let sk = colSkolems[ci];
-          let skHasA = terms.equal(terms.select(mHas, this.#elementKey(ax.res, sk)), one1);
-          let skHasB = terms.equal(terms.select(mHas, this.#elementKey(ax.src, sk)), one1);
-          var skAgrees = terms.equal(skHasA, skHasB);
-          if (hasVals) {
-            let skValEq = terms.equal(
-              terms.select(mVals, this.#elementKey(ax.res, sk)),
-              terms.select(mVals, this.#elementKey(ax.src, sk)),
-            );
-            skAgrees = terms.and(skAgrees, terms.implies(skHasA, skValEq));
+          if (ax.needsWitness) {
+            let sk = colSkolems[ci];
+            let skHasA = terms.equal(terms.select(mHas, this.#elementKey(ax.res, sk)), one1);
+            let skHasB = terms.equal(terms.select(mHas, this.#elementKey(ax.src, sk)), one1);
+            var skAgrees = terms.equal(skHasA, skHasB);
+            if (hasVals) {
+              let skValEq = terms.equal(
+                terms.select(mVals, this.#elementKey(ax.res, sk)),
+                terms.select(mVals, this.#elementKey(ax.src, sk)),
+              );
+              skAgrees = terms.and(skAgrees, terms.implies(skHasA, skValEq));
+            }
+            axioms.push(terms.implies(terms.not(ax.eqVar), terms.not(skAgrees)));
           }
-          axioms.push(terms.implies(terms.not(ax.eqVar), terms.not(skAgrees)));
           for (let k in mapKeys) {
             let hasA = terms.equal(terms.select(mHas, this.#elementKey(ax.res, k)), one1);
             let hasB = terms.equal(terms.select(mHas, this.#elementKey(ax.src, k)), one1);
@@ -5411,6 +5710,7 @@ final class Translator {
           }
         }
         case CollectionAxiomKind.SetEmpty: {
+          if (!setNeeded) { continue; }
           let sHas = cols.setHasArray();
           for (let k in setKeys) {
             let hasK = terms.equal(terms.select(sHas, this.#elementKey(ax.res, k)), one1);
@@ -5418,6 +5718,7 @@ final class Translator {
           }
         }
         case CollectionAxiomKind.SetAdd: {
+          if (!setNeeded) { continue; }
           let sHas = cols.setHasArray();
           for (let k in setKeys) {
             let diffKey = terms.distinct(k, ax.termA);
@@ -5429,6 +5730,7 @@ final class Translator {
           }
         }
         case CollectionAxiomKind.SetRemove: {
+          if (!setNeeded) { continue; }
           let sHas = cols.setHasArray();
           for (let k in setKeys) {
             let diffKey = terms.distinct(k, ax.termA);
@@ -5440,6 +5742,7 @@ final class Translator {
           }
         }
         case CollectionAxiomKind.SetUnion: {
+          if (!setNeeded) { continue; }
           let sHas = cols.setHasArray();
           for (let k in setKeys) {
             let hasR = terms.equal(terms.select(sHas, this.#elementKey(ax.res, k)), one1);
@@ -5449,6 +5752,7 @@ final class Translator {
           }
         }
         case CollectionAxiomKind.SetIntersect: {
+          if (!setNeeded) { continue; }
           let sHas = cols.setHasArray();
           for (let k in setKeys) {
             let hasR = terms.equal(terms.select(sHas, this.#elementKey(ax.res, k)), one1);
@@ -5458,6 +5762,7 @@ final class Translator {
           }
         }
         case CollectionAxiomKind.SetDifference: {
+          if (!setNeeded) { continue; }
           let sHas = cols.setHasArray();
           for (let k in setKeys) {
             let hasR = terms.equal(terms.select(sHas, this.#elementKey(ax.res, k)), one1);
@@ -5474,10 +5779,13 @@ final class Translator {
             terms.select(sizes, ax.src),
           );
           axioms.push(terms.implies(ax.eqVar, sizeLe));
-          let sk = colSkolems[ci];
-          let skHasA = terms.equal(terms.select(sHas, this.#elementKey(ax.res, sk)), one1);
-          let skHasB = terms.equal(terms.select(sHas, this.#elementKey(ax.src, sk)), one1);
-          axioms.push(terms.implies(terms.not(ax.eqVar), terms.and(skHasA, terms.not(skHasB))));
+          if (!setNeeded) { continue; }
+          if (ax.needsWitness) {
+            let sk = colSkolems[ci];
+            let skHasA = terms.equal(terms.select(sHas, this.#elementKey(ax.res, sk)), one1);
+            let skHasB = terms.equal(terms.select(sHas, this.#elementKey(ax.src, sk)), one1);
+            axioms.push(terms.implies(terms.not(ax.eqVar), terms.and(skHasA, terms.not(skHasB))));
+          }
           for (let k in setKeys) {
             let hasA = terms.equal(terms.select(sHas, this.#elementKey(ax.res, k)), one1);
             let hasB = terms.equal(terms.select(sHas, this.#elementKey(ax.src, k)), one1);
@@ -5488,11 +5796,14 @@ final class Translator {
           let sizes = cols.setSizesArray();
           let sameSize = terms.equal(terms.select(sizes, ax.res), terms.select(sizes, ax.src));
           axioms.push(terms.implies(ax.eqVar, sameSize));
+          if (!setNeeded) { continue; }
           let sHas = cols.setHasArray();
-          let sk = colSkolems[ci];
-          let skHasA = terms.equal(terms.select(sHas, this.#elementKey(ax.res, sk)), one1);
-          let skHasB = terms.equal(terms.select(sHas, this.#elementKey(ax.src, sk)), one1);
-          axioms.push(terms.implies(terms.not(ax.eqVar), terms.distinct(skHasA, skHasB)));
+          if (ax.needsWitness) {
+            let sk = colSkolems[ci];
+            let skHasA = terms.equal(terms.select(sHas, this.#elementKey(ax.res, sk)), one1);
+            let skHasB = terms.equal(terms.select(sHas, this.#elementKey(ax.src, sk)), one1);
+            axioms.push(terms.implies(terms.not(ax.eqVar), terms.distinct(skHasA, skHasB)));
+          }
           for (let k in setKeys) {
             let hasA = terms.equal(terms.select(sHas, this.#elementKey(ax.res, k)), one1);
             let hasB = terms.equal(terms.select(sHas, this.#elementKey(ax.src, k)), one1);
@@ -5549,26 +5860,28 @@ final class Translator {
     let terms = this.#terms;
     let cols = this.#collections;
     let one32 = terms.bitVectorConstant(1, 32);
-    let skInDomain = this.#quantifierInDomain(rec, skolem);
-    if (rec.kind == OpenQuantifierKind.Set) {
-      axioms.push(terms.implies(
-        skInDomain,
-        terms.signedGreaterOrEqual(terms.select(cols.setSizesArray(), rec.domainTerm), one32),
-      ));
-    } else if (rec.kind == OpenQuantifierKind.Map) {
-      axioms.push(terms.implies(
-        skInDomain,
-        terms.signedGreaterOrEqual(terms.select(cols.mapSizesArray(), rec.domainTerm), one32),
-      ));
-    }
-    let pSk = this.#instantiateQuantifierBody(
-      rec, skolem, childSkolems, indices, mapKeys, setKeys, terms32, terms64, refTerms, boolTerms,
-      axioms, depth,
-    );
-    if (rec.isForall) {
-      axioms.push(terms.implies(terms.not(rec.qVar), terms.and(skInDomain, terms.not(pSk))));
-    } else {
-      axioms.push(terms.implies(rec.qVar, terms.and(skInDomain, pSk)));
+    if (rec.needsWitness) {
+      let skInDomain = this.#quantifierInDomain(rec, skolem);
+      if (rec.kind == OpenQuantifierKind.Set) {
+        axioms.push(terms.implies(
+          skInDomain,
+          terms.signedGreaterOrEqual(terms.select(cols.setSizesArray(), rec.domainTerm), one32),
+        ));
+      } else if (rec.kind == OpenQuantifierKind.Map) {
+        axioms.push(terms.implies(
+          skInDomain,
+          terms.signedGreaterOrEqual(terms.select(cols.mapSizesArray(), rec.domainTerm), one32),
+        ));
+      }
+      let pSk = this.#instantiateQuantifierBody(
+        rec, skolem, childSkolems, indices, mapKeys, setKeys, terms32, terms64, refTerms, boolTerms,
+        axioms, depth,
+      );
+      if (rec.isForall) {
+        axioms.push(terms.implies(terms.not(rec.qVar), terms.and(skInDomain, terms.not(pSk))));
+      } else {
+        axioms.push(terms.implies(rec.qVar, terms.and(skInDomain, pSk)));
+      }
     }
     let candidates = match (rec.kind) {
       case OpenQuantifierKind.Range: indices
@@ -5932,7 +6245,7 @@ final class Translator {
     if (count != parameters.length) {
       return returned;
     }
-    let typeSubst = collectCallTypeSubst(calleeBody, body, arguments, this.#view?.typeSubst ?? null);
+    let typeSubst = collectCallTypeSubst(calleeBody, body, arguments, this.#view?.typeSubst ?? null, inst);
     let bound = new HashMap<i32, Term>();
     let written = new HashMap<String, String>();
     let calleeHasReceiver = (callee.kind == OpenFunctionKind.ClauseOnly && !callee.isStatic) ||
@@ -6009,14 +6322,16 @@ final class Translator {
     }
     if (returnBlock >= 0 && result >= 0) {
       let handed = calleeBody.blocks[returnBlock].params;
-      let width = openTermWidth(body.resultType(result));
+      let width = openTermWidth(this.#resolvedTypeOf(result));
       if (
-        handed.length == 1 && width != 0 && width == openTermWidth(calleeBody.resultType(handed[0]))
+        handed.length == 1 && width != 0 &&
+        width == openTermWidth(substituteOpenType(calleeBody.resultType(handed[0]), typeSubst))
       ) {
         bound[handed[0]] = this.#termOf(result);
         let isConstructor = callee.kind == OpenFunctionKind.Constructor;
-        let made = if (isConstructor) objectReturnedBy(calleeBody, returnBlock) else -1;
-        if (made >= 0) {
+        let isExtension = callee.classType?.isExtension ?? false;
+        let made = if (isConstructor) objectReturnedBy(calleeBody, returnBlock, isExtension) else -1;
+        if (made >= 0 && !bound.has(made)) {
           bound[made] = this.#termOf(result);
         }
       }
@@ -6221,7 +6536,7 @@ final class Translator {
     if (count != parameters.length) {
       return reached;
     }
-    let typeSubst = collectCallTypeSubst(calleeBody, body, arguments, this.#view?.typeSubst ?? null);
+    let typeSubst = collectCallTypeSubst(calleeBody, body, arguments, this.#view?.typeSubst ?? null, inst);
     let bound = new HashMap<i32, Term>();
     for (var index = 0; index < count; index += 1) {
       let argument = arguments[index];
@@ -6275,7 +6590,9 @@ final class Translator {
       inClause,
     );
     seen.readForCall(path);
+    this.#collections.readDepth += 1;
     let read = seen.run();
+    this.#collections.readDepth -= 1;
     let bodiesRead = this.#result.bodiesRead;
     if (!bodiesRead.contains(name)) {
       bodiesRead.push(name);
@@ -6423,11 +6740,37 @@ final class Translator {
     return array;
   }
 
+  #isAllocatingExtensionConstructor(callee: OpenFunction): boolean {
+    let ct = callee.classType;
+    if (callee.kind != OpenFunctionKind.Constructor || ct == null || !ct.isExtension) {
+      return false;
+    }
+    let calleeBody = this.#openProgram.ensureLowered(callee);
+    if (calleeBody == null) {
+      return false;
+    }
+    var foundRet = false;
+    for (let block in calleeBody.blocks) {
+      let insts = block.insts;
+      if (insts.length == 0) {
+        continue;
+      }
+      let term = insts[insts.length - 1];
+      if (calleeBody.op(term) == IrOp.ret) {
+        foundRet = true;
+        if (!isFreshAllocationValue(calleeBody, calleeBody.a[term])) {
+          return false;
+        }
+      }
+    }
+    return foundRet;
+  }
+
   #constructed(inst: i32, callee: OpenFunction, reached: Term): Term {
     if (!this.#isReference(inst)) {
       return reached;
     }
-    if (!isConstructorFunction(callee)) {
+    if (!isConstructorFunction(callee) && !this.#isAllocatingExtensionConstructor(callee)) {
       return reached;
     }
     return this.#madeNew(inst, reached);
@@ -6439,7 +6782,7 @@ final class Translator {
    */
   #noteFill(made: Term, value: i32, type: OpenArrayKey): void {
     let width = semanticTermWidth(type.elementType);
-    if (!(width is Width) || openTermWidth(this.#body.resultType(value)) != width) {
+    if (!(width is Width) || openTermWidth(this.#resolvedTypeOf(value)) != width) {
       return;
     }
     if (let (true, elements) = this.#elementsOf(type, width)) {
@@ -6538,13 +6881,13 @@ final class Translator {
         this.#translateElementRead(inst, accArr, accIdx, reached)
       };
     }
-    let (allocKind, allocArg0, allocArg1, allocKey) = openArrayAllocAt(body, inst);
+    let (allocKind, allocArg0, allocArg1, allocKey) = openArrayAllocAt(body, inst, this.#view?.typeSubst ?? null);
     if (allocKind > 0) {
       return this.#translateArrayAllocation(inst, allocKind, allocArg0, allocArg1, allocKey, reached);
     }
     let copyDest = openArrayCopyDestAt(body, inst);
     if (copyDest != -1) {
-      this.#forgetElements(if (copyDest >= 0) openArrayKeyOfValue(body, copyDest) else null);
+      this.#forgetElements(if (copyDest >= 0) openArrayKeyOfValue(body, copyDest, this.#view?.typeSubst ?? null) else null);
       return reached;
     }
     let global = openGlobalSlotAt(openProg, body, inst);
@@ -7079,8 +7422,8 @@ final class Translator {
     let reference = this.#referenceOf(array);
     let position = this.#bitsOf(index);
     this.#noteQuantifierIndex(position);
-    let type = openArrayKeyOfValue(body, array);
-    let resultType = body.resultType(inst);
+    let type = openArrayKeyOfValue(body, array, this.#view?.typeSubst ?? null);
+    let resultType = this.#resolvedTypeOf(inst);
     let width = openTermWidth(resultType);
     if (type != null && width is Width && width == semanticTermWidth(type.elementType)) {
       if (let (true, elements) = this.#elementsOf(type, width)) {
@@ -7100,7 +7443,7 @@ final class Translator {
     inst: i32, array: i32, index: i32, value: i32, reached: Term,
   ): Term {
     let body = this.#body;
-    let type = openArrayKeyOfValue(body, array);
+    let type = openArrayKeyOfValue(body, array, this.#view?.typeSubst ?? null);
     if (!this.#isReference(array) || widthInOpen(body, index) != 32 || type == null) {
       this.#forgetElements(type);
       return reached;
@@ -7111,7 +7454,7 @@ final class Translator {
     if (let (true, number) = this.#arrayNumbers.get(type.key)) {
       let slot = this.#elementSlotOf(number);
       this.#heap[slot] = if (
-        openTermWidth(body.resultType(value)) == semanticTermWidth(type.elementType)
+        openTermWidth(this.#resolvedTypeOf(value)) == semanticTermWidth(type.elementType)
       ) {
         this.#terms.store(
           this.#heap[slot], this.#elementKey(reference, position), this.#termOf(value)
@@ -7152,7 +7495,7 @@ final class Translator {
       if (let (true, number) = this.#arrayNumbers.get(key.key)) {
         let slot = this.#elementSlotOf(number);
         this.#heap[slot] = if (
-          openTermWidth(body.resultType(value)) == semanticTermWidth(key.elementType)
+          openTermWidth(this.#resolvedTypeOf(value)) == semanticTermWidth(key.elementType)
         ) {
           this.#terms.store(
             this.#heap[slot], this.#elementKey(reference, position), this.#termOf(value)
@@ -7172,7 +7515,7 @@ final class Translator {
       }
       return this.#pastNullCheck(reached, array, reference);
     }
-    let resultType = body.resultType(inst);
+    let resultType = this.#resolvedTypeOf(inst);
     let width = openTermWidth(resultType);
     if (width is Width && width == semanticTermWidth(key.elementType)) {
       if (let (true, elements) = this.#elementsOf(key, width)) {
@@ -7243,7 +7586,7 @@ final class Translator {
     }
     for (var index = 0; index < count; index += 1) {
       let element = body.extra[start + 1 + index];
-      if (openTermWidth(body.resultType(element)) != width) {
+      if (openTermWidth(this.#resolvedTypeOf(element)) != width) {
         continue;
       }
       let key = this.#elementKey(made, terms.bitVectorConstant(index as i64, 32));
@@ -7448,9 +7791,7 @@ final class Translator {
           zero32,
           terms.ifThenElse(terms.signedGreater(nTerm, srcLen), srcLen, nTerm),
         );
-        this.#noteQuantifierIndex(nTerm);
-        this.#noteQuantifierIndex(clamped);
-        let arrKey = openArrayKeyOfValue(body, op.arg0);
+        let arrKey = openArrayKeyOfValue(body, op.arg0, this.#view?.typeSubst ?? null);
         var hasElems = false;
         var srcElems = 0 as Term;
         var elemW = this.#collectionTypeArgWidth(op.classType, 0);
@@ -7516,6 +7857,9 @@ final class Translator {
         if (w is Width) {
           let val = terms.select(cols.listElemsOf(w), this.#elementKey(listRef, idx));
           this.#takeValue(inst, val);
+          if (!this.#isRead && cols.readDepth == 0) {
+            cols.listReaders.push(val);
+          }
         }
         let len = terms.select(this.#lengthsArray(), listRef);
         let after = this.#pastNullCheck(reached, op.arg0, listRef);
@@ -7684,9 +8028,11 @@ final class Translator {
         let eqVar = this.#unknown(`list_eq_${id}`, Sort.boolean(), this.#block);
         this.#truths[inst] = if (op.negated) terms.not(eqVar) else eqVar;
         let elemW = this.#collectionTypeArgWidth(op.classType, 0);
+        let isAssumingView = this.#collections.readDepth > 0 || (this.#view != null && (this.#view.returnBlock >= 0 || this.#isRead));
+        let needsWitness = op.negated || !isAssumingView;
         cols.axioms.push(new CollectionAxiom(
           CollectionAxiomKind.ListEq,
-          aRef, bRef, 0 as Term, 0 as Term, 0 as Term, 0 as Term, elemW, eqVar,
+          aRef, bRef, 0 as Term, 0 as Term, 0 as Term, 0 as Term, elemW, eqVar, needsWitness,
         ));
         let after = this.#grant(reached, terms.signedGreaterOrEqual(terms.select(lengths, aRef), zero32));
         return this.#grant(after, terms.signedGreaterOrEqual(terms.select(lengths, bRef), zero32));
@@ -7737,6 +8083,9 @@ final class Translator {
               one1,
             );
             this.#truths[inst] = hasTerm;
+            if (!this.#isRead && cols.readDepth == 0) {
+              cols.mapReaders.push(hasTerm);
+            }
             after = this.#grant(after, terms.implies(hasTerm, terms.signedGreaterOrEqual(sz, one32)));
           }
         }
@@ -7761,14 +8110,21 @@ final class Translator {
               terms.select(cols.mapHasArray(), this.#elementKey(mRef, kTerm)),
               one1,
             );
+            if (!this.#isRead && cols.readDepth == 0) {
+              cols.mapReaders.push(hasTerm);
+            }
             after = this.#grant(after, terms.implies(hasTerm, terms.signedGreaterOrEqual(sz, one32)));
             let rv = new ReturnedValues();
             rv.terms.push(terms.ifThenElse(hasTerm, one32, zero32));
             rv.isKnown.push(true);
             let valW = this.#collectionTypeArgWidth(op.classType, 1);
             if (valW is Width) {
-              rv.terms.push(terms.select(cols.mapValsOf(valW), this.#elementKey(mRef, kTerm)));
+              let val = terms.select(cols.mapValsOf(valW), this.#elementKey(mRef, kTerm));
+              rv.terms.push(val);
               rv.isKnown.push(true);
+              if (!this.#isRead && cols.readDepth == 0) {
+                cols.mapReaders.push(val);
+              }
             } else {
               rv.terms.push(zero32);
               rv.isKnown.push(false);
@@ -7797,6 +8153,9 @@ final class Translator {
             if (valW is Width) {
               let val = terms.select(cols.mapValsOf(valW), this.#elementKey(mRef, kTerm));
               this.#takeValue(inst, val);
+              if (!this.#isRead && cols.readDepth == 0) {
+                cols.mapReaders.push(val);
+              }
             }
           }
         }
@@ -7899,9 +8258,11 @@ final class Translator {
         var after = this.#grant(reached, terms.signedGreaterOrEqual(terms.select(sizes, aRef), zero32));
         after = this.#grant(after, terms.signedGreaterOrEqual(terms.select(sizes, bRef), zero32));
         if (keyW == 32) {
+          let isAssumingView = this.#collections.readDepth > 0 || (this.#view != null && (this.#view.returnBlock >= 0 || this.#isRead));
+          let needsWitness = op.negated || !isAssumingView;
           cols.axioms.push(new CollectionAxiom(
             CollectionAxiomKind.MapEq,
-            aRef, bRef, 0 as Term, 0 as Term, 0 as Term, 0 as Term, valW, eqVar,
+            aRef, bRef, 0 as Term, 0 as Term, 0 as Term, 0 as Term, valW, eqVar, needsWitness,
           ));
         } else {
           after = this.#grant(after, terms.implies(terms.equal(aRef, bRef), eqVar));
@@ -7958,6 +8319,9 @@ final class Translator {
               one1,
             );
             this.#truths[inst] = hasTerm;
+            if (!this.#isRead && cols.readDepth == 0) {
+              cols.setReaders.push(hasTerm);
+            }
             after = this.#grant(after, terms.implies(hasTerm, terms.signedGreaterOrEqual(sz, one32)));
           }
         }
@@ -8115,9 +8479,11 @@ final class Translator {
         after = this.#grant(after, terms.signedGreaterOrEqual(terms.select(sizes, aRef), zero32));
         after = this.#grant(after, terms.signedGreaterOrEqual(terms.select(sizes, bRef), zero32));
         if (this.#collectionTypeArgWidth(op.classType, 0) == 32) {
+          let isAssumingView = this.#collections.readDepth > 0 || (this.#view != null && (this.#view.returnBlock >= 0 || this.#isRead));
+          let needsWitness = !isAssumingView;
           cols.axioms.push(new CollectionAxiom(
             CollectionAxiomKind.SetIsSubsetOf,
-            aRef, bRef, 0 as Term, 0 as Term, 0 as Term, 0 as Term, 32, subVar,
+            aRef, bRef, 0 as Term, 0 as Term, 0 as Term, 0 as Term, 32, subVar, needsWitness,
           ));
         }
         return after;
@@ -8136,9 +8502,11 @@ final class Translator {
         var after = this.#grant(reached, terms.signedGreaterOrEqual(terms.select(sizes, aRef), zero32));
         after = this.#grant(after, terms.signedGreaterOrEqual(terms.select(sizes, bRef), zero32));
         if (this.#collectionTypeArgWidth(op.classType, 0) == 32) {
+          let isAssumingView = this.#collections.readDepth > 0 || (this.#view != null && (this.#view.returnBlock >= 0 || this.#isRead));
+          let needsWitness = op.negated || !isAssumingView;
           cols.axioms.push(new CollectionAxiom(
             CollectionAxiomKind.SetEq,
-            aRef, bRef, 0 as Term, 0 as Term, 0 as Term, 0 as Term, 32, eqVar,
+            aRef, bRef, 0 as Term, 0 as Term, 0 as Term, 0 as Term, 32, eqVar, needsWitness,
           ));
         } else {
           after = this.#grant(after, terms.implies(terms.equal(aRef, bRef), eqVar));
@@ -8192,7 +8560,7 @@ final class Translator {
       }
     }
     if (let (true, number) = this.#fieldNumbers.get(field.key)) {
-      let type = body.resultType(inst);
+      let type = this.#resolvedTypeOf(inst);
       if (openTermWidth(type) == semanticTermWidth(field.type)) {
         let value = terms.select(this.#heap[number], object);
         if (isOpenReferenceType(type)) {
@@ -8643,7 +9011,7 @@ final class Translator {
     }
     if (let (true, number) = this.#fieldNumbers.get(field.key)) {
       if (field.isMutable) {
-        this.#heap[number] = if (openTermWidth(body.resultType(value)) == semanticTermWidth(field.type)) {
+        this.#heap[number] = if (openTermWidth(this.#resolvedTypeOf(value)) == semanticTermWidth(field.type)) {
           terms.store(this.#heap[number], object, this.#termOf(value))
         } else {
           this.#unknownArray(number, this.#block)
@@ -9141,7 +9509,7 @@ final class Translator {
    * reference of the term's width. Any other value keeps what it had.
    */
   #takeValue(value: i32, term: Term): void {
-    let width = openTermWidth(this.#body.resultType(value));
+    let width = openTermWidth(this.#resolvedTypeOf(value));
     if (width == 0 || width != this.#terms.width(term)) {
       return;
     }

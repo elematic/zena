@@ -789,7 +789,12 @@ function dependedOn(translation: Translation, check: ClauseCheck, level: i32, pr
     }
   }
   for (let question in check.questions) {
-    let isUsed = partsOutside(terms, question.fails, translation.callFacts, notSupposed);
+    let formula = if (question.hasAxioms) {
+      terms.and(question.fails, question.axioms)
+    } else {
+      question.fails
+    };
+    let isUsed = partsOutside(terms, formula, translation.callFacts, notSupposed);
     for (let call in translation.readable) {
       if (levelOf(call.path) > level || calls.contains(call)) {
         continue;
@@ -2010,8 +2015,19 @@ export final class Verifier {
         for (let t in extra) {
           assumptions.push(t);
         }
+        if (trap.question.hasAxioms && trap.question.requiresAxioms) {
+          assumptions.push(trap.question.axioms);
+          this.solverQueries += 1;
+          return asked.solver.check(assumptionsOf(assumptions), this.conflictBudget);
+        }
         this.solverQueries += 1;
-        return asked.solver.check(assumptionsOf(assumptions), this.conflictBudget);
+        var res = asked.solver.check(assumptionsOf(assumptions), this.conflictBudget);
+        if (res != Answer.Unsatisfiable && trap.question.hasAxioms) {
+          assumptions.push(trap.question.axioms);
+          this.solverQueries += 1;
+          res = asked.solver.check(assumptionsOf(assumptions), this.conflictBudget);
+        }
+        return res;
       };
       let none = new GrowableArray<Term>();
       var answer = checkWith(open);
@@ -2027,8 +2043,19 @@ export final class Verifier {
           for (let t in updated) {
             assumptions.push(t);
           }
-          this.solverQueries += 1;
-          answer = asked.solver.check(assumptionsOf(assumptions), this.conflictBudget);
+          if (trap.question.hasAxioms && trap.question.requiresAxioms) {
+            assumptions.push(trap.question.axioms);
+            this.solverQueries += 1;
+            answer = asked.solver.check(assumptionsOf(assumptions), this.conflictBudget);
+          } else {
+            this.solverQueries += 1;
+            answer = asked.solver.check(assumptionsOf(assumptions), this.conflictBudget);
+            if (answer != Answer.Unsatisfiable && trap.question.hasAxioms) {
+              assumptions.push(trap.question.axioms);
+              this.solverQueries += 1;
+              answer = asked.solver.check(assumptionsOf(assumptions), this.conflictBudget);
+            }
+          }
         }
       }
       let example = new GrowableArray<ExampleValue>();
@@ -2153,8 +2180,17 @@ export final class Verifier {
           for (let term in supposed) {
             terms.push(term);
           }
+          if (question.hasAxioms && question.requiresAxioms) {
+            terms.push(question.axioms);
+          }
           this.solverQueries += 1;
-          if (asked.solver.check(assumptionsOf(terms), this.conflictBudget) != Answer.Unsatisfiable) {
+          var ans = asked.solver.check(assumptionsOf(terms), this.conflictBudget);
+          if (ans != Answer.Unsatisfiable && question.hasAxioms && !question.requiresAxioms) {
+            terms.push(question.axioms);
+            this.solverQueries += 1;
+            ans = asked.solver.check(assumptionsOf(terms), this.conflictBudget);
+          }
+          if (ans != Answer.Unsatisfiable) {
             proved.failedLoopFacts[index] = true;
             isOut = true;
             break;
@@ -2318,8 +2354,16 @@ export final class Verifier {
       for (let term in open) {
         asked.push(term);
       }
+      if (question.hasAxioms && question.requiresAxioms) {
+        asked.push(question.axioms);
+      }
       this.solverQueries += 1;
-      let answer = solver.check(assumptionsOf(asked), this.conflictBudget);
+      var answer = solver.check(assumptionsOf(asked), this.conflictBudget);
+      if (answer != Answer.Unsatisfiable && question.hasAxioms && !question.requiresAxioms) {
+        asked.push(question.axioms);
+        this.solverQueries += 1;
+        answer = solver.check(assumptionsOf(asked), this.conflictBudget);
+      }
       if (answer == Answer.Satisfiable) {
         verdict = Verdict.NotProved;
         failed = question;
@@ -2496,6 +2540,9 @@ export final class Verifier {
     }
     asked.push(question.granted);
     asked.push(terms.not(question.fails));
+    if (question.hasAxioms) {
+      asked.push(question.axioms);
+    }
     return solver.check(assumptionsOf(asked), this.conflictBudget) == Answer.Unsatisfiable;
   }
 }

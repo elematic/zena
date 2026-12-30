@@ -465,9 +465,10 @@ function bindTypeParamsFromTypes(
   paramType: Type,
   argType: Type,
   out: HashMap<TypeParameterType, Type>,
+  callerSubst: HashMap<TypeParameterType, Type> | null = null,
 ): void {
   let pt = unwrapAllAliases(paramType);
-  let at = unwrapAllAliases(argType);
+  let at = unwrapAllAliases(substituteTypeParams(argType, callerSubst));
   if (pt is TypeParameterType) {
     if (!out.has(pt)) {
       out[pt] = at;
@@ -480,13 +481,22 @@ function bindTypeParamsFromTypes(
     var depth = 0;
     while (cur != null && depth < 16) {
       if (cur.canonical() === pCanon) {
+        let pArgs = pt.typeArguments;
         let tps = pCanon.typeParameters;
         let tas = cur.typeArguments;
-        if (tps != null && tas != null) {
-          let n = if (tps.length < tas.length) tps.length else tas.length;
-          for (var i = 0; i < n; i += 1) {
-            if (!out.has(tps[i])) {
-              out[tps[i]] = tas[i];
+        if (tas != null) {
+          if (pArgs != null) {
+            let n = if (pArgs.length < tas.length) pArgs.length else tas.length;
+            for (var i = 0; i < n; i += 1) {
+              bindTypeParamsFromTypes(pArgs[i], tas[i], out, callerSubst);
+            }
+          }
+          if (tps != null) {
+            let n = if (tps.length < tas.length) tps.length else tas.length;
+            for (var i = 0; i < n; i += 1) {
+              if (!out.has(tps[i])) {
+                out[tps[i]] = substituteTypeParams(tas[i], callerSubst);
+              }
             }
           }
         }
@@ -517,13 +527,22 @@ function bindTypeParamsFromTypes(
       qi += 1;
       let curCanon = curI.genericSource ?? curI;
       if (curCanon === pCanon) {
+        let pArgs = pt.typeArguments;
         let tps = pCanon.typeParameters;
         let tas = curI.typeArguments;
-        if (tps != null && tas != null) {
-          let n = if (tps.length < tas.length) tps.length else tas.length;
-          for (var i = 0; i < n; i += 1) {
-            if (!out.has(tps[i])) {
-              out[tps[i]] = tas[i];
+        if (tas != null) {
+          if (pArgs != null) {
+            let n = if (pArgs.length < tas.length) pArgs.length else tas.length;
+            for (var i = 0; i < n; i += 1) {
+              bindTypeParamsFromTypes(pArgs[i], tas[i], out, callerSubst);
+            }
+          }
+          if (tps != null) {
+            let n = if (tps.length < tas.length) tps.length else tas.length;
+            for (var i = 0; i < n; i += 1) {
+              if (!out.has(tps[i])) {
+                out[tps[i]] = substituteTypeParams(tas[i], callerSubst);
+              }
             }
           }
         }
@@ -534,7 +553,7 @@ function bindTypeParamsFromTypes(
       }
     }
   } else if (pt is ArrayType && at is ArrayType) {
-    bindTypeParamsFromTypes(pt.elementType, at.elementType, out);
+    bindTypeParamsFromTypes(pt.elementType, at.elementType, out, callerSubst);
   }
 }
 
@@ -543,6 +562,7 @@ export function collectCallTypeSubst(
   callerBody: OpenBody,
   args: GrowableArray<i32>,
   callerSubst: HashMap<TypeParameterType, Type> | null,
+  callInst: i32 = -1,
 ): HashMap<TypeParameterType, Type> | null {
   let params = calleeBody.blocks[0].params;
   if (params.length != args.length) {
@@ -555,7 +575,19 @@ export function collectCallTypeSubst(
     if (pOt is OpenSemantic && aOt is OpenSemantic) {
       let tmp = out ?? new HashMap<TypeParameterType, Type>();
       let before = tmp.size;
-      bindTypeParamsFromTypes(pOt.type, aOt.type, tmp);
+      bindTypeParamsFromTypes(pOt.type, aOt.type, tmp, callerSubst);
+      if (tmp.size > before) {
+        out = tmp;
+      }
+    }
+  }
+  if (callInst >= 0) {
+    let rCallee = calleeBody.returnType;
+    let rCaller = substituteOpenType(callerBody.resultType(callInst), callerSubst);
+    if (rCallee is OpenSemantic && rCaller is OpenSemantic) {
+      let tmp = out ?? new HashMap<TypeParameterType, Type>();
+      let before = tmp.size;
+      bindTypeParamsFromTypes(rCallee.type, rCaller.type, tmp, callerSubst);
       if (tmp.size > before) {
         out = tmp;
       }
@@ -685,12 +717,24 @@ export function openArrayKeyFromType(at: ArrayType): OpenArrayKey {
   return new OpenArrayKey(`${mutTag}:${elemKey}`, at.elementType, at.elementsMutable);
 }
 
-export function openArrayKeyOfValue(body: OpenBody, value: i32): OpenArrayKey | null {
+export function openArrayKeyOfValue(
+  body: OpenBody,
+  value: i32,
+  typeSubst: HashMap<TypeParameterType, Type> | null = null,
+): OpenArrayKey | null {
   var cur = value;
   var depth = 0;
   while (cur >= 0 && cur < body.instCount() && depth < 8) {
     let at = openArrayTypeOf(body, cur);
     if (at != null) {
+      if (typeSubst != null && typeSubst.size > 0) {
+        let elemType = substituteTypeParams(at.elementType, typeSubst);
+        if (elemType !== at.elementType) {
+          let elemKey = openArrayElemKey(elemType);
+          let mutTag = if (at.elementsMutable) 'mut' else 'imm';
+          return new OpenArrayKey(`${mutTag}:${elemKey}`, elemType, at.elementsMutable);
+        }
+      }
       return openArrayKeyFromType(at);
     }
     let op = body.op(cur);
@@ -1446,18 +1490,22 @@ export function openArrayAccessAt(body: OpenBody, inst: i32): inline (i32, i32, 
  * - `kind == 2`: fixed literal (`arg0 = extra start` of `[count, elem...]`)
  * - `kind == 3`: data (`arg0 = length`)
  */
-export function openArrayAllocAt(body: OpenBody, inst: i32): inline (i32, i32, i32, OpenArrayKey | null) {
+export function openArrayAllocAt(
+  body: OpenBody,
+  inst: i32,
+  typeSubst: HashMap<TypeParameterType, Type> | null = null,
+): inline (i32, i32, i32, OpenArrayKey | null) {
   let op = body.op(inst);
   if (op == IrOp.array_new) {
     let s = body.a[inst];
-    return (1, body.extra[s], body.extra[s + 1], openArrayKeyOfValue(body, inst));
+    return (1, body.extra[s], body.extra[s + 1], openArrayKeyOfValue(body, inst, typeSubst));
   }
   if (op == IrOp.array_new_fixed) {
-    return (2, body.a[inst], -1, openArrayKeyOfValue(body, inst));
+    return (2, body.a[inst], -1, openArrayKeyOfValue(body, inst, typeSubst));
   }
   if (op == IrOp.array_new_data) {
     let s = body.a[inst];
-    return (3, body.extra[s + 1], -1, openArrayKeyOfValue(body, inst));
+    return (3, body.extra[s + 1], -1, openArrayKeyOfValue(body, inst, typeSubst));
   }
   if (op == IrOp.call) {
     let ref = openRefAt(body, inst);
@@ -1465,25 +1513,14 @@ export function openArrayAllocAt(body: OpenBody, inst: i32): inline (i32, i32, i
     let argc = body.extra[s];
     if (ref is OpenRefIntrinsic) {
       if (ref.name == '__array_new' && argc >= 2) {
-        return (1, body.extra[s + 1], body.extra[s + 2], openArrayKeyOfValue(body, inst));
+        return (1, body.extra[s + 1], body.extra[s + 2], openArrayKeyOfValue(body, inst, typeSubst));
       }
       if ((ref.name == '__array_new_empty' || ref.name == '__byte_array_new') && argc >= 1) {
-        return (1, body.extra[s + 1], -1, openArrayKeyOfValue(body, inst));
+        return (1, body.extra[s + 1], -1, openArrayKeyOfValue(body, inst, typeSubst));
       }
-    } else if (ref is OpenRefNew && isBuiltinArrayClass(ref.classType) &&
-        (ref.ctorName == '' || ref.ctorName == '<constructor>') && argc >= 1) {
-      let initVal = if (argc >= 2) body.extra[s + 2] else -1;
-      return (1, body.extra[s + 1], initVal, openArrayKeyOfValue(body, inst));
     }
   }
   return (0, -1, -1, null);
-}
-
-export function isBuiltinArrayClass(ct: ClassType): boolean {
-  let canon = ct.canonical();
-  return isWellKnown(WellKnown.FixedArrayClass, canon.name, canon.sourcePath) ||
-    isWellKnown(WellKnown.ImmutableArrayClass, canon.name, canon.sourcePath) ||
-    (canon.name == 'ByteArray' && canon.sourcePath.startsWith('zena:'));
 }
 
 export function openArrayCopyDestAt(body: OpenBody, inst: i32): i32 {
@@ -1695,9 +1732,6 @@ export function resolveOpenCall(
       };
     }
     if (ref is OpenRefNew) {
-      if (isBuiltinArrayClass(ref.classType) && (ref.ctorName == '' || ref.ctorName == '<constructor>')) {
-        return new NotACall();
-      }
       let target = openProg.resolveNewRef(ref);
       return if (target != null) {
         new DirectCall(target, callArgList(body, inst))
