@@ -2664,7 +2664,18 @@ final class OpenFunctionLowerer {
     let mutCt = this.lexicalClassType;
     if (mutCt != null && this.closureNode == null && this.ctorPhase != 1 &&
         !mutCt.isExtension && (this.thisClassType != null || this.ctorDef != null)) {
-      let mutInvs = ownMutableInvariants(mutCt);
+      let rawMutInvs = ownMutableInvariants(mutCt);
+      let mutInvs = if (this.recordSources) {
+        rawMutInvs
+      } else {
+        let filtered = new GrowableArray<ClassInvariantInfo>();
+        for (let info in rawMutInvs) {
+          if (info.clause.mode != ContractMode.Spec) {
+            filtered.push(info);
+          }
+        }
+        filtered
+      };
       if (mutInvs.length > 0) {
         let cdOpt = this.ctorClassDecl ??
             (if (let (true, foundCd) = this.model.classDeclarations.get(mutCt.canonical().symbolId)) foundCd else null);
@@ -2695,6 +2706,9 @@ final class OpenFunctionLowerer {
     if (contracts != null) {
       if (this.ctorPhase != 2) {
         for (let clause in contracts) {
+          if (clause.mode == ContractMode.Spec && !this.recordSources) {
+            continue;
+          }
           if (clause.kind == ContractKind.Requires) {
             this.#lowerContractClause(clause);
           } else if (clause.kind == ContractKind.Ensures && this.ctorPhase != 1) {
@@ -2708,6 +2722,9 @@ final class OpenFunctionLowerer {
         }
       } else {
         for (let clause in contracts) {
+          if (clause.mode == ContractMode.Spec && !this.recordSources) {
+            continue;
+          }
           if (clause.kind == ContractKind.Ensures) {
             this.hasEnsures = true;
           }
@@ -3644,6 +3661,9 @@ final class OpenFunctionLowerer {
       this.ensuresResultVal = this.ensuresResultParam;
       for (let clause in contracts) {
         if (clause.kind == ContractKind.Ensures) {
+          if (clause.mode == ContractMode.Spec && !this.recordSources) {
+            continue;
+          }
           let resSym = this.model.resolveDeclaration(clause as Node);
           let sources = this.body.sources;
           if (resSym != null && this.ensuresResultParam >= 0 && sources != null) {
@@ -4002,6 +4022,9 @@ final class OpenFunctionLowerer {
       if (clause.kind != ContractKind.Ensures) {
         continue;
       }
+      if (clause.mode == ContractMode.Spec && !this.recordSources) {
+        continue;
+      }
       let olds = new GrowableArray<CallExpression>();
       walk(clause.condition as Node, (n) => {
         if (n is CallExpression && isOldCallee(n.callee) && n.args.length == 1) {
@@ -4042,6 +4065,9 @@ final class OpenFunctionLowerer {
     isHostCheck: boolean = false,
   ): void {
     if (!this.reachable) {
+      return;
+    }
+    if (clause.mode == ContractMode.Spec && !this.recordSources) {
       return;
     }
     let prevNode = this.b.sourceNode;

@@ -1799,7 +1799,11 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
       let it = ifaceModel.getNodeType(pair.value) as InterfaceType;
       let itParams = getInterfaceTypeParameters(it);
       for (let mPair in it.members) {
-        let resolvedType = substituteTypeParamsInCodegen(this.wasm, itParams, it.typeArguments, mPair.value.type);
+        let member = mPair.value;
+        if ((member is FieldInfo && member.isSpec) || (member is MethodInfo && member.isSpec)) {
+          continue;
+        }
+        let resolvedType = substituteTypeParamsInCodegen(this.wasm, itParams, it.typeArguments, member.type);
         this.typeLowerer.discoverType(resolvedType, ifaceModel);
         // Substitution leaves an overload list as declared, so each
         // overload's types are discovered separately.
@@ -3731,7 +3735,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
             this.#addSlotIfDemanded(it, vst, lineage, "set#" + key, false)) {
           changed = true;
         }
-      } else if (member is MethodInfo) {
+      } else if (member is MethodInfo && !member.isSpec) {
         // A generic method's slots are per specialization
         // (#syncGenericInterfaceSlots).
         if (!isGenericMethod(member) &&
