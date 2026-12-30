@@ -10,8 +10,7 @@
   a `Sendable` type, and the function may not read or assign a module
   variable that can change unless the variable is `local`. A `sendable`
   function is also a value of the ordinary function type; an ordinary
-  function value never becomes `sendable`. `zena:worker` still takes
-  `SendableFunction<F>`.
+  function value never becomes `sendable`.
 
 ## formatter
 

@@ -430,48 +430,53 @@ takes that one's `WasmFunction` (`#declaredImport`). Declarations that
 differ in any of those stay two imports; `buildComponentShape` reports
 them on the component targets.
 
-## A Function That Crosses Is Numbered Where It Is Written
+## A Function That Gets a `sendable` Type Gets a Maker and a Writer
 
-A closure or a function's name written as the argument for a
-`SendableFunction<F>` parameter of `zena:worker` is a site the checker
-recorded (`SemanticModel.getSendableFunction`), and lowering puts an
-`OpenRefSendableFunction` there (docs/design/concurrency.md, "How a
-closure crosses"). Three things have to exist for it, and nothing in
-the source names them:
+A closure or a function's name that gets a `sendable` function type is
+a site the checker recorded (`SemanticModel.getSendableFunction`), and
+lowering puts an `OpenRefSendableFunction` there, around the ordinary
+function value (docs/design/sendable-functions.md, "Representation").
+The value is a struct with a third field
+(`WasmModule.sendableClosureStruct`), which `discoverType` marks
+reached for every `sendable` function type.
 
-- **The standard library function the site calls**: `$sendableClosure<E, F>`
-  for a closure that captured values of type `E`, `$sendableFunction<F>`
-  otherwise. `noteSendableConverter` specializes it and stores it in
-  `WasmModule.sendableConverters` under `sendableConverterKey`, which
-  `ir/open-specialize.zena` looks it up by. It is called from the
-  body's Open ZIR summary (`summary.sendableFunctions`), and for a name
-  from `discoverIdentifierReferenceAsValue`.
-- **A number for the function.** A name is numbered as a function id
-  is. A closure is numbered where `analysis.zena` registers its
-  function ("3. Record reached closures"), which calls
-  `noteSendableClosure`: a closure that captured nothing is numbered
-  itself, with the type `F`.
-- **The maker of a closure that captured values**: a `WasmFunction`
-  with no AST node (`sendableMakerFor` is the closure), which takes the
-  captured values and gives the closure. `noteSendableClosure` makes it
-  and numbers it with the type `(captured: E) => F`.
+`noteSendableFunction` is called with the function a value of the site
+runs: a closure's function where `analysis.zena` registers it ("3.
+Record reached closures"), and the function-value wrapper of a
+top-level function from `#noteSendableName`, which the walk of a
+body's Open ZIR summary (`summary.sendableFunctions`) and
+`discoverIdentifierReferenceAsValue` call. It makes three things that
+nothing in the source names:
+
+- **The standard library function the writer calls**:
+  `$writeSendableClosure<E, F>` for a closure that captured values of
+  type `E`, `$writeSendableFunction<F>` otherwise (`#sendableConverter`,
+  which specializes it). A program that does not load the library has
+  neither, and the function then gets no maker and no writer: the
+  third field of its values is null.
+- **The maker**: a `WasmFunction` with no AST node (`sendableMakerFor`
+  is the function), which takes the captured values, or nothing, and
+  gives the value of the `sendable` type. It is numbered as a function
+  id is, with the type `(captured: E) => F` or `() => F`.
   `FunctionLowerer.lowerSendableMaker` in `ir/lowering.zena` writes its
   body.
+- **The writer** (`sendableWriterFor` is the function), which the third
+  field refers to. It reads the captured values from the context and
+  calls the library function with the maker's number
+  (`lowerSendableWriter`).
 
-None of the three exists for a closure or a name that gets a
-`sendable` function type (`SendableFunctionSite.isFunctionValue`,
-`OpenRefSendableFunction.isFunctionValue`;
-docs/design/sendable-functions.md). Such a value is held as any
-function value is: the reference takes the closure and gives it back,
-and it is there for the reach check to find
-(`ir/open-worker-reach.zena`). Reachability and specialization skip
-such a site wherever they read one.
+`ir/open-specialize.zena` finds the writer on the function
+(`WasmFunction.sendableWriter`): for a closure through
+`closureFunctionOf`, for a name through `functionValueWrapperOf`,
+which computes the wrapper's key as the `OpenRefFuncValue` branch does.
+`#noteSendableName` computes the same key, and throws when no wrapper
+is registered under it.
 
 A closure is compiled as an `F`, which can differ from the closure's
 own type in the result (`sendableFunctionAccepts` in the checker).
-`noteSendableClosure` throws when the closure's function does not have
-the signature that a value of type `F` is called with, since the
-other instance calls what it rebuilds as an `F`.
+`noteSendableFunction` throws when the function does not have the
+signature that a value of type `F` is called with, since the other
+instance calls what it rebuilds as an `F`.
 
 ## A Message's Encoders Are Reached From Calls
 

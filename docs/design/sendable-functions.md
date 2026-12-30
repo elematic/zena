@@ -2,9 +2,9 @@
 
 ## Status
 
-Proposal. Steps 1 to 3 of its
-[implementation order](#implementation-order) are built, and of step 4
-everything but the representation. A module variable and a
+Proposal. Steps 1 to 4 of its
+[implementation order](#implementation-order) are built. A module
+variable and a
 `static` field can be declared `local`
 ([Module state](#module-state)), and the standard library declares all
 of its module state `local`. The compiler reports a use of ordinary
@@ -12,21 +12,16 @@ module state in code that a worker can run ([Reach](#reach)).
 [What is built](#what-is-built) lists where that check does less than
 this document describes.
 
-The compiler type-checks the `sendable` function type
+The `sendable` function type is built
 ([The `sendable` function type](#the-sendable-function-type)): the
 syntax, the four ways to get a value, the checks of what a closure
-captures, and the two subtype rules. The check of module state runs on
-every function that gets the type. When the program runs, a value of
-the type is an ordinary function value, without the description that
-[Representation](#representation) gives it, so nothing can send one
-yet.
-
-A program therefore still sends a function the way it did before this
-document: a function crosses to a worker when it is written as the
-argument for a parameter of the library type `SendableFunction<F>`
-([concurrency.md](./concurrency.md#closures-that-cross)). The check of
-module state runs at those arguments too, so the first example below
-is an error today.
+captures, the two subtype rules, and the
+[representation](#representation). The check of module state runs on
+every function that gets the type, so the first example below is an
+error today. `run` and `map` of a `WorkerPool` take a function of a
+`sendable` type, and the library type `SendableFunction<F>`, which
+they took before, is removed. The error for a closure that changes an
+object it captured (step 5) is not built.
 
 Five things in this document are decided.
 [Decision 4 of concurrency.md](./concurrency.md#decisions) records two
@@ -95,8 +90,9 @@ already rejects it. This document proposes three things:
    ```
 
    A value of this type can be kept in a variable or a field, returned
-   from a function, and called like any function. The library type
-   `SendableFunction<F>` goes away.
+   from a function, and called like any function. It replaces the
+   library type `SendableFunction<F>`, which `run` took before and
+   which could be neither kept nor called.
 
 `sendable` is written only in a function type and before an arrow
 function. The check of the first rule follows calls into function
@@ -194,9 +190,8 @@ point.
 
 A value of an ordinary function type never becomes `sendable`. In
 `let f = () => hashFile(path); pool.run(f)`, the type of `f` is
-`() => Hash`, which does not say what `f` captured. That is an error
-today too. Today the author has to move the closure into the call. With
-this design the author can also write `sendable` before the arrow.
+`() => Hash`, which does not say what `f` captured. The author moves
+the closure into the call, or writes `sendable` before the arrow.
 
 Starting a worker does not change. The function that starts one keeps
 taking a `FunctionId<F>` for the entry function, and the place where a
@@ -210,17 +205,16 @@ called, and it can be passed to any function that takes a
 `() => Hash`. A call runs it in the calling instance, as for any
 function value.
 
-When the type is first built, only `zena:worker` sends a value of it.
-`run` and `map` write the function to a message, and the other
-instance reads it back as a function
-([Representation](#representation)). `serve`, which is planned
-([concurrency.md](./concurrency.md#stage-5-worker-apis)), will do the
-same. A `sendable` function is not Sendable then, so a channel cannot
-carry one and a closure that crosses cannot capture one.
+Only `zena:worker` sends a value of the type today. `run` and `map`
+write the function to a message, and the other instance reads it back
+as a function ([Representation](#representation)). `serve`, which is
+planned ([concurrency.md](./concurrency.md#stage-5-worker-apis)), will
+do the same. A `sendable` function is not Sendable, so a channel
+cannot carry one and a closure that crosses cannot capture one.
 [Decision 5](#decisions) is whether that changes later.
 
 A value of one `sendable` type cannot be used as a value of another
-`sendable` type at first: a `sendable () => Dog` is not a
+`sendable` type: a `sendable () => Dog` is not a
 `sendable () => Animal`. The message holds a function id. The
 receiving instance looks the function up by the id and checks that it
 has the type the receiving code names, and that check passes only for
@@ -290,8 +284,8 @@ The type checker has the type as the sections above describe it
 the syntax, the four ways to get a value, and both subtype rules. The
 checks of what a closure captures, and the check of module state
 ([Reach](#reach)), run wherever a function gets the type. The check of
-what a function writes is not built. Three choices were made while
-building, and one case is missing:
+what a function writes is not built. Four choices were made while
+building:
 
 - **`sendable` is not a reserved word.** The parser reads it as a
   modifier only before a function type and before an arrow function.
@@ -317,14 +311,22 @@ building, and one case is missing:
   second. A closure that captures a `var` is then an error at the
   first: the call does not go back to the second.
 - **A program cannot test for the type.** `value is sendable () => i32`
-  and the same with `as` are errors. When the program runs, a value of
-  the type is an ordinary function value, so the test would answer yes
-  for every function of the signature. The case that is missing is a
-  test in a generic function, `value is T`, where `T` stands for a
-  `sendable` type. The compiler does not report it, and it answers yes
-  for every function of the signature.
-  [Representation](#representation) makes a `sendable` value a struct
-  of its own, which such a test can tell from an ordinary function.
+  and the same with `as` are errors, and so is a pattern that names the
+  type. A function value records that it has a `sendable` type and how
+  it is called, and not which `sendable` type it has
+  ([Representation](#representation)). So the test would answer yes
+  for a function that was made as a `sendable () => NonNegative`,
+  since a `NonNegative` is held as an `i32`, and one `sendable` type
+  is not used as another. A test in a generic function, `value is T`,
+  cannot be an error where it is written, because `T` stands for a
+  `sendable` type only in some of the function's uses. With
+  `sendable () => i32` for `T` it answers yes for that function, and
+  no for a function of the type `() => i32`. A cast to such a `T`
+  gives the function the type `sendable () => i32`, and a pool still
+  runs it
+  ([sendable_recast_test.zena](../../packages/stdlib/tests/worker/sendable_recast_test.zena)).
+  So the test written with the type could be allowed with the same
+  answers. It stays an error because nothing has needed it.
 
 ## Module state
 
@@ -566,8 +568,8 @@ The check collects the reach by the four rules above. It differs from
 what this document describes in three places:
 
 - A crossing point is a place where a function gets a `sendable`
-  type, an argument for a `SendableFunction<F>` parameter, or an
-  argument for a `FunctionId<F>` parameter. The check looks for
+  type, or an argument for a `FunctionId<F>` parameter. The check
+  looks for
   crossing points in the functions of the program's own libraries and
   in every function that those functions call, directly or through
   other calls. It does not look in a function of a package that
@@ -614,38 +616,56 @@ and the walk reads those lists.
 
 ## Representation
 
-This section is a sketch, and none of it is measured.
+This section describes what is built. What it costs in code size and
+in time is not measured.
 
 A function value is a closure: a struct with a function reference and
 a context that holds the captured values
-([closure-dispatch.md](./closure-dispatch.md)). A `sendable` function
-value can be a subtype of that struct with a third field. The third
-field refers to a description that the compiler makes once for each
-crossing point. The description has two parts:
+([closure-dispatch.md](./closure-dispatch.md)). A value of a
+`sendable` type is a struct with a third field, and its struct type is
+a subtype of the closure's. The third field is a reference to the
+function's **writer**, a function that the compiler makes for each
+closure and each top-level function that gets a `sendable` type. The
+writer takes the context and a message, and writes three things to the
+message ([concurrency.md](./concurrency.md#closures-that-cross)):
 
-- the function id of the closure's maker. The maker is the function
-  that builds the closure again in the other instance from the
-  captured values. The compiler makes one for each closure that
-  crosses today
-  ([concurrency.md](./concurrency.md#closures-that-cross));
-- a function that writes the captured values from the context to a
-  message.
+1. the function id of a function of `zena:worker` that reads the rest
+   in the other instance;
+2. the function id of the closure's **maker**, the function that
+   builds the closure again in the other instance from the captured
+   values;
+3. the captured values, which it reads from the context.
 
 A call reads the function reference and the context, as for any
 closure. Code that holds the value as an ordinary function type does
 not know about the third field. `zena:worker` writes a `sendable`
-function to a message through the third field, and reads one from a
-message as a `sendable F`, with two operations that the compiler
-provides only to it.
+function to a message by calling the writer, and reads one from a
+message as a `sendable F`, with two functions that only it can call
+(`writeSendableFunction` and `readSendableFunction` in
+[sendable-function.zena](../../packages/stdlib/zena/worker/sendable-function.zena)).
 
 A top-level function passed by name becomes a closure with an empty
-context. Its description holds the function's own id in place of a
-maker's, and writes no values.
+context. It has a maker too, which takes no values, and its writer
+writes none.
 
-Today a `SendableFunction<F>` holds a tuple of the captured values
-beside the closure's context. With this representation the values are
-stored once. They are still copied when the function is written to a
-message, and not when the closure is created.
+The captured values are stored once, in the context. They are copied
+when the function is written to a message, and not when the closure
+is created.
+
+Three things differ from the sketch this section had before the type
+was built:
+
+- The third field is the writer itself. The sketch had a description
+  object there, with the maker's id and the writer in it. The writer
+  knows the maker's id, so the object would hold nothing more.
+- A top-level function has a maker. The sketch sent the function's own
+  id. With a maker, the instance that receives a function gets a value
+  of the `sendable` type in the same way for a name and a closure.
+- The makers and writers exist only in a program that has
+  `zena:worker` in it, because the writer calls a function of that
+  library. In a program without it, a function can still get a
+  `sendable` type, and the third field of its value is null. Nothing
+  in such a program can send the function.
 
 ## `readonly` function types
 
@@ -787,13 +807,14 @@ keywords, and `sendable` follows them.
 
 ### A generic type
 
-`SendableFunction<F>` could stay as the surface, with the check of
-module state added at its conversions. It is a type, so a signature
-can already say that a parameter takes a function that can be sent.
-What it lacks is the subtype relation: a `SendableFunction<F>` cannot
-be called, and it cannot be passed where an `F` is expected. A value
-of it can only be made by writing a closure or a function's name as an
-argument.
+The library type `SendableFunction<F>`, which `run` and `map` took
+before the `sendable` type was built, could have stayed as the
+surface, with the check of module state added where a function became
+one. It was a type, so a signature could say that a parameter takes a
+function that can be sent. What it lacked is the subtype relation: a
+`SendableFunction<F>` could not be called, and it could not be passed
+where an `F` is expected. A value of it could only be made by writing
+a closure or a function's name as an argument.
 
 ### Every closure sendable when it can be
 
@@ -817,7 +838,7 @@ it is part of decision 4 of concurrency.md.
 | --- | --------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 1   | What code that runs in a worker may do with module state        | **It may not read or assign ordinary module state, in the body of a function that crosses or in anything that body calls.** / Only the body is checked: one helper function defeats it. / Module variables are allowed: lost writes compile.                                                                                                 |
 | 2   | How the check treats a call whose target the body does not name | **By reach: every function value and object in a worker was made by code in the reach or came in a message.** No modifier on declarations or interface members. / A declared promise, `sendable` on interface members and on the types of function parameters: errors at the class that breaks it, and a modifier on most interface members. |
-| 3   | How a program writes the type of a function that can be sent    | **A modifier of a function type, `sendable (item: A) => R`,** a subtype of the ordinary type, with `sendable` before an arrow for a value that has no annotation. / The library type `SendableFunction<F>`, as built. / Only the generic type `Isolated<Worker, F>` of isolated-functions.md, with no modifier.                              |
+| 3   | How a program writes the type of a function that can be sent    | **A modifier of a function type, `sendable (item: A) => R`,** a subtype of the ordinary type, with `sendable` before an arrow for a value that has no annotation. / The library type `SendableFunction<F>` that `run` took before. / Only the generic type `Isolated<Worker, F>` of isolated-functions.md, with no modifier.                 |
 | 4   | The word for module state that each instance has its own of     | **`local`**, after "thread-local": `local var`, `local let`, `static local var`. It can be misread as a variable inside a function. / `worker var`: the first instance has one too, and it is not called a worker. / A decorator, `@local`.                                                                                                  |
 | 5   | Whether a `sendable` function is a Sendable value               | **Yes, in a later step.** A channel could then carry one, a record could hold one, and a closure that crosses could capture one. / No: a function crosses only through `zena:worker`'s own functions, as today.                                                                                                                              |
 | 6   | A write through a parameter of a function that crosses          | **Allowed.** A parameter is a new name for a value the function was handed, and a top-level function that writes to its parameter can be passed by name. / An error, as a write through a captured value is: the write is lost in the same way.                                                                                              |
@@ -832,18 +853,19 @@ it is part of decision 4 of concurrency.md.
    word ([bootstrapping.md](./bootstrapping.md)). This step is built.
 2. Write `local` on the module state of the standard library. This
    step is built.
-3. The check of the reach, at the places that are crossing points
-   today: an argument for a `SendableFunction<F>` parameter and an
-   argument for a `FunctionId<F>` parameter. The error has the chain
+3. The check of the reach, at the places that were crossing points
+   before step 4: an argument for a parameter of the library type
+   `SendableFunction<F>` and an argument for a `FunctionId<F>`
+   parameter. The error has the chain
    of calls. This step gives the overview's program its error, and it
    does not depend on the steps after it. This step is built
    ([What is built](#what-is-built)).
 4. The `sendable` function type: the syntax, the type and its two
    subtype rules, the four ways to get a value, and the
    representation. `run` and `map` take it, and `SendableFunction<F>`
-   is removed. All of it is built but the representation and the
-   change to `run` and `map`
-   ([What is built of the type](#what-is-built-of-the-type)).
+   is removed. This step is built
+   ([What is built of the type](#what-is-built-of-the-type),
+   [Representation](#representation)).
 5. The error for a write through a captured value.
 6. A `sendable` function as a Sendable value, if decision 5 is yes.
 

@@ -980,17 +980,32 @@ export final class WasmFunction implements Hashable {
   var isClosureWrapper: boolean = false;
   var closureWrapperTarget: WasmFunction | null = null;
   /**
-   * On the function of a closure with captures that is handed to
-   * another instance (`SemanticModel.getSendableFunction`): its maker,
-   * a function with a number that makes the closure from its captured
-   * values. The maker has the closure's function in
-   * `sendableMakerFor`, and takes the values as one value: the one
-   * captured variable's, or a tuple of several in the order of the
-   * closure's context struct. Registered by reachability
-   * (`noteSendableClosure`), lowered by `synthesizeSendableMaker`.
+   * On the function of a closure, or the value wrapper of a top-level
+   * function, that gets a `sendable` function type
+   * (`SemanticModel.getSendableFunction`), when the program has the
+   * standard library that sends one: its maker and its writer, which
+   * have this function in `sendableMakerFor` and `sendableWriterFor`.
+   *
+   * The maker has a number, and makes the function value again from
+   * the captured values. It takes them as one value: the one captured
+   * variable's, or a tuple of several in the order of the closure's
+   * context struct, and nothing for a function that captured nothing.
+   *
+   * The writer takes the context of a value of the function and a
+   * message writer, and writes the value to the message: it calls the
+   * standard library function `sendableWriterCalls` with the maker's
+   * number and the captured values. A value of a `sendable` function
+   * type has a reference to its writer in its third field
+   * (`WasmModule.sendableClosureStruct`).
+   *
+   * Registered by reachability (`noteSendableFunction`), lowered by
+   * `lowerSendableMaker` and `lowerSendableWriter`.
    */
   var sendableMaker: WasmFunction | null = null;
   var sendableMakerFor: WasmFunction | null = null;
+  var sendableWriter: WasmFunction | null = null;
+  var sendableWriterFor: WasmFunction | null = null;
+  var sendableWriterCalls: WasmFunction | null = null;
   /**
    * A field decorator's `context.get`/`context.set` function: the
    * closure-ABI wrapper around the decorated field's accessor on one
@@ -1493,6 +1508,30 @@ export let messageLibrary = 'worker';
  * worker message it was last written to (`WasmModule.classesHoldMessageNumbers`).
  */
 export let messageNumberField = "<message>";
+
+/**
+ * The field of the struct a `sendable` function value is held as that
+ * refers to the function's writer (`WasmModule.sendableClosureStruct`).
+ */
+export let sendableWriteField = 'write';
+
+/**
+ * The closure struct that a function value held as `held` is called
+ * through: `held` itself, or for a value of a `sendable` function type
+ * the closure struct that its struct extends. Null when `held` is
+ * neither.
+ */
+export function closureStructHeldAs(held: WasmStruct | null): WasmStruct | null {
+  if (held == null || held.fields.length == 2) {
+    return held;
+  }
+  let closure = held.superStruct;
+  if (closure != null && held.fields.length == 3 &&
+      held.fieldIndexByName(sendableWriteField) == 2) {
+    return closure;
+  }
+  return null;
+}
 
 /** What a function made for a worker message does (`WasmFunction.messageRole`). */
 export enum MessageRole {
@@ -2631,13 +2670,20 @@ export final class WasmModule {
   messageOpenClasses = new Map<String, GrowableArray<ClassType>>();
   messageOpenClassPairs = new HashSet<String>();
   /**
-   * The specializations of the standard library's `$sendableClosure`
-   * and `$sendableFunction`, which make the `SendableFunction<F>` of a
-   * function handed to another instance, by `sendableConverterKey`.
-   * Reachability adds one for each such function it reaches, and
-   * lowering calls it where the function is written.
+   * The specializations of the standard library's
+   * `$writeSendableClosure` and `$writeSendableFunction`, which write a
+   * function of a `sendable` type to a message, by
+   * `sendableConverterKey`. Reachability adds one for each type of
+   * function and of captured values it reaches, and the writers of the
+   * functions of that type call it (`WasmFunction.sendableWriter`).
    */
   sendableConverters = new Map<String, WasmFunction>();
+  /**
+   * The struct that a value of a `sendable` function type is held as,
+   * by the closure struct of the same signature
+   * (`sendableClosureStruct`).
+   */
+  sendableClosureStructs = new Map<WasmStruct, WasmStruct>.ordered();
 
   // -1 until asked, then 0 or 1.
   var #holdsMessageNumbers = -1;
@@ -3379,6 +3425,47 @@ export final class WasmModule {
     this.typeRecGroupSizes.push(1);
     this.closureSubtypes[func] = subtype;
     return subtype;
+  }
+
+  /**
+   * The signature of the writer of a function that has a `sendable`
+   * type (`WasmFunction.sendableWriter`): the context of a value of the
+   * function, and the message writer, which is an `anyref` here so that
+   * the signature is there in a program without the standard library's
+   * message writer.
+   */
+  sendableWriterSignature(): WasmSignature {
+    return this.getSignature(
+        growable<ValType>([new ValTypeStructRef(), new ValTypeAnyRef()]),
+        new GrowableArray<ValType>());
+  }
+
+  /**
+   * The struct that a value of a `sendable` function type is held as,
+   * for the closure struct `closure` of the type's signature: a subtype
+   * of it with a third field, `write`, the function's writer
+   * (`WasmFunction.sendableWriter`). The field is null in a program
+   * that cannot send a function. A call reads the first two fields, as
+   * it does for any closure.
+   */
+  sendableClosureStruct(closure: WasmStruct): WasmStruct {
+    if (let (true, existing) = this.sendableClosureStructs.get(closure)) {
+      return existing;
+    }
+    if (this.isLayoutLocked) {
+      throw new Error('Sendable closure struct allocated after layout');
+    }
+    let fields = new Array<WasmField>(closure.fields.length + 1);
+    for (let field in closure.fields) {
+      fields.push(field);
+    }
+    fields.push(new WasmField(sendableWriteField,
+        new ValTypeRefNull(this.sendableWriterSignature()), false));
+    let held = new WasmStruct(null, fields);
+    held.superStruct = closure;
+    this.types.push(held);
+    this.sendableClosureStructs[closure] = held;
+    return held;
   }
 
   getRecordDispatch(model: SemanticModel, fields: GrowableArray<WasmField>, optionalNames: GrowableArray<String>): RecordDispatchInfo {

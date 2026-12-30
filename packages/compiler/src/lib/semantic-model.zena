@@ -575,35 +575,21 @@ export final class ReadOnlyObligation(
 )
 
 /**
- * A function that gets a type with which it can be sent to another
- * instance, where it is written (checker/sendable-function.zena): a
- * closure or the name of a top-level function, where a `sendable`
- * function type is expected or as the argument for a
- * `SendableFunction<F>` parameter of `zena:worker`, and a closure with
- * `sendable` before it.
+ * A function that gets a `sendable` function type where it is written
+ * (checker/sendable-function.zena): a closure or the name of a
+ * top-level function where such a type is expected, and a closure
+ * with `sendable` before it.
  */
 export final class SendableFunctionSite(
-  /** The function's type without `sendable`, `F`. */
+  /** The `sendable` type the function gets. */
   functionType: FunctionType,
   /**
    * The type the captured values cross as: the type of the one captured
    * variable, a tuple of the types of several in the order of the
    * closure's captures, or null when nothing is captured.
    */
-  environment: Type | null,
-  /** The type the function gets: `sendable F`, or a `SendableFunction<F>`. */
-  converted: Type
-) {
-  /**
-   * Whether the function gets a `sendable` function type. It is then a
-   * function value like any other where it is written. For a
-   * `SendableFunction<F>` it is not: lowering puts a call of the
-   * standard library there.
-   */
-  isFunctionValue: boolean {
-    get { return this.converted is FunctionType; }
-  }
-}
+  environment: Type | null
+)
 
 export final class SemanticModel {
   var typeIdGenerator: IdGenerator<TypeId> | null = null;
@@ -1058,13 +1044,12 @@ export final class SemanticModel {
 
   /**
    * Each closure and each name of a top-level function that gets a
-   * type with which it can be sent, where it is written
-   * (checker/sendable-function.zena). For a `SendableFunction<F>`,
-   * reachability registers the function that builds it again in
-   * another instance, and lowering puts a call of the standard
-   * library's `$sendableClosure` or `$sendableFunction` where the
-   * function is written. For a `sendable` function type, lowering marks
-   * the function value (`OpenRefSendableFunction`).
+   * `sendable` function type where it is written
+   * (checker/sendable-function.zena). Reachability registers the
+   * function's maker and writer
+   * (`ReachabilityVisitor.noteSendableFunction`), and lowering makes
+   * the value with a reference to the writer
+   * (`OpenRefSendableFunction`).
    *
    * An entry is null when a later check of the node took the site back:
    * an argument is checked against each overload, and the last check is

@@ -6,10 +6,10 @@ import {
 import { DiagnosticCode } from '../diagnostics.zena';
 import { SendableFunctionSite } from '../semantic-model.zena';
 import {
-  ClassType, FunctionType, TupleType as TupleT, Type, UnionType as UnionT, isOwnershipWrapper,
+  FunctionType, TupleType as TupleT, Type, UnionType as UnionT, isOwnershipWrapper,
   typeToString, typesEqual, unwrapAliases
 } from '../types.zena';
-import { WellKnown, isWellKnown } from '../well-known.zena';
+import { WellKnown } from '../well-known.zena';
 import { CheckerContext } from './context.zena';
 import { namedFunctionType } from './function-id.zena';
 import { sendableObstacle } from './sendable.zena';
@@ -17,106 +17,40 @@ import { isAssignableTo } from './relations.zena';
 import { subtractNullFromType, widenVarType } from './unions.zena';
 
 /**
- * The `F` of a `SendableFunction<F>` of `zena:worker`, or null when
- * `type` is not one. An arrow function written where the type is
- * expected is checked against `F`, and type-argument inference reads a
- * function argument against it.
- */
-export function sendableFunctionTypeArgument(type: Type): Type | null {
-  if (!(type is ClassType) ||
-      !isWellKnown(WellKnown.SendableFunctionClass, type.name, type.sourcePath)) {
-    return null;
-  }
-  let args = type.typeArguments;
-  if (args == null || args.length != 1) { return null; }
-  return args[0];
-}
-
-/**
- * The rule for a function written as the argument for a parameter of
- * type `SendableFunction<F>`: `pool.run(() => hashFile(path))`
- * (docs/design/concurrency.md, "Closures that cross"). A closure
- * written there, or the name of a top-level function, stands for a
- * `SendableFunction<F>` that holds what another instance of the
- * program needs to build the function again. Any other function is an
- * error, because the compiler has to see what the function captured.
- * Only an argument is converted.
+ * The rule for an argument of a call or a `new` whose parameter has a
+ * `sendable` function type: `pool.run(() => hashFile(path))`
+ * (docs/design/sendable-functions.md, "Where a value of the type comes
+ * from"). A closure written there, or the name of a top-level function,
+ * gets the parameter's type (`sendableFunctionAs`). A call runs this
+ * with the parameter of the signature it selected.
  *
  * `type` is the type checking gave `argument`, and `parameter` the type
  * of the parameter it is passed for. Returns the type to check against
- * the parameter: `parameter` when the rule applied, also when it
- * reported an error, so that the mismatch is not reported twice, and
- * `type` otherwise.
+ * the parameter: the `sendable` type when the rule applied, `parameter`
+ * when it reported an error, so that the mismatch is not reported
+ * twice, and `type` otherwise.
  */
 export function sendableFunctionArgument(ctx: CheckerContext, argument: Expression, type: Type,
     parameter: Type): Type {
-  let wanted = sendableFunctionTypeArgument(parameter);
-  if (wanted == null) {
-    // The same kind of rule for a parameter of a `sendable` function type.
-    let wantedSendable = sendableTypeExpected(parameter);
-    if (wantedSendable == null) { return type; }
-    let converted = sendableFunctionAs(ctx, argument, type, wantedSendable);
-    if (converted !== type) {
-      ctx.setNodeType(argument, converted);
-    }
-    return converted;
+  let wanted = sendableTypeExpected(parameter);
+  if (wanted == null) { return type; }
+  let converted = sendableFunctionAs(ctx, argument, type, wanted);
+  if (converted !== type) {
+    ctx.setNodeType(argument, converted);
   }
-  let checked = unwrapAliases(type);
-  if (!(checked is FunctionType)) { return type; }
-  let wantedFunction = unwrapAliases(wanted);
-  // A generic function crosses as the specialization that `F` names.
-  let functionType = if (argument is Identifier) {
-    namedFunctionType(ctx, argument, checked, wantedFunction)
-  } else {
-    checked
-  };
-  if (functionType == null) {
-    ctx.errorOnceAt(
-        `This is a generic function, and each of its specializations crosses as a function of its own. A parameter of type '${typeToString(parameter)}' does not say which one is meant.`,
-        DiagnosticCode.TypeMismatch, argument.loc);
-    return parameter;
-  }
-  // A named function is found in the other instance by its own type.
-  let crosses = if (argument is FunctionExpression) {
-    sendableFunctionAccepts(ctx, functionType, wantedFunction)
-  } else {
-    typesEqual(functionType, wantedFunction)
-  };
-  if (!crosses || !(wantedFunction is FunctionType)) {
-    ctx.errorOnceAt(
-        `This function has the type '${typeToString(functionType)}', and a parameter of type '${typeToString(parameter)}' takes a function of the type '${typeToString(wantedFunction)}'. The two have to be the same type.`,
-        DiagnosticCode.TypeMismatch, argument.loc);
-    return parameter;
-  }
-  let environment = if (argument is FunctionExpression) {
-    closureEnvironment(ctx, argument)
-  } else if (argument is Identifier) {
-    namedEnvironment(ctx, argument, functionType,
-        `A parameter of type '${typeToString(parameter)}' takes a closure written as the argument`,
-        true)
-  } else {
-    ctx.errorOnceAt(
-        `A parameter of type '${typeToString(parameter)}' takes a closure written as the argument, or the name of a top-level function. The compiler cannot tell what the function of this expression captured.`,
-        DiagnosticCode.TypeMismatch, argument.loc);
-    new Rejected() as Environment
-  };
-  if (environment is Rejected) { return parameter; }
-  let captured = if (environment is Captured) environment.type else null;
-  ctx.model.setSendableFunction(argument,
-      new SendableFunctionSite(wantedFunction, captured, parameter));
-  return parameter;
+  return converted;
 }
 
 /**
- * Whether a closure of the type `type` crosses as a function of the
- * type `wanted`. The two are the same type, or differ only in that the
- * closure returns a refinement or a literal type of what `wanted`
- * returns, as `() => values.length` does for a `() => i32`: such a
- * value is held as its base type is, so the closure is one of the type
- * `wanted` as it stands. The return type is widened as an unannotated
- * `var`'s is (`widenVarType`).
+ * Whether a closure of the type `type` can get the type `wanted` with
+ * `sendable` before it. The two are the same type, or differ only in
+ * that the closure returns a refinement or a literal type of what
+ * `wanted` returns, as `() => values.length` does for a `() => i32`:
+ * such a value is held as its base type is, so the closure is one of
+ * the type `wanted` as it stands. The return type is widened as an
+ * unannotated `var`'s is (`widenVarType`).
  */
-export function sendableFunctionAccepts(ctx: CheckerContext, type: FunctionType,
+function sendableFunctionAccepts(ctx: CheckerContext, type: FunctionType,
     wanted: Type): boolean {
   let wantedFunction = unwrapAliases(wanted);
   if (typesEqual(type, wantedFunction)) { return true; }
@@ -124,7 +58,7 @@ export function sendableFunctionAccepts(ctx: CheckerContext, type: FunctionType,
   return typesEqual(widened, wantedFunction);
 }
 
-/** What `sendableFunctionArgument` found a function to capture. */
+/** What a function that gets a `sendable` type captures. */
 sealed class Environment {
   /** Nothing. */
   case Nothing
@@ -211,14 +145,11 @@ function closureEnvironment(ctx: CheckerContext, closure: FunctionExpression): E
 /**
  * Checks that `name`, a function of the type `type`, is the name of a
  * top-level function, which captures nothing. `what` starts the message
- * for a name that is not: "A parameter of type 'X' takes a closure
- * written as the argument". With `asId` the function is recorded on the
- * name as one that an id is taken of
- * (`SemanticModel.setFunctionIdReference`): the id is then what the
- * name stands for.
+ * for a name that is not: "A value of the type 'X' is a closure
+ * written where the type is expected".
  */
 function namedEnvironment(ctx: CheckerContext, name: Identifier, type: FunctionType,
-    what: String, asId: boolean): Environment {
+    what: String): Environment {
   let target = ctx.model.resolve(name)?.resolveTarget();
   if (target != null && target.declaration is DeclareFunction) {
     ctx.errorOnceAt(
@@ -242,9 +173,6 @@ function namedEnvironment(ctx: CheckerContext, name: Identifier, type: FunctionT
   // Reachability and lowering read a generic function's specialization
   // from the name.
   ctx.setNodeType(name, type);
-  if (asId) {
-    ctx.model.setFunctionIdReference(name, type);
-  }
   return new Nothing();
 }
 
@@ -344,7 +272,7 @@ export function sendableFunctionValue(ctx: CheckerContext, expression: Expressio
   let converted = own.withSendable(true);
   if (!(environment is Rejected)) {
     ctx.model.setSendableFunction(expression,
-        new SendableFunctionSite(own, capturedTypeOf(environment), converted));
+        new SendableFunctionSite(converted, capturedTypeOf(environment)));
   }
   return converted;
 }
@@ -375,7 +303,7 @@ function sendableFunctionAs(ctx: CheckerContext, expression: Expression, type: T
     if (environment is Rejected) { return wanted; }
     let converted = checked.withReturnType(ordinary.returnType).withSendable(true);
     ctx.model.setSendableFunction(expression,
-        new SendableFunctionSite(ordinary, capturedTypeOf(environment), converted));
+        new SendableFunctionSite(converted, capturedTypeOf(environment)));
     return converted;
   }
   if (!(expression is Identifier)) { return type; }
@@ -388,8 +316,7 @@ function sendableFunctionAs(ctx: CheckerContext, expression: Expression, type: T
     return wanted;
   }
   let environment = namedEnvironment(ctx, expression, named,
-      `A value of the type '${typeToString(wanted)}' is a closure written where the type is expected, a closure with 'sendable' before it`,
-      false);
+      `A value of the type '${typeToString(wanted)}' is a closure written where the type is expected, a closure with 'sendable' before it`);
   if (environment is Rejected) { return wanted; }
   // The other instance finds a named function by its own type.
   if (!typesEqual(named, ordinary)) {
@@ -399,16 +326,18 @@ function sendableFunctionAs(ctx: CheckerContext, expression: Expression, type: T
     return wanted;
   }
   let converted = named.withSendable(true);
-  ctx.model.setSendableFunction(expression, new SendableFunctionSite(named, null, converted));
+  ctx.model.setSendableFunction(expression, new SendableFunctionSite(converted, null));
   return converted;
 }
 
 /**
  * Reports `value is sendable () => i32`, the same with `as`, and such
  * a type in a pattern, where the value's type does not already say so.
- * A `sendable` function value is held as an ordinary one is, so a test
- * when the program runs would answer yes for every function of the
- * signature.
+ * A value holds whether it is `sendable` and how it is called, and not
+ * its type: a test would answer yes for a `sendable` function of
+ * another type that is called the same way, and one `sendable` type is
+ * never used as another (docs/design/sendable-functions.md, "How a
+ * value of the type is used").
  */
 export function rejectSendableFunctionTest(ctx: CheckerContext, operand: Type, target: Type,
     loc: SourceLocation | null): void {
@@ -426,7 +355,7 @@ export function rejectSendableFunctionTest(ctx: CheckerContext, operand: Type, t
     return;
   }
   ctx.error(
-      `Cannot test for the type '${typeToString(sendable)}' when the program runs: a function value does not say whether it can be sent. A function gets a 'sendable' type where it is written.`,
+      `Cannot test for the type '${typeToString(sendable)}' when the program runs: a function value does not say which 'sendable' type it has. A function gets a 'sendable' type where it is written.`,
       DiagnosticCode.TypeMismatch, loc);
 }
 

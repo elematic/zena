@@ -481,6 +481,15 @@ use a library variable that can change, unless the variable is `local`. A
 value of an ordinary function type never becomes `sendable`, and a
 `sendable () => Dog` is not a `sendable () => Animal`.
 
+`pool.run` and `pool.map` of `zena:worker` take a `sendable` function and
+run it in a worker:
+
+```zena
+let task = hashTask('notes.txt');
+let hash = await pool.run(task);
+let hashes = await pool.map(['a.txt', 'b.txt'], hashFile);
+```
+
 ### Generic Functions
 
 Generic functions work with multiple types while preserving type safety. Type

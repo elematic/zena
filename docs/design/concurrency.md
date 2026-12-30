@@ -2800,9 +2800,9 @@ let page = await pool.run(() => fetchPage(url)); // fetchPage is async
   started with it, so the host ends a worker that has not stopped that
   long after the pool was dropped (stage 3).
 - `run(function)` takes a function of no parameters: a closure written
-  as the argument, or the name of a top-level function. Where `run` is
-  called, the compiler converts the function to a `SendableFunction`,
-  which `run` can write to a message
+  as the argument, or the name of a top-level function. The parameter
+  has a `sendable` function type, so the function gets that type where
+  `run` is called, and `run` can write it to a message
   ([Closures that cross](#closures-that-cross)). The type of the result
   has to be Sendable, and so has the type of each variable the closure
   captured. The worker gets copies of the captured values. `run`
@@ -2918,56 +2918,53 @@ The checker finds what a closure captured with
 and the rules are in
 [sendable-function.zena](../../packages/compiler/src/lib/checker/sendable-function.zena).
 
-In stage 1 the compiler converts a function's name to a `FunctionId<F>`
-where the name is written as the argument for a parameter of that type.
-A closure is converted the same way, for a parameter of a second type
-of `zena:worker`: `SendableFunction<F>`, where `F` is the
-function's type. A value of it holds what `run` needs to send the
-function. `run` and `map` take the function as a parameter of this
-type, and so will stage 5's `serve`. A closure written as the argument
-for such a parameter is checked against the rules above and converted
-there.
+`run` and `map` take the function as a parameter of a `sendable`
+function type, such as `sendable () => R`, and so will stage 5's
+`serve`. [sendable-functions.md](./sendable-functions.md#the-sendable-function-type)
+describes the type. A closure written where such a type is expected is
+checked against the rules above and gets the type there. So does a
+closure with `sendable` before it, which can be kept in a variable
+before it is passed to `run`.
 
-A function passed for such a parameter has to be a closure written as
-the argument, or the name of a top-level function. A top-level function
+A function gets a `sendable` type only where it is written: as a
+closure, or as the name of a top-level function. A top-level function
 captures nothing, so `pool.map(paths, hashFile)` sends no captured
-values. A closure that was first stored in a variable
-is an ordinary closure value, whose captures the compiler can no longer
-see, so `let f = () => …; pool.run(f)` is an error. A value that is
-already a `SendableFunction<F>` can be passed on, as an id can in stage
-1, so a function with such a parameter can hand its argument to `run`.
+values. A closure that was first stored in a variable of an ordinary
+function type is an ordinary closure value, whose captures the compiler
+can no longer see, so `let f = () => …; pool.run(f)` is an error. A
+value that already has a `sendable` type can be passed on, stored and
+called, so a function with such a parameter can hand its argument to
+`run`.
 
-The function's type has to fit the parameter's `F`, and what fits
-differs for a name and a closure:
+The function has to fit the `sendable` type that is expected, and what
+fits differs for a name and a closure. Below, `F` is that type without
+`sendable`:
 
 - A name has to have the type `F` exactly. The instance that receives
   the function looks it up by its id and its type
   ([How a function reference reaches the worker](#how-a-function-reference-reaches-the-worker)).
   The name of a generic function stands for one of the function's
-  specializations, the one whose type is `F`: for a parameter of type
-  `SendableFunction<(value: i32) => i32>`, the name of a
-  `same<T>(value: T): T` stands for `same<i32>`. That needs an `F` that
-  the parameter's type writes out. `map` is generic, so its `F` has
+  specializations, the one whose type is `F`: where a
+  `sendable (value: i32) => i32` is expected, the name of a
+  `same<T>(value: T): T` stands for `same<i32>`. That needs an `F`
+  that the expected type writes out. `map` is generic, so its `F` has
   type parameters in it, and a generic function's name is an error
   there (the list at the end of this section).
 - A closure's parameters take their types from `F`, as they do wherever
   a function type is expected. Its result can be of the result type of
   `F` or of a refinement of that type: `() => text.utf8.length` is
-  accepted for a `SendableFunction<() => i32>`, though a length has the
-  type `NonNegative`. The closure is then compiled as a `() => i32`,
-  the way `var n = text.utf8.length` makes `n` an `i32`.
+  accepted for a `sendable () => i32`, though a length has the type
+  `NonNegative`. The closure is then compiled as a `() => i32`, the
+  way `var n = text.utf8.length` makes `n` an `i32`.
 
-A `SendableFunction<F>` is not a Sendable type, and neither is an
-ordinary closure. `encode` writes neither, a channel carries neither,
-and a closure that crosses can capture neither. A closure reaches
-another instance in one way: it is passed for a `SendableFunction<F>`
-parameter, and the code that has the parameter writes it to a message
-with the method described below, as `run` and `map` do.
-
-[sendable-functions.md](./sendable-functions.md) proposes to replace
-`SendableFunction<F>` with a modifier of a function type,
-`sendable () => R`. A value of that type could be kept in a variable
-and called, which a `SendableFunction<F>` cannot.
+A function of a `sendable` type is not a Sendable value, and an
+ordinary closure never is one. `encode` writes neither, a channel
+carries neither, and a closure that crosses can capture neither. A
+function reaches another instance in one way: `run` or `map` writes it
+to a message, with the operation described below, which only
+`zena:worker` can call.
+[Decision 5 of sendable-functions.md](./sendable-functions.md#decisions)
+is whether a `sendable` function becomes a Sendable value.
 
 Two more questions about what a function that crosses may do are
 decided ([decision 4](#decisions)). The second rule is built and the
@@ -3018,22 +3015,25 @@ function make(captured: (String, i32)): () => i32 {
 A closure that captured one variable has a maker that takes the value
 itself, without a tuple.
 
-In place of the closure, the compiled code passes `run` a
-`SendableFunction<() => i32>`. It gets one by calling a generic
-function of `zena:worker` with the function id of `make` and the tuple
-`(path, limit)`. That function is compiled for the type of the tuple
-and the type of the closure, so it can also store the id of the
-function that will read the tuple, `rebuildClosure` below. A program
-cannot name a maker, so it cannot ask for a maker's id with
-`functionId`. The compiler gives the maker a number as it gives one to
-a top-level function whose id a program asks for.
+The compiler makes a second function for the closure, its **writer**,
+which writes to a message what another instance needs to build the
+closure again. A value of a
+`sendable` type holds a reference to its writer, beside the function
+and the captured values that every closure holds
+([sendable-functions.md](./sendable-functions.md#representation)). A
+program cannot name a maker or a writer, so it cannot ask for a maker's
+id with `functionId`. The compiler gives the maker a number as it gives
+one to a top-level function whose id a program asks for.
 
-Code that has a `SendableFunction<F>`, such as `run`, writes it to a
-message with its method `writeTo(message)`. The other instance reads it
-with `readSendableFunction<F>(message)`, which gives an `F` to call.
-Both are in
-[sendable-function.zena](../../packages/stdlib/zena/worker/sendable-function.zena).
-`writeTo` writes two function ids and then the captured values:
+`run` writes the function to the call's message with
+`writeSendableFunction<F>(message, target)`, where `F` is the
+`sendable` type. The worker reads it with
+`readSendableFunction<F>(message)`, which gives an `F` to call. Both
+are in
+[sendable-function.zena](../../packages/stdlib/zena/worker/sendable-function.zena),
+and `zena:worker` does not export them. `writeSendableFunction` calls
+the writer that the value holds. The writer writes two function ids and
+then the captured values:
 
 - The first id names a generic function of `zena:worker`,
   `rebuildClosure<E, F>`, where `E` is the type of the captured values,
@@ -3049,17 +3049,23 @@ A pool's runner is found the same way
 ([What is built of stage 4](#what-is-built-of-stage-4), "How a call
 crosses").
 
-A function that captured nothing needs no maker. That is a top-level
-function passed by name, and also a closure that uses no variable from
-around it. The second id is then the id of the function itself, and the
-first id names `rebuildFunction<F>`, which reads nothing more and gives
-the function that has the second id. The compiler gives such a closure
-a number too.
+A function that captured nothing has a maker that takes nothing. That
+is a top-level function passed by name, and also a closure that uses no
+variable from around it. Its writer writes two ids and no values. The
+first id names `rebuildFunction<F>` in place of `rebuildClosure<E, F>`.
+`rebuildFunction<F>` decodes nothing: it turns the second id into the
+maker and calls it.
 
-`writeTo` copies the captured values when it is called. The pool calls
-it when it writes a call's message, which is when a worker is free. So
-a captured object is copied then, and not when `run` is called: a
-change made to the object between the two moments reaches the worker.
+A program that has no `zena:worker` in it can still give a function a
+`sendable` type. Nothing in such a program can send the function, so
+the compiler makes no maker and no writer for it, and the value holds
+no writer.
+
+The writer copies the captured values when it is called. The pool
+calls it when it writes a call's message, which is when a worker is
+free. So a captured object is copied then, and not when `run` is
+called: a change made to the object between the two moments reaches the
+worker.
 
 `map` takes a function of one parameter, such as
 `(path) => countLinesOver(path, limit)`. Each item is a call of its
@@ -3079,11 +3085,10 @@ awaits has the type `() => Future<R>`, and `run` takes it as it takes
 an `async` top-level function.
 
 The tests are
-[sendable_function_test.zena](../../packages/stdlib/tests/worker/sendable_function_test.zena),
-which writes functions to a message and reads them back in the same
-instance, and
+[sendable_function_test.zena](../../packages/stdlib/tests/worker/sendable_function_test.zena)
+and
 [pool_test.zena](../../packages/stdlib/tests/worker/pool_test.zena),
-which sends them to workers.
+which send functions to workers.
 
 These cases are not built yet, and each is reported as an error where
 the function is written:
@@ -3096,16 +3101,17 @@ the function is written:
   class. The compiler would have to make one maker for each
   specialization of the function around it. That is more work, with
   the same design.
-- A captured `Own<T>`. A `SendableFunction` keeps the captured values
-  until it is written, and a call keeps the `SendableFunction` in the
-  pool's queue until a worker is free. Neither can hold an owned value
-  as it is written today, for the reason an item of `map` cannot
+- A captured `Own<T>`. A closure keeps the captured values until it is
+  written to a message, and a call keeps the closure in the pool's
+  queue until a worker is free. The queue cannot hold an owned value as
+  it is written today, for the reason an item of `map` cannot
   ([What is built of stage 4](#what-is-built-of-stage-4)).
 - The name of a generic function passed to a function that is generic
   too, as in `pool.map(numbers, same)` for a `same<T>(value: T): T`.
   `map` gets its own type arguments from its arguments, and the
   compiler does not choose a specialization of `same` while it works
-  them out. The author writes `(number) => same(number)`.
+  them out. The author writes `(number) => same(number)`, or writes
+  the type arguments of `map`: `pool.map<i32, i32>(numbers, same)`.
 
 One error is reported late and without a place in the source. An array
 literal is an `ImmutableArray`. A message can hold the elements of one,

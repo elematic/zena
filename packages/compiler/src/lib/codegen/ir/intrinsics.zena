@@ -20,11 +20,12 @@ import { functionIdWrapperKey, parseI32WithHex } from '../codegen-utils.zena';
 import { getClosureStruct } from '../type-mapping.zena';
 import { arrayElementType, isSignedNarrowIntType, isVoidOrNeverType, FunctionType, representsRestricted, typesEqual, unwrapAliases } from '../../types.zena';
 import {
-  WasmFunction, WasmArray, WasmTag, isValSubtype, asWasmArray,
+  WasmFunction, WasmArray, WasmTag, isValSubtype, asWasmArray, asWasmStruct,
+  sendableWriteField,
 } from '../wasm-module.zena';
 import { ValTypeI64, ValTypeF32, ValTypeF64 } from '../wasm.zena';
 import { IrRefFunc } from './ir.zena';
-import { IrOp, IrRefTag, IrRefType, isWideMulOp } from './ir.zena';
+import { IrOp, IrRefField, IrRefTag, IrRefType, isWideMulOp } from './ir.zena';
 import { LoweringContext } from './lowering-context.zena';
 import { lowerEqIntrinsic, lowerHashIntrinsic } from './equality.zena';
 import { lowerMessageDecodeIntrinsic, lowerMessageEncodeIntrinsic } from './message-codec.zena';
@@ -381,6 +382,32 @@ function lowerFunctionOfId(cx: LoweringContext, call: CallExpression, exact: boo
   cx.b.unreachable();
   cx.b.switchTo(join);
   return result;
+}
+
+/**
+ * `writeSendableFunction<F>(message, target)` of `zena:worker`: calls
+ * the writer that `target` holds beside its function and its context
+ * (`WasmModule.sendableClosureStruct`), with the context and
+ * `message`. Only a value of a `sendable` function type holds a
+ * writer, so the compile fails for any other `F`.
+ */
+function lowerSendableFunctionWrite(cx: LoweringContext, call: CallExpression): i32 {
+  if (call.args.length != 2) {
+    return cx.failValue('writeSendableFunction arguments');
+  }
+  let message = cx.requirePrelowered(call.args[0]);
+  let target = cx.requirePrelowered(call.args[1]);
+  let held = asWasmStruct(cx.valueTypeOf(target));
+  let index = if (held != null) held.fieldIndexByName(sendableWriteField) else -1;
+  if (held == null || index < 0) {
+    return cx.failValue('writeSendableFunction of a value whose type is not a sendable function type');
+  }
+  let write = cx.b.emit(IrOp.struct_get, held.fields[index].type, target,
+      cx.b.addRef(new IrRefField(held, sendableWriteField)));
+  let context = cx.b.emit(IrOp.struct_get, held.fields[1].type, target,
+      cx.b.addRef(new IrRefField(held, 'ctx')));
+  cx.b.callRef(write, growable<i32>([context, message]), null);
+  return -1;
 }
 
 /**
@@ -976,6 +1003,7 @@ export function lowerIntrinsic(cx: LoweringContext, name: String, call: CallExpr
     case 'function_held_as': lowerFunctionOfId(cx, call, false)
     case 'message.encode': lowerMessageEncodeIntrinsic(cx, call)
     case 'message.decode': lowerMessageDecodeIntrinsic(cx, call)
+    case 'sendable_function_write': lowerSendableFunctionWrite(cx, call)
     case 'release_owned': lowerReleaseOwned(cx, call)
     case 'share_reference': lowerShareReference(cx, call)
     case _: {

@@ -107,11 +107,12 @@ type check before it. A build pays less than that: the bodies are
 lowered into the libraries' `OpenZirCache`, where reachability and code
 generation find them.
 
-`tests/language/semantics/workers/` has the programs. They need
-`// @compileTarget: zena-component`, because `SendableFunction` is in
-the worker library of the component targets only.
-`tests/language/semantics/sendable-functions/module_state.zena` is the
-program for `sendable` function types, which need no library.
+`tests/language/semantics/workers/` has the programs. They have
+`// @compileTarget: zena-component`, which the ones that import
+`zena:worker` need: the library is for the component targets only.
+`tests/language/semantics/sendable-functions/module_state.zena` is a
+program without the directive, since a `sendable` function type needs
+no library.
 
 ## A Rule Only a Build Asks
 

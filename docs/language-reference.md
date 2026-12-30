@@ -1529,13 +1529,12 @@ The rule covers a function that is sent to a worker and everything the
 function leads to: the functions it calls, the closures it creates,
 the methods of the classes that a worker can have an object of, and
 the initializers of the variables it reads. The rule is checked in
-three places: where a closure or a function's name gets a `sendable`
+two places: where a closure or a function's name gets a `sendable`
 function type ([Sendable Function Types](#sendable-function-types)),
-where one is written as the argument for a `SendableFunction<F>`
-parameter of `zena:worker`, such as the one of `pool.run`, and where a
-function's name is written for a `FunctionId<F>` parameter, such as the
-one of `spawn`. The error is reported there and names the calls that
-lead to the variable (`docs/design/sendable-functions.md`).
+such as the argument of `pool.run`, and where a function's name is
+written for a `FunctionId<F>` parameter, such as the one of `spawn`.
+The error is reported there and names the calls that lead to the
+variable (`docs/design/sendable-functions.md`).
 
 `local` goes after `export` and `static`, before `let` or `var`. It is
 an error on a variable inside a function and on a field that is not
@@ -2062,13 +2061,14 @@ Two things are looser:
   `sendable (value: i32) => i32` is expected, stands for `same<i32>`.
 
 A program cannot test for a `sendable` type with `is`, or cast a function
-to one with `as`: a function value does not record whether it can be sent.
+to one with `as`: a function value records whether it can be sent, and
+not which `sendable` type it has.
 
-The functions of `zena:worker` that send a function do not take a
-`sendable` function yet. `pool.run` and `pool.map` take a
-`SendableFunction<F>`, which has the same rules for the closure or name
-written as its argument, and which cannot be called or stored as a
-function.
+`pool.run` and `pool.map` of `zena:worker` take a `sendable` function
+and send it to a worker, with copies of the values it captured. Nothing
+else sends one yet: a `sendable` function is not a `Sendable` value, so
+a channel cannot carry one and a closure that crosses cannot capture
+one.
 
 `sendable` is a contextual keyword: it is a word of the language only
 before a function type and before an arrow function, and a name anywhere
