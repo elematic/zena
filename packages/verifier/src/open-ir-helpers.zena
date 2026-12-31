@@ -27,6 +27,7 @@ import {
   OpenBody,
   OpenCell,
   OpenClosureEnv,
+  OpenInlineSlots,
   OpenIter,
   OpenRef,
   OpenRefArrayMethod,
@@ -129,11 +130,14 @@ import {
   EnumType,
   FieldInfo,
   FunctionType,
+  HoleType,
   I16Type,
   I32Type,
   I64Type,
   I8Type,
+  InlineTupleType,
   InterfaceType,
+  NeverType,
   NullType,
   NumLiteralType,
   RecordType,
@@ -148,6 +152,7 @@ import {
   U64Type,
   U8Type,
   UnionType,
+  VoidType,
   ownershipHandleInner,
   soleNonNullMember,
   unwrapAliases,
@@ -555,7 +560,98 @@ function bindTypeParamsFromTypes(
     }
   } else if (pt is ArrayType && at is ArrayType) {
     bindTypeParamsFromTypes(pt.elementType, at.elementType, out, callerSubst);
+  } else if (pt is InlineTupleType && at is InlineTupleType) {
+    let n = if (pt.elementTypes.length < at.elementTypes.length) {
+      pt.elementTypes.length
+    } else {
+      at.elementTypes.length
+    };
+    for (var i = 0; i < n; i += 1) {
+      bindTypeParamsFromTypes(pt.elementTypes[i], at.elementTypes[i], out, callerSubst);
+    }
+  } else if (pt is UnionType && at is UnionType && pt.types.length == at.types.length) {
+    for (var i = 0; i < pt.types.length; i += 1) {
+      bindTypeParamsFromTypes(pt.types[i], at.types[i], out, callerSubst);
+    }
   }
+}
+
+/**
+ * Returns the per-lane SMT bit-vector widths of an inline tuple or union of
+ * inline tuples (`inline (true, V) | inline (false, _)`), with 0 for wildcard
+ * (`_`) or unsupported lanes, or `null` if `ot` is not an inline tuple / union.
+ */
+export function openInlineTupleLaneWidths(
+  ot: OpenType | null,
+  subst: HashMap<TypeParameterType, Type> | null = null,
+): GrowableArray<i32> | null {
+  let raw: Type | null = if (ot is OpenInlineSlots) {
+    unwrapAllAliases(ot.inlineType)
+  } else {
+    openSemanticTypeOf(ot)
+  };
+  if (raw == null) {
+    return null;
+  }
+  let u = unwrapAllAliases(substituteTypeParams(raw, subst));
+  if (u is InlineTupleType) {
+    if (u.elementTypes.length == 0) {
+      return null;
+    }
+    let out = new GrowableArray<i32>(u.elementTypes.length);
+    for (let et in u.elementTypes) {
+      let resolved = unwrapAllAliases(substituteTypeParams(et, subst));
+      if (resolved is HoleType || resolved is NeverType || resolved is VoidType) {
+        out.push(0);
+      } else {
+        out.push(semanticTermWidth(resolved));
+      }
+    }
+    return out;
+  }
+  if (u is UnionType && u.types.length > 0) {
+    var maxLen = 0;
+    for (let m in u.types) {
+      let mu = unwrapAllAliases(substituteTypeParams(m, subst));
+      if (!(mu is InlineTupleType)) {
+        return null;
+      }
+      if (mu.elementTypes.length > maxLen) {
+        maxLen = mu.elementTypes.length;
+      }
+    }
+    if (maxLen == 0) {
+      return null;
+    }
+    let out = new GrowableArray<i32>(maxLen);
+    for (var lane = 0; lane < maxLen; lane += 1) {
+      var laneW = 0;
+      for (let m in u.types) {
+        let mu = unwrapAllAliases(substituteTypeParams(m, subst)) as InlineTupleType;
+        if (lane >= mu.elementTypes.length) {
+          continue;
+        }
+        let et = unwrapAllAliases(substituteTypeParams(mu.elementTypes[lane], subst));
+        if (et is HoleType || et is NeverType || et is VoidType) {
+          continue;
+        }
+        let w = semanticTermWidth(et);
+        if (w == 0) {
+          laneW = -1;
+          break;
+        }
+        if (laneW == 0) {
+          laneW = w;
+        } else if (laneW != w) {
+          laneW = -1;
+          break;
+        }
+      }
+      out.push(if (laneW > 0) laneW else 0);
+    }
+    return out;
+  }
+  return null;
 }
 
 export function collectCallTypeSubst(
@@ -573,10 +669,12 @@ export function collectCallTypeSubst(
   for (var i = 0; i < args.length; i += 1) {
     let pOt = calleeBody.resultType(params[i]);
     let aOt = substituteOpenType(callerBody.resultType(args[i]), callerSubst);
-    if (pOt is OpenSemantic && aOt is OpenSemantic) {
+    let pT: Type | null = if (pOt is OpenSemantic) pOt.type else if (pOt is OpenInlineSlots) pOt.inlineType else null;
+    let aT: Type | null = if (aOt is OpenSemantic) aOt.type else if (aOt is OpenInlineSlots) aOt.inlineType else null;
+    if (pT != null && aT != null) {
       let tmp = out ?? new HashMap<TypeParameterType, Type>();
       let before = tmp.size;
-      bindTypeParamsFromTypes(pOt.type, aOt.type, tmp, callerSubst);
+      bindTypeParamsFromTypes(pT, aT, tmp, callerSubst);
       if (tmp.size > before) {
         out = tmp;
       }
@@ -585,10 +683,12 @@ export function collectCallTypeSubst(
   if (callInst >= 0) {
     let rCallee = calleeBody.returnType;
     let rCaller = substituteOpenType(callerBody.resultType(callInst), callerSubst);
-    if (rCallee is OpenSemantic && rCaller is OpenSemantic) {
+    let rcT: Type | null = if (rCallee is OpenSemantic) rCallee.type else if (rCallee is OpenInlineSlots) rCallee.inlineType else null;
+    let rrT: Type | null = if (rCaller is OpenSemantic) rCaller.type else if (rCaller is OpenInlineSlots) rCaller.inlineType else null;
+    if (rcT != null && rrT != null) {
       let tmp = out ?? new HashMap<TypeParameterType, Type>();
       let before = tmp.size;
-      bindTypeParamsFromTypes(rCallee.type, rCaller.type, tmp, callerSubst);
+      bindTypeParamsFromTypes(rcT, rrT, tmp, callerSubst);
       if (tmp.size > before) {
         out = tmp;
       }

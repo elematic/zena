@@ -60,6 +60,7 @@ import {
   OpenRefIfacePack,
   OpenRefIfaceRepack,
   OpenRefIfaceUnwrap,
+  OpenRefInlineConvert,
   OpenRefInlineGet,
   OpenRefInlineTupleNew,
   OpenRefInterfaceMethod,
@@ -117,6 +118,7 @@ import {
   openGlobalSlotAt,
   openGlobalSlotFromKey,
   openIfaceGetterFieldAt,
+  openInlineTupleLaneWidths,
   openIntegerWidth,
   openInterfaceSpecFieldAt,
   openRefAt,
@@ -944,6 +946,7 @@ final class CalleeView {
   recordQuantifier: ((rec: QuantifierRecord) => void) | null;
   noteQuantifierIndex: ((term: Term) => void) | null;
   collections: CollectionState | null;
+  boundMulti: HashMap<i32, ReturnedValues> | null;
 
   new(
     this.terms,
@@ -969,6 +972,7 @@ final class CalleeView {
     this.recordQuantifier = null,
     this.noteQuantifierIndex = null,
     this.collections = null,
+    this.boundMulti = null,
   );
 }
 
@@ -2684,6 +2688,33 @@ final class Translator {
       let type = this.#resolvedTypeOf(parameter);
       let width = openTermWidth(type);
       if (!(width is Width)) {
+        if (view != null && view.boundMulti != null) {
+          if (let (true, rv) = view.boundMulti.get(parameter)) {
+            this.#returnedAt[parameter] = rv;
+            continue;
+          }
+        }
+        if (block == 0 || this.#isLoopHeader[block] || this.#isGiven(block)) {
+          let laneWidths = openInlineTupleLaneWidths(type);
+          if (laneWidths != null) {
+            let rv = new ReturnedValues();
+            for (var lane = 0; lane < laneWidths.length; lane += 1) {
+              let lw = laneWidths[lane];
+              if (lw is Width) {
+                rv.terms.push(this.#unknown(`%${parameter}.${lane}`, Sort.bitVector(lw), block));
+                rv.isKnown.push(true);
+              } else {
+                rv.terms.push(0 as Term);
+                rv.isKnown.push(false);
+              }
+            }
+            this.#returnedAt[parameter] = rv;
+          }
+          continue;
+        }
+        if (conditions.length > 0) {
+          this.#mergeInlineBlockParam(block, parameter, index, conditions, starts);
+        }
         continue;
       }
       // An integer and a reference are kept apart: only an integer is a
@@ -2740,6 +2771,86 @@ final class Translator {
   #isGiven(block: i32): boolean {
     let view = this.#view;
     return view != null && view.returnBlock == block;
+  }
+
+  /** Returns the lane terms of an inline tuple / union SSA value, if tracked. */
+  #inlineTupleValuesOf(value: i32): ReturnedValues | null {
+    if (let (true, elems) = this.#inlineTuples.get(value)) {
+      let rv = new ReturnedValues();
+      for (let elem in elems) {
+        let ew = openTermWidth(this.#resolvedTypeOf(elem));
+        if (ew is Width) {
+          rv.terms.push(this.#termOf(elem));
+          rv.isKnown.push(true);
+        } else {
+          rv.terms.push(0 as Term);
+          rv.isKnown.push(false);
+        }
+      }
+      return rv;
+    }
+    if (let (true, ret) = this.#returnedAt.get(value)) {
+      return ret;
+    }
+    return null;
+  }
+
+  /** Merges incoming inline-tuple / inline-tuple-union arguments into `#returnedAt[parameter]`. */
+  #mergeInlineBlockParam(
+    block: i32,
+    parameter: i32,
+    paramIndex: i32,
+    conditions: GrowableArray<Term>,
+    starts: GrowableArray<i32>,
+  ): void {
+    let body = this.#body;
+    let terms = this.#terms;
+    var maxLanes = 0;
+    let edgeRvs = new GrowableArray<ReturnedValues | null>(conditions.length);
+    for (var edge = 0; edge < conditions.length; edge += 1) {
+      let arg = body.extra[starts[edge] + paramIndex];
+      let rv = this.#inlineTupleValuesOf(arg);
+      edgeRvs.push(rv);
+      if (rv != null && rv.terms.length > maxLanes) {
+        maxLanes = rv.terms.length;
+      }
+    }
+    if (maxLanes == 0) {
+      return;
+    }
+    let merged = new ReturnedValues();
+    for (var lane = 0; lane < maxLanes; lane += 1) {
+      var laneW = 0;
+      for (let rv in edgeRvs) {
+        if (rv != null && lane < rv.terms.length && rv.isKnown[lane]) {
+          let w = terms.width(rv.terms[lane]);
+          if (laneW == 0) {
+            laneW = w;
+          } else if (laneW != w) {
+            laneW = -1;
+            break;
+          }
+        }
+      }
+      if (!(laneW is Width)) {
+        merged.terms.push(0 as Term);
+        merged.isKnown.push(false);
+        continue;
+      }
+      var acc = 0 as Term;
+      for (var edge = 0; edge < edgeRvs.length; edge += 1) {
+        let rv = edgeRvs[edge];
+        let edgeTerm = if (rv != null && lane < rv.terms.length && rv.isKnown[lane]) {
+          rv.terms[lane]
+        } else {
+          this.#unknown(`%${parameter}.${lane}_e${edge}`, Sort.bitVector(laneW), block)
+        };
+        acc = if (edge == 0) edgeTerm else terms.ifThenElse(conditions[edge], edgeTerm, acc);
+      }
+      merged.terms.push(acc);
+      merged.isKnown.push(true);
+    }
+    this.#returnedAt[parameter] = merged;
   }
 
   /**
@@ -6339,6 +6450,7 @@ final class Translator {
     }
     let typeSubst = collectCallTypeSubst(calleeBody, body, arguments, this.#view?.typeSubst ?? null, inst);
     let bound = new HashMap<i32, Term>();
+    var boundMulti: HashMap<i32, ReturnedValues> | null = null;
     let written = new HashMap<String, String>();
     let calleeHasReceiver = (callee.kind == OpenFunctionKind.ClauseOnly && !callee.isStatic) ||
       (callee.classType != null && !callee.isStatic && callee.kind != OpenFunctionKind.Constructor);
@@ -6351,6 +6463,13 @@ final class Translator {
         let ours = this.#nameOf(argument);
         if (theirs != null && ours != null) {
           written[theirs] = ours;
+        }
+      } else if (width == 0) {
+        let rv = this.#inlineTupleValuesOf(argument);
+        if (rv != null) {
+          let bm = boundMulti ?? new HashMap<i32, ReturnedValues>();
+          bm[parameters[index]] = rv;
+          boundMulti = bm;
         }
       }
     }
@@ -6426,6 +6545,34 @@ final class Translator {
         if (made >= 0 && !bound.has(made)) {
           bound[made] = this.#termOf(result);
         }
+      } else if (handed.length == 1 && width == 0) {
+        let callerLanes = openInlineTupleLaneWidths(this.#resolvedTypeOf(result));
+        let calleeLanes = openInlineTupleLaneWidths(calleeBody.resultType(handed[0]), typeSubst);
+        if (callerLanes != null && calleeLanes != null && callerLanes.length == calleeLanes.length) {
+          var rv: ReturnedValues | null = if (let (true, existing) = this.#returnedAt.get(result)) {
+            existing
+          } else {
+            null
+          };
+          if (rv == null) {
+            let madeRv = new ReturnedValues();
+            for (var lane = 0; lane < callerLanes.length; lane += 1) {
+              let cw = callerLanes[lane];
+              if (cw is Width && cw == calleeLanes[lane]) {
+                madeRv.terms.push(this.#unknown(`%${result}.${lane}`, Sort.bitVector(cw), this.#block));
+                madeRv.isKnown.push(true);
+              } else {
+                madeRv.terms.push(0 as Term);
+                madeRv.isKnown.push(false);
+              }
+            }
+            this.#returnedAt[result] = madeRv;
+            rv = madeRv;
+          }
+          let bm = boundMulti ?? new HashMap<i32, ReturnedValues>();
+          bm[handed[0]] = rv;
+          boundMulti = bm;
+        }
       }
     }
     let block = this.#block;
@@ -6463,6 +6610,7 @@ final class Translator {
       (rec) => this.#recordQuantifier(rec),
       (t) => this.#noteQuantifierIndex(t),
       this.#collections,
+      boundMulti,
     );
     let seen = new Translator(
       calleeBody,
@@ -6630,11 +6778,19 @@ final class Translator {
     }
     let typeSubst = collectCallTypeSubst(calleeBody, body, arguments, this.#view?.typeSubst ?? null, inst);
     let bound = new HashMap<i32, Term>();
+    var boundMulti: HashMap<i32, ReturnedValues> | null = null;
     for (var index = 0; index < count; index += 1) {
       let argument = arguments[index];
       let width = openTermWidth(this.#resolvedTypeOf(argument));
       if (width != 0 && width == openTermWidth(substituteOpenType(calleeBody.resultType(parameters[index]), typeSubst))) {
         bound[parameters[index]] = this.#termOf(argument);
+      } else if (width == 0) {
+        let rv = this.#inlineTupleValuesOf(argument);
+        if (rv != null) {
+          let bm = boundMulti ?? new HashMap<i32, ReturnedValues>();
+          bm[parameters[index]] = rv;
+          boundMulti = bm;
+        }
       }
     }
     let block = this.#block;
@@ -6664,6 +6820,7 @@ final class Translator {
       (rec) => this.#recordQuantifier(rec),
       (t) => this.#noteQuantifierIndex(t),
       this.#collections,
+      boundMulti,
     );
     let seen = new Translator(
       calleeBody,
@@ -7173,6 +7330,18 @@ final class Translator {
         this.#inlineTuples[inst] = elems;
         return reached;
       }
+      if (ref is OpenRefInlineConvert) {
+        let s = body.a[inst];
+        if (body.extra[s] >= 1) {
+          let src = body.extra[s + 1];
+          if (let (true, elems) = this.#inlineTuples.get(src)) {
+            this.#inlineTuples[inst] = elems;
+          } else if (let (true, ret) = this.#returnedAt.get(src)) {
+            this.#returnedAt[inst] = ret;
+          }
+        }
+        return reached;
+      }
       if (ref is OpenRefInlineGet) {
         let s = body.a[inst];
         if (body.extra[s] >= 1) {
@@ -7188,7 +7357,7 @@ final class Translator {
           if (let (true, elems) = this.#inlineTuples.get(src)) {
             if (idx >= 0 && idx < elems.length) {
               let elem = elems[idx];
-              if (openTermWidth(body.resultType(elem)) > 0) {
+              if (openTermWidth(this.#resolvedTypeOf(elem)) > 0) {
                 this.#takeValue(inst, this.#termOf(elem));
               }
             }
