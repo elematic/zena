@@ -63,7 +63,7 @@ in pure Zena using `<template>`, `innerHTML`, `document.importNode()`,
 Build all demos from the repository root (also builds the CLI if needed):
 
 ```bash
-./target/release/zena build ./examples/components-web:build
+./target/release/zena build ./examples/components-web
 ```
 
 Build a single demo (e.g. `hello-dom`, `dom-app`, `zero-js`, `templates`):
@@ -75,7 +75,7 @@ Build a single demo (e.g. `hello-dom`, `dom-app`, `zero-js`, `templates`):
 Build and validate every emitted component with `wasm-tools`:
 
 ```bash
-./target/release/zena build ./examples/components-web:validate
+./target/release/zena run ./examples/components-web:validate
 ```
 
 ## Interactive Playground (Website)
@@ -85,7 +85,7 @@ projects in the website playground at `/demos/components-web/` (compiled
 directly to WebAssembly components in the browser):
 
 ```bash
-./target/release/zena build ./packages/website:serve
+./target/release/zena run ./packages/website:serve
 ```
 
 Then open `http://localhost:8080/demos/components-web/` in Firefox Nightly.
