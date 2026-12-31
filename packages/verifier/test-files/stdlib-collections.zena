@@ -20,8 +20,10 @@ import {
   HashSet,
   ImmutableMap,
   ImmutableSet,
+  Map,
   OrderedHashMap,
   OrderedHashSet,
+  Set,
 } from 'zena:collections';
 
 function asNonNegative(n: NonNegative): i32 {
@@ -233,6 +235,70 @@ export function hashSetElementsProof(a: i32, b: i32, c: i32): void
   spec assert (s.size == 0 && !s.has(b) && s.elements == ImmutableSet.empty<i32>());
 }
 
+export function mapInterfaceProof(m: Map<i32, i32>, k1: i32, k2: i32, k3: i32, v1: i32, v2: i32): i32
+  requires (k1 != k2 && k1 != k3 && k2 != k3)
+  ensures (result == v1)
+{
+  m.clear();
+  spec assert (m.entries == ImmutableMap.empty<i32, i32>() && m.size == 0);
+  let hasEmpty = m.has(k1);
+  let orEmpty = m.getOr(k3, 99);
+  spec assert (!hasEmpty && orEmpty == 99 && m.size == 0);
+  m[k1] = v1;
+  m[k2] = v2;
+  spec assert (m.size == 2);
+  let has1 = m.has(k1);
+  let val1 = m[k1];
+  spec assert (has1 && val1 == v1 && m.entries.has(k1) && m.entries[k1] == v1);
+  let has2 = m.has(k2);
+  let val2 = m[k2];
+  spec assert (has2 && val2 == v2 && m.entries.has(k2) && m.entries[k2] == v2);
+  let has3 = m.has(k3);
+  let or1 = m.getOr(k1, 0);
+  let or3 = m.getOr(k3, 99);
+  spec assert (!has3 && or1 == v1 && or3 == 99);
+  let out = m[k1];
+  let removed1 = m.delete(k1);
+  spec assert (removed1 && !m.entries.has(k1) && m.entries.has(k2) && m.size == 1);
+  let removed1Again = m.delete(k1);
+  spec assert (!removed1Again && m.size == 1);
+  return out;
+}
+
+export function setInterfaceProof(s: Set<i32>, a: i32, b: i32, c: i32): void
+  requires (a != b && a != c && b != c)
+{
+  s.clear();
+  let hasEmpty = s.has(a);
+  spec assert (s.size == 0 && !hasEmpty && s.elements == ImmutableSet.empty<i32>());
+  let addedA = s.add(a);
+  let hasA1 = s.has(a);
+  let idxA1 = s[a];
+  let hasB1 = s.has(b);
+  spec assert (addedA && hasA1 && idxA1 && !hasB1 && s.size == 1);
+  let addedAAgain = s.add(a);
+  spec assert (!addedAAgain && s.size == 1);
+  let addedB = s.add(b);
+  let hasA2 = s.has(a);
+  let hasB2 = s.has(b);
+  let hasC2 = s.has(c);
+  spec assert (addedB && hasA2 && hasB2 && !hasC2 && s.size == 2);
+  let removedA = s.delete(a);
+  spec assert (removedA && !s.elements.has(a) && s.elements.has(b) && s.size == 1);
+}
+
+export function arrayInterfaceProof(a: Array<i32>, ma: MutableArray<i32>, i: i32, v: i32): i32
+  requires (0 <= i && i < a.length && 0 <= i && i < ma.length)
+  spec ensures (result == old(a.contents)[i])
+  spec ensures (ma.contents == old(ma.contents).set(i, v))
+  spec ensures (ma[i] == v)
+{
+  let x = a[i];
+  spec assert (x == a.contents[i]);
+  ma[i] = v;
+  return x;
+}
+
 export function main(): i32 {
   let g = new GrowableArray<i32>(4);
   g.push(1);
@@ -248,5 +314,8 @@ export function main(): i32 {
   growableContentsProof(10, 20);
   hashMapEntriesProof(1, 2, 3, 10, 20);
   hashSetElementsProof(1, 2, 3);
+  mapInterfaceProof(new HashMap<i32, i32>(4), 1, 2, 3, 10, 20);
+  setInterfaceProof(new HashSet<i32>(4), 1, 2, 3);
+  arrayInterfaceProof([1, 2, 3], new FixedArray<i32>(3, 0), 1, 42);
   return 0;
 }
