@@ -14,56 +14,72 @@ summary of it.
 
 ## Where things stand
 
-| Area                                   | Status                                         |
-| -------------------------------------- | ---------------------------------------------- |
-| Wasm GC code generation                | <span class="badge tip">Working</span>         |
-| Self-hosted compiler                   | <span class="badge tip">Working</span>         |
-| ZIR optimizing backend                 | <span class="badge tip">Working</span>         |
-| Async functions and cancellation       | <span class="badge tip">Working</span>         |
-| Components and WIT, on WASI 0.3        | <span class="badge tip">Working</span>         |
-| Ownership and resources                | <span class="badge warning">In progress</span> |
-| Static verification of contracts       | <span class="badge warning">In progress</span> |
-| Package manager and registry           | <span class="badge warning">In progress</span> |
-| Workers                                | <span class="badge warning">In progress</span> |
-| Units of measure, n-dimensional arrays | <span class="badge info">Planned</span>        |
+| Area                                      | Status                                         |
+| ----------------------------------------- | ---------------------------------------------- |
+| Wasm GC code generation                   | <span class="badge tip">Working</span>         |
+| Self-hosted compiler &amp; toolchain      | <span class="badge tip">Working</span>         |
+| ZIR optimizing backend &amp; `.zir` cache | <span class="badge tip">Working</span>         |
+| Value types (records &amp; tuples)        | <span class="badge tip">Working</span>         |
+| Refinement &amp; template literal types   | <span class="badge tip">Working</span>         |
+| Builder syntax, signals, &amp; tail calls | <span class="badge tip">Working</span>         |
+| Structured concurrency &amp; cancellation | <span class="badge tip">Working</span>         |
+| Components and WIT, on WASI 0.3           | <span class="badge tip">Working</span>         |
+| Formal verification (contracts &amp; SMT) | <span class="badge warning">In progress</span> |
+| Workers &amp; worker pools                | <span class="badge warning">In progress</span> |
+| Ownership and resources                   | <span class="badge warning">In progress</span> |
+| Package manager and registry              | <span class="badge warning">In progress</span> |
+| Value classes                             | <span class="badge info">Planned</span>        |
+| Remote worker object APIs                 | <span class="badge info">Planned</span>        |
+| Parallel compiler                         | <span class="badge info">Planned</span>        |
+| Verify stdlib &amp; compiler              | <span class="badge info">Planned</span>        |
+| Units of measure, n-dimensional arrays    | <span class="badge info">Planned</span>        |
 
 Working today: classes, mixins, interfaces, sealed classes and case classes;
-records and tuples as values, with unboxed multi-value returns; generics
-compiled once per type argument, with no boxing; exhaustive pattern matching;
-exceptions; generators; `async`/`await` with structured cancellation; runtime
-contracts (`requires`, `ensures` and loop `invariant`); refinement, distinct and
-template literal types; `using`, `Own<T>` and `Borrow<T>` for resources; SIMD
+records and tuples as values, with SRoA, argument explosion, and unboxed
+multi-value returns; generics compiled once per type argument, with no boxing;
+exhaustive pattern matching; exceptions; generators; `async`/`await` with
+structured concurrency (`TaskGroup`) and cancellation; multi-core `WorkerPool`
+and typed channels (`zena:worker`); contracts (`requires`, `ensures`,
+`invariant`, `debug`, `spec`), refinement and template literal types,
+check-time flow rules, and SMT verification with `zena-proofs.json` caching;
+`using`, `Own<T>` and `Borrow<T>` for resources; builder syntax, signals, SIMD,
 and tail calls; and a standard library covering strings, collections, math,
-time, JSON, regular expressions, files, HTTP and streams.
+time, JSON, regular expressions, files, HTTP, streams, and workers.
 
-The compiler is written in Zena and compiles itself. Its backend, ZIR, inlines,
-replaces virtual calls with direct ones, and removes functions, types and fields
-that nothing reaches.
+The entire toolchain—compiler, ZIR optimizer, serializable `.zir` cache,
+verifier, formatter, linter, test and benchmark runners, Zebra build system,
+WIT parser, language server, and this website's server—is written in Zena. Its
+backend, ZIR, inlines, replaces virtual calls with direct ones, scalar-replaces
+records and structs, explodes arguments, and removes functions, types, and
+fields that nothing reaches.
 → [ZIR: an optimizing IR](https://github.com/elematic/zena/blob/main/docs/design/ir.md) ·
 [Bootstrapping](https://github.com/elematic/zena/blob/main/docs/design/bootstrapping.md)
 
 ## What is being built
 
-**Value types.** Records and tuples that never allocate where the program does
-not need an object, and value types with a name.
+**Value classes.** Unboxed nominal value classes and flattened composite fields
+in structs and arrays, building on the completed value semantics and SRoA
+optimizations for records and tuples.
 → [Records and tuples](https://github.com/elematic/zena/blob/main/docs/design/records-and-tuples.md)
 
 **Ownership.** Collections that hold owned resources, and the cases where a
 resource is not yet released.
 → [Ownership](https://github.com/elematic/zena/blob/main/docs/design/ownership.md)
 
-**Verification.** A verifier that proves contract clauses at compile time, with
-class invariants and refinement types.
-→ [Contracts guide](/guide/contracts/) · [Checks, analysis and proof](https://github.com/elematic/zena/blob/main/docs/design/checks-and-proofs.md)
+**Verification.** Expanding the self-hosted SAT/SMT verifier (`zena check --verify`
+and `zena build --verify`) with broader solver coverage, class invariants, and
+verifying the standard library and compiler.
+→ [Formal Verification guide](/guide/verification/) · [Checks, analysis and proof](https://github.com/elematic/zena/blob/main/docs/design/checks-and-proofs.md)
 
 **Numeric computing.** Operators and literals for every numeric type,
 n-dimensional arrays and linear algebra, decimals, and units of measure, so
 adding meters to feet is a compile error.
 → [Scientific computing](https://github.com/elematic/zena/blob/main/docs/design/scientific-computing.md)
 
-**Workers.** Parallel execution in other instances of the program's own module,
-with typed channels between them.
-→ [Concurrency](https://github.com/elematic/zena/blob/main/docs/design/concurrency.md)
+**Workers and parallel compiler.** Extending `zena:worker` with typed remote
+worker object APIs, browser and Node.js host support, zero-copy buffer sharing,
+and parallelizing the self-hosted compiler across worker pools.
+→ [Parallelism and Workers guide](/guide/workers/) · [Concurrency](https://github.com/elematic/zena/blob/main/docs/design/concurrency.md)
 
 **Components.** Writing a component from WIT or from Zena with fewer wrapper
 layers, and loading components into a running program.

@@ -22,8 +22,8 @@ title: Home
       <div class="main">
         <div class="text">
           <h1>Zena</h1>
-          <p class="title">A fast, familiar, modern language for WebAssembly GC</p>
-          <p class="tagline">Syntax inspired by TypeScript. Modern features from Rust, Swift, Dart, and Kotlin. Designed from the ground up for ergonomics, safety, short compile times, and small binaries.</p>
+          <p class="title">A fast, small, safe language for WebAssembly GC</p>
+          <p class="tagline">TypeScript-familiar syntax with sound types, formal verification, structured concurrency, and direct Wasm GC compilation—for tiny binaries and predictable performance.</p>
         </div>
         <div class="actions">
           <div class="action">
@@ -168,9 +168,11 @@ console.log(
 </figure>
 
 <figure>
-<figcaption>Contracts</figcaption>
+<figcaption>Contracts &amp; verification</figcaption>
 
 ```zena
+type Port = i32 where (self > 0 && self < 65536);
+
 class Account {
   var balance: i32;
   new(this.balance) requires (balance >= 0);
@@ -184,13 +186,41 @@ class Account {
   }
 }
 
+let port: Port = 8080; // verified at compile time
 let acct = new Account(100);
-console.log(`Remaining: ${acct.withdraw(35)}`);
+console.log(`Port ${port}, remaining: ${acct.withdraw(35)}`);
 ```
 
 <div class="carousel-output">
   <div class="output-label">Output</div>
-  <pre><code>&rarr; Remaining: 65</code></pre>
+  <pre><code>&rarr; Port 8080, remaining: 65</code></pre>
+</div>
+</figure>
+
+<figure>
+<figcaption>Parallel workers</figcaption>
+
+```zena
+import {WorkerPool, parallelism} from 'zena:worker';
+
+function square(n: i32): i32 {
+  return n * n;
+}
+
+using pool = WorkerPool.create(parallelism());
+let factor = 3;
+let results = await pool.map([1, 2, 3, 4], (n) => square(n) * factor);
+for (let r in results) {
+  console.log(`${r}`);
+}
+```
+
+<div class="carousel-output">
+  <div class="output-label">Output</div>
+  <pre><code>&rarr; 3
+&rarr; 12
+&rarr; 27
+&rarr; 48</code></pre>
 </div>
 </figure>
 
@@ -244,89 +274,116 @@ console.log(`Remaining: ${acct.withdraw(35)}`);
   </div>
 </div>
 
-<!-- `grid-3` on each item gives three across; `grid-2` and `grid-4` also exist. -->
+<!-- `grid-4` on each item gives four across on desktop, two on tablet. -->
 <div class="features">
   <div class="container">
     <div class="items">
-      <div class="item grid-3">
+      <div class="item grid-4">
         <a class="feature link" href="/guide/web-assembly/">
           <article class="box">
             <div class="header">
               <div class="icon">🎯</div>
               <h2 class="title">WebAssembly GC native</h2>
             </div>
-            <p class="details">Primitives, references, records, tuples, and arrays map directly to Wasm GC types. Operators and function calls map directly to Wasm instructions. No allocator, garbage collector, or language runtime shipped in your module.</p>
+            <p class="details">Primitives, references, records, tuples, and arrays map directly to Wasm GC types, with direct WIT component integration. No allocator, garbage collector, or runtime bundled in your module.</p>
             <div class="link-text">
               <p class="link-text-value">WebAssembly <span class="icon-arrow-right link-text-icon"></span></p>
             </div>
           </article>
         </a>
       </div>
-      <div class="item grid-3">
+      <div class="item grid-4">
         <a class="feature link" href="/guide/performance/">
           <article class="box">
             <div class="header">
               <div class="icon">⚡</div>
-              <h2 class="title">Tiny, fast binaries</h2>
+              <h2 class="title">Fast, tiny binaries</h2>
             </div>
-            <p class="details">The combination of direct Wasm mapping and aggressive optimizations produces compact modules. Monomorphization eliminates boxing for generic code.</p>
-            <p class="details">And when speed and size are in tension, compiler options let you control the balance.</p>
+            <p class="details">Direct Wasm mapping, monomorphized generics, SRoA, argument explosion, and multi-value returns eliminate allocations and produce some of the smallest, fastest Wasm modules available.</p>
             <div class="link-text">
               <p class="link-text-value">Performance <span class="icon-arrow-right link-text-icon"></span></p>
             </div>
           </article>
         </a>
       </div>
-      <div class="item grid-3">
-        <a class="feature link" href="/guide/overview/">
-          <article class="box">
-            <div class="header">
-              <div class="icon">🧘</div>
-              <h2 class="title">Familiar & predictable</h2>
-            </div>
-            <p class="details">TypeScript-like syntax with the best ideas from Rust, Swift, Dart, and Kotlin, combined into a cohesive whole. Real numeric types, no implicit coercion, and a stable program structure means fewer surprises.</p>
-            <div class="link-text">
-              <p class="link-text-value">Language overview <span class="icon-arrow-right link-text-icon"></span></p>
-            </div>
-          </article>
-        </a>
-      </div>
-      <div class="item grid-3">
+      <div class="item grid-4">
         <a class="feature link" href="/guide/correctness/">
           <article class="box">
             <div class="header">
               <div class="icon">🔐</div>
-              <h2 class="title">Safe and Sound</h2>
+              <h2 class="title">Sound &amp; predictable</h2>
             </div>
-            <p class="details">Correctness is anchored by a sound type system, runtime contracts, non-nullable types, guaranteed class initialization, exhaustive pattern matching, and checked casts.</p>
+            <p class="details">A sound type system with non-nullable references, guaranteed initialization, exhaustive pattern matching, refinement and template literal types, and zero implicit coercion.</p>
             <div class="link-text">
               <p class="link-text-value">Correctness <span class="icon-arrow-right link-text-icon"></span></p>
             </div>
           </article>
         </a>
       </div>
-      <div class="item grid-3">
+      <div class="item grid-4">
+        <a class="feature link" href="/guide/verification/">
+          <article class="box">
+            <div class="header">
+              <div class="icon">✓</div>
+              <h2 class="title">Formal verification</h2>
+            </div>
+            <p class="details">Built-in contracts and refinement types combine always-on local flow verification with a self-hosted SMT solver that proves <code>spec</code> clauses, strips proved runtime checks, and caches proofs.</p>
+            <div class="link-text">
+              <p class="link-text-value">Verification <span class="icon-arrow-right link-text-icon"></span></p>
+            </div>
+          </article>
+        </a>
+      </div>
+      <div class="item grid-4">
+        <a class="feature link" href="/guide/workers/">
+          <article class="box">
+            <div class="header">
+              <div class="icon">🧵</div>
+              <h2 class="title">Structured concurrency &amp; workers</h2>
+            </div>
+            <p class="details"><code>async</code>/<code>await</code> with structured <code>TaskGroup</code> cancellation, paired with multi-core <code>WorkerPool</code>s and typed channels whose codecs are generated by the compiler.</p>
+            <div class="link-text">
+              <p class="link-text-value">Workers <span class="icon-arrow-right link-text-icon"></span></p>
+            </div>
+          </article>
+        </a>
+      </div>
+      <div class="item grid-4">
+        <a class="feature link" href="/guide/overview/">
+          <article class="box">
+            <div class="header">
+              <div class="icon">🧘</div>
+              <h2 class="title">Familiar syntax</h2>
+            </div>
+            <p class="details">TypeScript-like syntax combined with proven ideas from Rust, Swift, Dart, Scala, and Kotlin. Easy to read and write for both human developers and AI coding agents.</p>
+            <div class="link-text">
+              <p class="link-text-value">Language overview <span class="icon-arrow-right link-text-icon"></span></p>
+            </div>
+          </article>
+        </a>
+      </div>
+      <div class="item grid-4">
         <a class="feature link" href="/guide/overview/#borrowed-from-other-languages">
           <article class="box">
             <div class="header">
               <div class="icon">🦾</div>
               <h2 class="title">Modern ergonomics</h2>
             </div>
-            <p class="details">Expression-oriented control flow, pattern matching, algebraic data types, multi-value returns, pipelines, automatic resource management, and more.</p>
+            <p class="details">Expression-oriented control flow, pattern matching, sealed classes, pipelines, builder syntax, signals, tail calls, and deterministic <code>using</code> resource cleanup.</p>
             <div class="link-text">
               <p class="link-text-value">Inspiration <span class="icon-arrow-right link-text-icon"></span></p>
             </div>
           </article>
         </a>
       </div>
-      <div class="item grid-3">
+      <div class="item grid-4">
         <a class="feature link" href="/reference/cli/">
           <article class="box">
             <div class="header">
               <div class="icon">🛠️</div>
-              <h2 class="title">Unified toolchain</h2>
+              <h2 class="title">Self-hosted toolchain</h2>
             </div>
-            <p class="details">Compiler, test runner, formatter, linter, benchmark runner, doc generator, package manager, and language server in a single CLI, all written in Zena and running natively on Wasm.</p>
+            <p class="details">Compiler, verifier, formatter, linter, test and benchmark runners, build system, WIT parser, LSP, and this site's server—all written in Zena and running on WebAssembly.</p>
             <div class="link-text">
               <p class="link-text-value">Zena CLI <span class="icon-arrow-right link-text-icon"></span></p>
             </div>
@@ -394,14 +451,36 @@ that elevate everyday safety, performance, and developer ergonomics:
     </div>
   </div>
   <div class="differentiator-item">
-    <div class="differentiator-icon" aria-hidden="true">🛑</div>
+    <div class="differentiator-icon" aria-hidden="true">✓</div>
     <div class="differentiator-content">
       <div class="differentiator-header">
-        <h3 class="differentiator-title">First-Class Async Cancellation</h3>
+        <h3 class="differentiator-title">Contracts, Refinement Types &amp; Formal Verification</h3>
+        <span class="badge warning">In progress</span>
+      </div>
+      <p class="differentiator-contrast">Preconditions, postconditions, loop invariants, and <code>where</code> refinements checked by local flow rules and an integrated SMT solver.</p>
+      <p class="differentiator-desc">Literals and local flow rules verify at check time with zero solver overhead. <code>zena check --verify</code> and <code>zena build --verify</code> prove <code>spec</code> clauses, strip proved runtime checks, enforce zero-runtime-error strict mode, and cache proofs in <code>zena-proofs.json</code>. <a href="/guide/verification/">Read the guide &rarr;</a></p>
+    </div>
+  </div>
+  <div class="differentiator-item">
+    <div class="differentiator-icon" aria-hidden="true">🧵</div>
+    <div class="differentiator-content">
+      <div class="differentiator-header">
+        <h3 class="differentiator-title">Structured Concurrency &amp; Multi-Core Workers</h3>
+        <span class="badge warning">In progress</span>
+      </div>
+      <p class="differentiator-contrast">First-class async cancellation plus isolated multi-threaded workers running the same compiled program.</p>
+      <p class="differentiator-desc"><code>TaskGroup</code> cancellation flows through a dedicated language channel with <code>cancel</code> and <code>shielded</code> blocks—and propagates into OS-thread workers. <code>WorkerPool</code> and typed channels exchange <code>Sendable</code> classes and closures with compiler-generated codecs and zero shared-memory data races. <a href="/guide/workers/">Read the guide &rarr;</a></p>
+    </div>
+  </div>
+  <div class="differentiator-item">
+    <div class="differentiator-icon" aria-hidden="true">⚡</div>
+    <div class="differentiator-content">
+      <div class="differentiator-header">
+        <h3 class="differentiator-title">Value Types &amp; Zero-Allocation Optimizations</h3>
         <span class="badge success">Complete</span>
       </div>
-      <p class="differentiator-contrast">No more passing <code>AbortSignal</code> through every layer of your application.</p>
-      <p class="differentiator-desc">Cancellation flows through a dedicated language-level channel. Dedicated <code>cancel</code> blocks handle interruption cleanly, while <code>shielded</code> blocks guarantee critical asynchronous cleanup always finishes without race conditions. <a href="#generators-async">Learn more &darr;</a></p>
+      <p class="differentiator-contrast">Records, tuples, and multi-value returns without heap allocation overhead.</p>
+      <p class="differentiator-desc">Records and tuples have value semantics, and ZIR optimizations—scalar replacement of aggregates (SRoA), argument explosion, and WebAssembly multi-value returns—eliminate allocations across calls and loops. Unboxed value classes are next. <a href="#value-types">Learn more &darr;</a></p>
     </div>
   </div>
   <div class="differentiator-item">
@@ -411,7 +490,7 @@ that elevate everyday safety, performance, and developer ergonomics:
         <h3 class="differentiator-title">Affine Ownership &amp; Resource Management</h3>
         <span class="badge warning">In progress</span>
       </div>
-      <p class="differentiator-contrast">Safe, deterministic lifecycle tracking for native handles, WASI files, and linear memory.</p>
+      <p class="differentiator-contrast">Safe, deterministic lifecycle tracking for native handles, WASI files, workers, and linear memory.</p>
       <p class="differentiator-desc">Unlike JavaScript’s purely runtime <code>using</code>, Zena's static <code>Own&lt;T&gt;</code> and <code>Borrow&lt;T&gt;</code> types enforce move semantics at compile time to prevent use-after-free and double-free bugs—without Rust's complex lifetime annotations. <a href="#ownership">Learn more &darr;</a></p>
     </div>
   </div>
@@ -423,29 +502,7 @@ that elevate everyday safety, performance, and developer ergonomics:
         <span class="badge warning">In progress</span>
       </div>
       <p class="differentiator-contrast">Direct compiler integration with the WebAssembly Component Model.</p>
-      <p class="differentiator-desc">Import and export <code>.wit</code> world interfaces directly as native Zena types and functions. Eliminates external code-generation steps and serialization glue for seamless composability across the Wasm ecosystem. <a href="#wit-integration">Learn more &darr;</a></p>
-    </div>
-  </div>
-  <div class="differentiator-item">
-    <div class="differentiator-icon" aria-hidden="true">⚡</div>
-    <div class="differentiator-content">
-      <div class="differentiator-header">
-        <h3 class="differentiator-title">Unboxed Value Types &amp; Multi-Value Returns</h3>
-        <span class="badge warning">In progress</span>
-      </div>
-      <p class="differentiator-contrast">Eliminate heap allocation overhead for composite data.</p>
-      <p class="differentiator-desc">Multi-value returns like <code>Map.get()</code> return unboxed inline tuples on the stack with zero GC pressure. Expanding to first-class unboxed composite types and Struct-of-Arrays (SoA) layouts for cache-friendly, data-oriented performance. <a href="#value-types">Learn more &darr;</a></p>
-    </div>
-  </div>
-  <div class="differentiator-item">
-    <div class="differentiator-icon" aria-hidden="true">📜</div>
-    <div class="differentiator-content">
-      <div class="differentiator-header">
-        <h3 class="differentiator-title">First-Class Contracts &amp; Executable Specs</h3>
-        <span class="badge warning">In progress</span>
-      </div>
-      <p class="differentiator-contrast">Machine-checked preconditions, postconditions, and loop invariants built into signatures.</p>
-      <p class="differentiator-desc"><code>requires()</code>, <code>ensures()</code> (with <code>result</code> and <code>old()</code>), and <code>invariant()</code> run at runtime today (with <code>debug</code> clauses enabled in <code>--debug</code>/<code>-g</code> and <code>zena test</code>), narrow static types, and give humans and AI coding agents explicit correctness boundaries—laying the groundwork for SMT-backed static verification. <a href="#contracts">Learn more &darr;</a></p>
+      <p class="differentiator-desc">Import and export <code>.wit</code> world interfaces directly as native Zena types and functions. Eliminates external code-generation steps and serialization glue for composability across the Wasm ecosystem. <a href="#wit-integration">Learn more &darr;</a></p>
     </div>
   </div>
 </div>
@@ -533,6 +590,11 @@ On top of this, Zena adds powerful and ergonomic type system features:
 - **Distinct and opaque types**: `distinct` and `opaque` type aliases create
   new nominal names for existing types to help avoid accidentally mixing
   values that happen to share the same underlying type.
+- **Refinement and template literal types**: `where` predicates
+  (`type Port = i32 where (self > 0 && self < 65536)`) and template literal
+  types (``type Route = `${'GET' | 'POST'} /${String}` ``) constrain values
+  with zero wrapper allocation, verified by check-time flow rules or checked
+  at explicit `is`/`as` boundaries.
 - **Extension classes**: Extension classes provide zero-cost compile-time
   wrapping for existing types.
 - **Contextual inference**: Local variables and closures benefit from
@@ -645,15 +707,37 @@ normal classes.
 </details>
 
 <details id="generators-async">
-  <summary>Generators & async functions</summary>
+  <summary>Generators, async functions &amp; structured concurrency</summary>
 
 Zena supports synchronous generators, async functions, and async generators
 (`async gen` with `for await`). The compiler optimizes them away when consumed
-in their most common forms - generators in loops, and async functions in `await`
+in their most common forms—generators in loops, and async functions in `await`
 expressions.
 
-Async cancellation is built natively into the language, travelling through a
-dedicated exception channel handled within `cancel` blocks of `try/catch/cancel/finally`. `shielded` blocks ensure asynchronous cleanup completes safely during cancellation.
+Structured concurrency (`TaskGroup`) and async cancellation are built into the
+language. Cancellation travels through a dedicated channel handled by `cancel`
+blocks in `try/catch/cancel/finally`, while `shielded` blocks ensure
+asynchronous cleanup completes safely.
+
+</details>
+
+<details id="workers">
+  <summary>Parallelism &amp; workers <span class="badge warning">In progress</span></summary>
+
+Zena runs parallel CPU-bound work across OS threads using isolated WebAssembly
+instances of the same compiled program (`zena:worker`).
+
+- **`WorkerPool`**: Run sendable closures and top-level functions across a pool
+  with `pool.run` and `pool.map`, copying captured values automatically.
+- **Typed channels**: `spawn` starts long-lived workers exchanging `Sendable`
+  values over `Sender<T>` and `Receiver<T>` with compiler-generated encoders
+  and decoders, including moving channel ends between workers.
+- **Structured lifecycle**: Workers are affine `resource class`es bound with
+  `using`, inheriting `TaskGroup` cancellation, error propagation on `join()`,
+  and optional `killAfter` timeouts.
+
+Upcoming phases add typed remote worker object APIs, browser and Node.js host
+support, and zero-copy sharing. See the [Workers guide](/guide/workers/).
 
 </details>
 
@@ -701,19 +785,17 @@ Future additions include typed arrays and SIMD operations on them.
 </details>
 
 <details id="value-types">
-  <summary>Value types <span class="badge warning">In progress</span></summary>
+  <summary>Value types &amp; zero-allocation optimizations</summary>
 
-Inline tuples and closed records pass unboxed across `inline` parameters and
-`let` bindings, and the optimizer automatically explodes record arguments and
-results into scalar locals.
+Records and tuples have value semantics and pass unboxed across `inline`
+parameters, `let` bindings, and multi-value returns. In the ZIR optimizer,
+scalar replacement of aggregates (SRoA) and argument explosion automatically
+decompose short-lived records and structs into scalar locals and registers,
+eliminating heap allocations without requiring manual annotations.
 
-Work is underway on inline record returns, unboxed value classes, and flattened
-composite fields in structs and arrays so performance-critical code can compose
-structured data without heap allocations and GC overhead.
-
-Data-oriented programming will be enabled with a Zig-style MultiArrayList that
-implements a Struct of Arrays (SoA) and integrates with the ownership system for
-automatic memory management without GC.
+Planned work adds nominal unboxed value classes, flattened composite fields in
+structs and arrays, and a Struct-of-Arrays (SoA) container for data-oriented
+workloads.
 
 </details>
 
@@ -745,27 +827,27 @@ Units are opaque types over primitives, so there's no runtime performance penalt
 </details>
 
 <details id="contracts">
-  <summary>Contracts <span class="badge warning">In progress</span></summary>
+  <summary>Contracts &amp; formal verification <span class="badge warning">In progress</span></summary>
 
-Zena includes first-class Design-by-Contract clauses on functions, closures,
-methods, constructors, and loops:
+Zena combines runtime contracts, refinement types, always-on check-time flow
+rules, and an integrated self-hosted SAT/SMT verifier:
 
-- **Preconditions (`requires`)** check caller obligations on entry and narrow
-  types in subsequent clauses and in the function body.
-- **Postconditions (`ensures`)** check return guarantees on every normal exit,
-  with `result` bound to the return value and `old(expr)` capturing entry-time
-  values before mutation.
-- **Loop invariants (`invariant`)** check loop conditions before the first
-  iteration and after every completed iteration.
-- **Test/debug clauses (`debug`)** prefix `requires`, `ensures`, or `invariant`
-  so expensive checks run in `zena test` and `--debug` (`-g`) builds while
-  emitting nothing in ordinary builds (without narrowing types in the body).
+- **Contracts (`requires`, `ensures`, `invariant`)**: Attach preconditions,
+  postconditions (with `result` and `old()`), and loop invariants to functions,
+  methods, constructors, closures, and loops. Unmarked clauses run in every
+  build (throwing `ContractError`), `debug` clauses run in `zena test` and `-g`
+  builds, and `spec` clauses are proved statically and never emitted.
+- **Refinement &amp; template literal types**: `where` predicates and string
+  pattern types constrain values with zero wrapper allocation. Literals and
+  local flow rules verify at check time; unproved boundaries require an
+  explicit guard (`is`), cast (`as`), or `spec assert`.
+- **SMT verification &amp; proof caching**: `zena check --verify` and
+  `zena build --verify` prove clauses across arithmetic, loops, fields, arrays,
+  and calls, eliminate proved runtime checks from output binaries, support
+  zero-runtime-error strict mode (`--verify=strict`), and record source-hashed
+  proofs in `zena-proofs.json` for fast incremental and cross-package builds.
 
-Unmarked clauses run in every build and throw `ContractError` when violated,
-giving human reviewers and AI coding agents executable specifications directly on
-signatures. Support on generators, bodyless interface/abstract methods, and
-`ensures` on `async` functions and `inline` returns is in progress, alongside
-planned SMT-backed static verification (`@verify`). See the
+See the [Formal Verification guide](/guide/verification/) and
 [Contracts guide](/guide/contracts/).
 
 </details>
@@ -788,13 +870,13 @@ system.
 </details>
 
 <details id="declarative-syntaxes">
-  <summary>Declarative syntax(es) <span class="badge info">Planned</span></summary>
+  <summary>Builder syntax &amp; declarative APIs</summary>
 
 Zena supports type-checked tagged template literals for embedded languages like
-HTML, SVG, CSS, and SQL, and will add support for richer, Zena-specific
-declarative syntaxes—such as JSX or a Kotlin builder-style syntax—for expressing
-hierarchical structures, UI component trees, document markup, and database
-queries in an intuitive, readable, and safe format.
+HTML, SVG, CSS, and SQL, as well as first-class builder syntax
+(`Builder.construct` and `Builder.entry`) for constructing nested objects,
+style rules, and UI trees with comma-free properties, spreads, and typed
+children.
 
 </details>
 
@@ -824,7 +906,11 @@ happen frequently.
           <td><span class="badge success">Complete</span></td>
         </tr>
         <tr>
-          <td>Devirtualization, RTA, GVN</td>
+          <td>Serializable cached IR (.zir)</td>
+          <td><span class="badge success">Complete</span></td>
+        </tr>
+        <tr>
+          <td>Devirtualization, RTA, GVN, SRoA</td>
           <td><span class="badge success">Complete</span></td>
         </tr>
         <tr>
@@ -832,8 +918,20 @@ happen frequently.
           <td><span class="badge success">Complete</span></td>
         </tr>
         <tr>
+          <td>Static verifier (SAT/SMT)</td>
+          <td><span class="badge warning">In progress</span></td>
+        </tr>
+        <tr>
           <td>Advanced optimizations</td>
           <td><span class="badge warning">In progress</span></td>
+        </tr>
+        <tr>
+          <td>Parallel compiler</td>
+          <td><span class="badge info">Planned</span></td>
+        </tr>
+        <tr>
+          <td>Verify stdlib &amp; compiler</td>
+          <td><span class="badge info">Planned</span></td>
         </tr>
         <tr>
           <td>CLI</td>
@@ -977,7 +1075,23 @@ happen frequently.
           <td><span class="badge success">Complete</span></td>
         </tr>
         <tr>
-          <td>Value types</td>
+          <td>Value types (records &amp; tuples)</td>
+          <td><span class="badge success">Complete</span></td>
+        </tr>
+        <tr>
+          <td>Refinement &amp; template literal types</td>
+          <td><span class="badge success">Complete</span></td>
+        </tr>
+        <tr>
+          <td>Builder syntax</td>
+          <td><span class="badge success">Complete</span></td>
+        </tr>
+        <tr>
+          <td>Contracts &amp; formal verification</td>
+          <td><span class="badge warning">In progress</span></td>
+        </tr>
+        <tr>
+          <td>Workers &amp; worker pools</td>
           <td><span class="badge warning">In progress</span></td>
         </tr>
         <tr>
@@ -989,8 +1103,12 @@ happen frequently.
           <td><span class="badge warning">In progress</span></td>
         </tr>
         <tr>
-          <td>Contracts &amp; pre/post-conditions</td>
-          <td><span class="badge warning">In progress</span></td>
+          <td>Value classes</td>
+          <td><span class="badge info">Planned</span></td>
+        </tr>
+        <tr>
+          <td>Remote worker object APIs</td>
+          <td><span class="badge info">Planned</span></td>
         </tr>
         <tr>
           <td>F-bounded polymorphism</td>
@@ -1006,14 +1124,6 @@ happen frequently.
         </tr>
         <tr>
           <td>Context parameters</td>
-          <td><span class="badge info">Planned</span></td>
-        </tr>
-        <tr>
-          <td>Concurrency</td>
-          <td><span class="badge info">Planned</span></td>
-        </tr>
-        <tr>
-          <td>Builder syntax</td>
           <td><span class="badge info">Planned</span></td>
         </tr>
       </tbody>
@@ -1088,6 +1198,10 @@ happen frequently.
         <tr>
           <td>File system</td>
           <td><span class="badge success">Complete</span></td>
+        </tr>
+        <tr>
+          <td>Workers &amp; typed channels</td>
+          <td><span class="badge warning">In progress</span></td>
         </tr>
         <tr>
           <td>Crypto &amp; random</td>

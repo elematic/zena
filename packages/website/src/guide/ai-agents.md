@@ -91,17 +91,18 @@ Contracts improve human-agent collaboration in four concrete ways:
    sprinkling redundant null checks inside functions whose callers already
    satisfy the precondition.
 
-### Where contracts are headed
+### Static verification and proof caching
 
-Contracts continue expanding along two tracks:
+Zena pairs runtime contracts and refinement types with compile-time
+verification (see [Formal Verification](/guide/verification/)):
 
-- **Broader callable coverage**: Clauses on generators, bodyless interface and
-  abstract methods, and `ensures` on `async` functions and `inline` returns are
-  currently rejected by the compiler while their lowering is completed.
-- **Static verification**: Longer term, Zena plans to pair contracts and loop
-  invariants with SMT-backed verification (`@verify` and `ghost` clauses) so an
-  agent can propose both implementation code and loop invariants while the
-  compiler proves the postconditions hold for all inputs.
+- **Check-time flow rules**: Every `zena check` verifies refinement literals,
+  guards, and local arithmetic bounds without invoking a solver.
+- **SMT verification (`zena check --verify`)**: An agent can write both
+  implementation code and `spec` clauses or loop invariants while Zena's
+  self-hosted SMT verifier checks them for all inputs, reports concrete
+  counterexamples when a clause fails, strips proved checks during
+  `zena build --verify`, and caches verified results in `zena-proofs.json`.
 
 ## Diagnostics agents can act on
 
@@ -129,15 +130,16 @@ state what was expected versus found, and avoid cascading noise:
 A single `zena` binary provides the commands an agent or editor integration needs
 without assembling third-party plugins:
 
-| Command                                 | Purpose in an agent workflow                                                                                      |
-| :-------------------------------------- | :---------------------------------------------------------------------------------------------------------------- |
-| `zena test [paths...]`                  | Compile and run `*_test.zena` suites in parallel; filter to a single area with `-f <substring>`.                  |
-| `zena build <entry.zena> -o <out.wasm>` | Type-check and compile a module or WASI component (`-g` for debug symbol names).                                  |
-| `zena run <file.zena>`                  | Compile through the cache and execute immediately under Wasmtime; grant host directories explicitly with `--dir`. |
-| `zena fmt --check` / `zena fmt -w`      | Enforce canonical formatting so generated diffs stay minimal and consistent across sessions.                      |
-| `zena lint` / `zena lint --fix`         | Flag non-idiomatic patterns and apply verified rewrites automatically.                                            |
-| `zena doc <path> -o api.json`           | Extract a package's public signatures and doc comments as structured JSON for agent context.                      |
-| `zena lsp`                              | Run the Zena language server over stdio for IDE diagnostics, hover types, and quick fixes.                        |
+| Command                                 | Purpose in an agent workflow                                                                                         |
+| :-------------------------------------- | :------------------------------------------------------------------------------------------------------------------- |
+| `zena check [--verify[=strict]]`        | Type-check a package and optionally run the SMT verifier to prove contracts and cache results in `zena-proofs.json`. |
+| `zena test [paths...]`                  | Compile and run `*_test.zena` suites in parallel; filter to a single area with `-f <substring>`.                     |
+| `zena build <entry.zena> -o <out.wasm>` | Type-check and compile a module or WASI component (`-g` for debug symbol names).                                     |
+| `zena run <file.zena>`                  | Compile through the cache and execute immediately under Wasmtime; grant host directories explicitly with `--dir`.    |
+| `zena fmt --check` / `zena fmt -w`      | Enforce canonical formatting so generated diffs stay minimal and consistent across sessions.                         |
+| `zena lint` / `zena lint --fix`         | Flag non-idiomatic patterns and apply verified rewrites automatically.                                               |
+| `zena doc <path> -o api.json`           | Extract a package's public signatures and doc comments as structured JSON for agent context.                         |
+| `zena lsp`                              | Run the Zena language server over stdio for IDE diagnostics, hover types, and quick fixes.                           |
 
 ## Practical tips
 
@@ -166,7 +168,8 @@ without assembling third-party plugins:
 
 ## Next
 
+- [Formal Verification](/guide/verification/) — refinement types, check-time flow rules, SMT proofs, and proof caching
 - [Contracts](/guide/contracts/) — preconditions, postconditions, `old()`, and loop invariants
-- [Correctness and Safety](/guide/correctness/) — how Zena layers isolation, memory safety, types, contracts, and tests
+- [Correctness and Safety](/guide/correctness/) — how Zena layers isolation, memory safety, types, contracts, and verification
 - [Built with AI](/development/built-with-ai/) — lessons from building Zena itself with coding agents
 - [Quick Reference](/reference/quick-reference/) — compact syntax summary ideal for agent context

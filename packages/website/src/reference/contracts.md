@@ -624,16 +624,16 @@ A class that implements an interface's method with one it inherits from a
 superclass that does not implement the interface does not check the interface's
 clauses yet ([#1533](https://github.com/elematic/zena/issues/1533)).
 
-## Planned static verification
+## Static verification
 
 Unmarked clauses run in every build, `debug` clauses run under `zena test` and
-`--debug` (`-g`), and `spec` clauses never run. Future work extends the same
-contract surface with compile-time verification (see
-[Contracts Design](/development/design/contracts/)):
+`--debug` (`-g`), and `spec` clauses never run. `zena check --verify` and
+`zena build --verify` pass lowered Open ZIR to Zena's self-hosted SAT/SMT
+verifier to prove clauses across all inputs, report counterexamples for broken
+clauses, omit proved runtime checks from output binaries, and record verified
+results in `zena-proofs.json` (see
+[Formal Verification](/guide/verification/)).
 
-- **Opt-in static verification (`@verify`)**: Discharging `requires`, `ensures`,
-  and `invariant` clauses statically via SMT solvers so proven postconditions and
-  invariants hold for all inputs.
-- **Specification vocabulary in `spec` clauses**: Universal quantifiers
-  (`forall`, `exists`) and specification-only functions, which cannot run and so
-  belong only in clauses that are never emitted.
+Planned extensions to the specification language include universal and
+existential quantifiers (`forall`, `exists`) and specification-only helper
+functions.

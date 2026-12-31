@@ -40,8 +40,14 @@ To add a page: add it to the sidebar with an `outline`, then run
     - Contracts
     - Libraries
     - Borrowed from other languages
+  - ✅ [Install](src/guide/install.md) — `/guide/install/`
+    - Install the CLI
+    - Install the VS Code extension
+    - JavaScript and WebAssembly packages
+    - Download a release by hand
+    - Build from source
   - ✅ [Getting Started](src/guide/getting-started.md) — `/guide/getting-started/`
-    - Install the toolchain
+    - Install Zena
     - Create a project
     - Build and run
     - Editor setup
@@ -92,6 +98,11 @@ To add a page: add it to the sidebar with an `outline`, then run
     - Inheritance and overriding
     - Operator overloading
     - Performance and dispatch
+  - 📝 [Builder Syntax](src/guide/builder-syntax.md) — `/guide/builder-syntax/`
+    - Constructing values with builder syntax
+    - Implementing Builder.construct
+    - Nested children and Builder.entry
+    - Decorated builder expressions
   - ✅ [Control Flow](src/guide/control-flow.md) — `/guide/control-flow/`
     - Expression orientation
     - Conditionals with if and else
@@ -108,6 +119,16 @@ To add a page: add it to the sidebar with an `outline`, then run
     - Maps and Sets
     - Iterating
     - Choosing a collection
+  - ✅ [Dates and Times](src/guide/dates-and-times.md) — `/guide/dates-and-times/`
+    - Concepts
+    - Choosing the right type
+    - Value semantics
+    - Civil dates and times
+    - Exact instants, durations, and monotonic clocks
+    - Parsing and formatting
+    - Time zones and ZonedDateTime
+    - Non-ISO calendars
+    - JavaScript Temporal interop
   - 📝 [Errors](src/guide/errors.md) — `/guide/errors/`
     - Throwing and catching
     - try as an expression
@@ -121,12 +142,25 @@ To add a page: add it to the sidebar with an `outline`, then run
     - Test and debug clauses with debug
     - Runtime checks and ContractError
     - Current limitations and roadmap
+  - ✅ [Formal Verification](src/guide/verification.md) — `/guide/verification/`
+    - Three layers of checking
+    - Refinement types and template literal types
+    - What is always verified at check time
+    - Contracts and spec clauses
+    - Proving with zena check --verify and zena build --verify
+    - Proof caching (zena-proofs.json)
   - ✅ [Async Programming](src/guide/async.md) — `/guide/async/`
     - The async/await model
     - Execution model: Eager start and concurrency
     - Async main
     - Futures and combinators
     - Structured cancellation
+  - ✅ [Parallelism and Workers](src/guide/workers.md) — `/guide/workers/`
+    - Running parallel work with WorkerPool
+    - Typed workers and channels
+    - Structured concurrency and lifecycle
+    - Instance isolation and local var
+    - What is coming next
   - ✅ [Resources and Ownership](src/guide/resources.md) — `/guide/resources/`
     - Managed resources vs ordinary objects
     - The Disposable protocol
@@ -291,7 +325,7 @@ To add a page: add it to the sidebar with an `outline`, then run
   - Type checking and narrowing
   - Runtime evaluation and ContractError
   - Unsupported positions and restrictions
-  - Planned static verification and ghost clauses
+  - Static verification
 - ✅ [Expressions](src/reference/expressions.md) — `/reference/expressions/`
   - Expression-oriented syntax
   - Literals
@@ -547,13 +581,15 @@ To add a page: add it to the sidebar with an `outline`, then run
     - Status of @pure
     - Future user-defined decorators
 - **Toolchain**
-  - 📝 [CLI](src/reference/cli.md) — `/reference/cli/`
+  - ✅ [CLI](src/reference/cli.md) — `/reference/cli/`
     - zena build
     - zena run
     - zena test
     - zena fmt
     - zena lsp
     - Global options
+  - ✅ [Releases](src/reference/releases.md) — `/reference/releases/`
+    - Downloads, checksums and release notes of each release
   - ✅ [Compile Targets](src/reference/compile-targets.md) — `/reference/compile-targets/`
     - Target matrix and capability flags
     - core
@@ -584,43 +620,6 @@ To add a page: add it to the sidebar with an `outline`, then run
 
 - ✅ [Overview](src/api/index.md) — `/api/`
   - Libraries
-- ⚙️ zena:args — `/api/args/`
-- ⚙️ zena:assert — `/api/assert/`
-- ⚙️ zena:async — `/api/async/`
-- ⚙️ zena:bench — `/api/bench/`
-- ⚙️ zena:bigint — `/api/bigint/`
-- ⚙️ zena:cli — `/api/cli/`
-- ⚙️ zena:collections — `/api/collections/`
-- ⚙️ zena:console — `/api/console/`
-- ⚙️ zena:core — `/api/core/`
-- ⚙️ zena:crypto — `/api/crypto/`
-- ⚙️ zena:decimal — `/api/decimal/`
-- ⚙️ zena:encoding — `/api/encoding/`
-- ⚙️ zena:extensions — `/api/extensions/`
-- ⚙️ zena:fetch — `/api/fetch/`
-- ⚙️ zena:fs — `/api/fs/`
-- ⚙️ zena:glob — `/api/glob/`
-- ⚙️ zena:host-setup — `/api/host-setup/`
-- ⚙️ zena:http — `/api/http/`
-- ⚙️ zena:json — `/api/json/`
-- ⚙️ zena:math — `/api/math/`
-- ⚙️ zena:memory — `/api/memory/`
-- ⚙️ zena:path — `/api/path/`
-- ⚙️ zena:process — `/api/process/`
-- ⚙️ zena:random — `/api/random/`
-- ⚙️ zena:regex — `/api/regex/`
-- ⚙️ zena:signals — `/api/signals/`
-- ⚙️ zena:simd — `/api/simd/`
-- ⚙️ zena:stream — `/api/stream/`
-- ⚙️ zena:string — `/api/string/`
-- ⚙️ zena:task — `/api/task/`
-- ⚙️ zena:test — `/api/test/`
-- ⚙️ zena:time — `/api/time/`
-- ⚙️ zena:url — `/api/url/`
-- ⚙️ zena:wasi — `/api/wasi/`
-- ⚙️ zena:wasm — `/api/wasm/`
-- ⚙️ zena:web-elements — `/api/web-elements/`
-- ⚙️ zena:web-templates — `/api/web-templates/`
 
 ## Development
 
@@ -793,4 +792,4 @@ To add a page: add it to the sidebar with an `outline`, then run
 
 ---
 
-90 of 111 pages written; 21 still placeholders.
+96 of 117 pages written; 21 still placeholders.

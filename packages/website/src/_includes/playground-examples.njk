@@ -315,6 +315,82 @@ type V = String | Box<i32>; // OK
 
 </figure>
 
+<figure id="example-refinement-types" category="Types &amp; Data">
+<figcaption>Refinement Types</figcaption>
+
+```zena
+// Structural refinements: literals and flow-proved values need no `as` cast.
+type Positive = i32 where (self > 0);
+type Port = i32 where (self > 0 && self < 65536);
+
+// Template literal types constrain `String` values with zero wrapper cost.
+type Route = `${'GET' | 'POST'} /${String}`;
+
+function formatEndpoint(port: Port, route: Route): String {
+  return `:${port} ${route}`;
+}
+
+function parsePort(n: i32): String {
+  // `is` checks the predicate at run time and narrows `n` to `Port`.
+  if (n is Port) {
+    return formatEndpoint(n, 'GET /health');
+  }
+  return `invalid port: ${n}`;
+}
+
+export function main() {
+  // Literals are verified at compile time with zero runtime check:
+  let port: Port = 8080;
+  let step: Positive = 5;
+  console.log(formatEndpoint(port, 'POST /items'));
+  console.log(`step = ${step}`);
+  console.log(parsePort(443));
+  console.log(parsePort(70000));
+}
+```
+
+</figure>
+
+<figure id="example-builder-syntax" category="Types &amp; Data">
+<figcaption>Builder Syntax</figcaption>
+
+```zena
+import {Builder} from 'zena:core';
+import {HashMap} from 'zena:collections';
+
+final class Point {
+  x: f64;
+  y: f64;
+
+  new [Builder.construct]({props}: {props: {x: f64, y: f64}})
+    : x = props.x, y = props.y;
+}
+
+final class Headers {
+  entries: HashMap<String, String>;
+
+  new [Builder.construct]({entries = new HashMap<String, String>()}: {
+    entries?: HashMap<String, String>,
+  }) : entries = entries;
+}
+
+export function main() {
+  let origin = Point {
+    x: 10.0
+    y: 20.0
+  };
+  let headers = Headers {
+    'Content-Type' => 'application/json'
+    'X-Powered-By' => 'Zena'
+  };
+
+  console.log(`Point(${origin.x}, ${origin.y})`);
+  console.log(headers.entries['Content-Type']);
+}
+```
+
+</figure>
+
 <figure id="example-numbers-and-math" category="Types &amp; Data">
 <figcaption>Numbers &amp; Math</figcaption>
 
@@ -642,6 +718,34 @@ export async function main(): Future<void> {
   let [userTwo, userThree] = await Future.all([userTwoFuture, fetchUser(3)]);
 
   console.log(`${userTwo}, ${userThree}`);
+}
+```
+
+</figure>
+
+<figure id="example-signals" category="Async &amp; Modules">
+<figcaption>Signals</figcaption>
+
+```zena
+import {Computed, State, batch, effect} from 'zena:signals';
+
+export function main() {
+  let price = new State(25);
+  let quantity = new State(2);
+  let total = new Computed(() => price.get() * quantity.get());
+
+  // Effects run immediately and re-run when their tracked signals change.
+  let watcher = effect(() => {
+    console.log(`Total: $${total.get()}`);
+  });
+
+  // `batch` coalesces multiple state updates into a single reaction.
+  batch(() => {
+    price.set(30);
+    quantity.set(4);
+  });
+
+  watcher.dispose();
 }
 ```
 

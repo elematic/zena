@@ -166,12 +166,15 @@ let value = try { parseJson(input) } catch (e) { defaultConfig };
 let checked = if (ok) result else throw new Error('failed');
 ```
 
-## Contracts
+## Contracts and verification
 
 Functions, methods, constructors, and loops can declare `requires`, `ensures`,
-and `invariant` clauses that run at runtime and narrow types in the body:
+and `invariant` clauses (`unmarked`, `debug`, or `spec`), alongside `where`
+refinement types and template literal types:
 
 ```zena
+type Port = i32 where (self > 0 && self < 65536);
+
 function withdraw(balance: i32, amount: i32): i32
   requires (amount > 0 && balance >= amount)
   ensures (result == balance - amount)
@@ -180,7 +183,18 @@ function withdraw(balance: i32, amount: i32): i32
 }
 ```
 
-See [Contracts](/guide/contracts/).
+Local flow rules verify literals and guards on every check, and
+`zena check --verify` / `zena build --verify` prove clauses with Zena's
+self-hosted SMT verifier. See [Contracts](/guide/contracts/) and
+[Formal Verification](/guide/verification/).
+
+## Concurrency and workers
+
+`async`/`await` with `TaskGroup` provides structured concurrency and
+cancellation on a single thread. For multi-core parallelism, `zena:worker`
+provides `WorkerPool` and typed channels (`Sender<T>`, `Receiver<T>`) across
+isolated instances of the same compiled program. See
+[Async Programming](/guide/async/) and [Parallelism and Workers](/guide/workers/).
 
 ## Libraries
 

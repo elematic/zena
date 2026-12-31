@@ -303,6 +303,7 @@ for (let item in items) {
 
 ## Next
 
+- [Parallelism and Workers](/guide/workers/) — multi-core `WorkerPool`, typed channels, and `TaskGroup` cancellation across threads
 - [Control Flow](/guide/control-flow/) — pattern matching, loops, and branching
 - [Errors](/guide/errors/) — exception handling and error propagation
 - [Functions](/guide/functions/) — top-level and arrow function declarations

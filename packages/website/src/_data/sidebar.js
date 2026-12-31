@@ -271,6 +271,18 @@ const guide = [
         ],
       },
       {
+        text: 'Formal Verification',
+        link: '/guide/verification/',
+        outline: [
+          'Three layers of checking',
+          'Refinement types and template literal types',
+          'What is always verified at check time',
+          'Contracts and spec clauses',
+          'Proving with zena check --verify and zena build --verify',
+          'Proof caching (zena-proofs.json)',
+        ],
+      },
+      {
         text: 'Async Programming',
         link: '/guide/async/',
         outline: [
@@ -279,6 +291,17 @@ const guide = [
           'Async main',
           'Futures and combinators',
           'Structured cancellation',
+        ],
+      },
+      {
+        text: 'Parallelism and Workers',
+        link: '/guide/workers/',
+        outline: [
+          'Running parallel work with WorkerPool',
+          'Typed workers and channels',
+          'Structured concurrency and lifecycle',
+          'Instance isolation and local var',
+          'What is coming next',
         ],
       },
       {
@@ -580,7 +603,7 @@ const reference = [
       'Type checking and narrowing',
       'Runtime evaluation and ContractError',
       'Unsupported positions and restrictions',
-      'Planned static verification and ghost clauses',
+      'Static verification',
     ],
   },
   {
