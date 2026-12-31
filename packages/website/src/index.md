@@ -22,8 +22,8 @@ title: Home
       <div class="main">
         <div class="text">
           <h1>Zena</h1>
-          <p class="title">A fast, small, safe language for WebAssembly GC</p>
-          <p class="tagline">TypeScript-familiar syntax with sound types, formal verification, structured concurrency, and direct Wasm GC compilation—for tiny binaries and predictable performance.</p>
+          <p class="title">A fast, familiar, modern, safe language for WebAssembly GC</p>
+          <p class="tagline">TypeScript-like syntax with sound types, expressive data modeling, formal verification, and structured concurrency—compiling directly to tiny Wasm binaries with no bundled runtime.</p>
         </div>
         <div class="actions">
           <div class="action">
