@@ -1,0 +1,48 @@
+// @mode: run
+// @result: 37
+
+// Reading a module accessor whose getter returns `Own<T>` produces a fresh
+// owned value on each read without moving a variable binding; each read
+// disposes independently at scope exit (or when passed to a consuming sink).
+
+import {Own, Disposable} from 'zena:core';
+
+var nextId = 0;
+var disposedSum = 0;
+
+resource class Handle {
+  #id: i32;
+  new(id: i32) : #id = id;
+  id(): i32 { return this.#id; }
+  [Disposable.dispose](this: Own<this>): void {
+    disposedSum += this.#id;
+  }
+}
+
+fresh: Own<Handle> {
+  mutating get {
+    nextId += 10;
+    return new Handle(nextId);
+  }
+}
+
+function consume(h: Own<Handle>): i32 {
+  return h.id();
+}
+
+export function main(): i32 {
+  var sum = 0;
+  {
+    let a = fresh; // Handle(10)
+    let b = fresh; // Handle(20)
+    sum += a.id() + b.id(); // 30
+  }
+  // Both a and b disposed: disposedSum = 30
+  // Reading `fresh` directly into a consuming sink also does not mark `fresh` moved.
+  let c = consume(fresh); // Handle(30) -> disposed inside consume -> disposedSum = 60
+  let d = fresh.id();     // Handle(40) -> d = 40
+  if (sum != 30 || c != 30 || d != 40) {
+    return -1;
+  }
+  return disposedSum - 23; // 60 - 23 = 37
+}
