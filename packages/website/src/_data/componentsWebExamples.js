@@ -47,7 +47,7 @@ const DEMOS = [
       },
       {
         name: 'world.wit',
-        src: 'hello-js/hello-js.wit',
+        src: 'hello-js/world.wit',
         type: 'wit',
       },
       {
@@ -93,7 +93,7 @@ const DEMOS = [
       },
       {
         name: 'web.wit',
-        src: 'web-platform.wit',
+        src: 'web.wit',
         type: 'wit',
       },
       {
@@ -139,7 +139,7 @@ const DEMOS = [
       },
       {
         name: 'web.wit',
-        src: 'web-platform.wit',
+        src: 'web.wit',
         type: 'wit',
       },
       {
@@ -180,7 +180,7 @@ const DEMOS = [
       },
       {
         name: 'web.wit',
-        src: 'web-platform.wit',
+        src: 'web.wit',
         type: 'wit',
       },
       {
@@ -227,7 +227,7 @@ const DEMOS = [
       },
       {
         name: 'web.wit',
-        src: 'web-platform.wit',
+        src: 'web.wit',
         type: 'wit',
       },
       {

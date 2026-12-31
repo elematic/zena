@@ -1,118 +1,148 @@
-// Flat world-level Web Platform WIT bindings for Firefox Nightly's current
-// Component Model prototype (which supports world-level resource/function
-// imports without 0x42 instance types).
+// Shared Web Platform WIT interfaces (`wasm:js`).
 //
-// - `hello-dom` and `dom-app` use plain method names paired with `web-host.js`,
-//   matching the binary subset used by eqrion.github.io/component-demos.
-// - `hello-dom-native` uses `get()`/`set()` accessors and `@external-id`
-//   directly against `globalThis` with no JS shim (still flat world-level,
-//   with no 0x42 instance types).
-//
-// See `web-interfaces.wit` for the multi-interface `wasm:js/global` + `scope`
-// + `console` layout from JS-Reference.md.
+// Each example declares its own `world.wit` importing only the interfaces it
+// uses; the compiler prunes unused resources and methods from emitted
+// components.
 package wasm:js;
 
-world hello-dom {
-  resource dom-token-list {
-    add: func(token: string);
+interface callbacks {
+  resource event-listener {
+    constructor(rep: u64);
   }
-
-  resource element {
-    get-class-list: func() -> dom-token-list;
-    set-text-content: func(value: string);
-  }
-
-  resource html-element {
-    append: func(node: borrow<element>);
-    append-child: func(child: borrow<element>) -> element;
-  }
-
-  resource document {
-    get-body: func() -> option<html-element>;
-    create-element: func(local-name: string) -> element;
-  }
-
-  resource window {
-    get-document: func() -> document;
-  }
-
-  import log: func(msg: string);
-  import get-window: func() -> window;
-
-  export run: func();
 }
 
-world dom-app {
-  resource dom-token-list {
-    add: func(token: string);
-    remove: func(token: string);
+// Web platform types exposed as constructors/prototypes on `globalThis`.
+interface global {
+  use callbacks.{event-listener};
+
+  resource node {
+    node-type: get() -> u16;
+    node-value: get() -> option<string>;
+    node-value: set(value: option<string>);
+    parent-node: get() -> option<node>;
+    next-sibling: get() -> option<node>;
+    remove-child: func(child: borrow<node>);
   }
 
-  resource element {
-    get-class-list: func() -> dom-token-list;
-    set-id: func(value: string);
-    set-class-name: func(value: string);
-    set-text-content: func(value: string);
-    get-child-element-count: func() -> u32;
-    get-first-element-child: func() -> option<element>;
-    get-attribute: func(qualified-name: string) -> option<string>;
-    set-attribute: func(qualified-name: string, value: string);
-    remove-attribute: func(qualified-name: string);
-    append: func(node: borrow<element>);
-    append-child: func(child: borrow<element>) -> element;
+  resource comment {
+    node-value: get() -> option<string>;
+    node-value: set(value: option<string>);
+    parent-node: get() -> option<node>;
+    next-sibling: get() -> option<node>;
+    before: func(node: borrow<node>);
+    @external-id("before")
+    before-comment: func(node: borrow<comment>);
+    @external-id("before")
+    before-fragment: func(node: borrow<document-fragment>);
     remove: func();
   }
 
-  resource html-element {
-    append: func(node: borrow<element>);
-    append-child: func(child: borrow<element>) -> element;
+  resource document-fragment;
+
+  resource tree-walker {
+    next-node: func() -> option<node>;
   }
 
-  resource document {
-    set-title: func(value: string);
-    get-body: func() -> option<html-element>;
-    create-element: func(local-name: string) -> element;
-    get-element-by-id: func(element-id: string) -> option<element>;
+  resource event {
+    %type: get() -> string;
+    target: get() -> option<node>;
+    prevent-default: func();
   }
 
-  resource window {
-    get-document: func() -> document;
-  }
-
-  import log: func(msg: string);
-  import get-window: func() -> window;
-
-  export mount: func();
-  export increment: func();
-  export decrement: func();
-  export add-item: func(label: string);
-  export clear-items: func();
-}
-
-world hello-dom-native {
   resource DOM-token-list {
-    @external-id("add")
-    add-two: func(token1: string, token2: string);
+    add: func(token: string);
+    remove: func(token: string);
+    toggle: func(token: string) -> bool;
+  }
+
+  resource HTML-template-element {
+    inner-HTML: get() -> string;
+    inner-HTML: set(value: string);
+    content: get() -> document-fragment;
+  }
+
+  resource HTML-input-element {
+    id: get() -> string;
+    id: set(value: string);
+    %type: get() -> string;
+    %type: set(value: string);
+    placeholder: get() -> string;
+    placeholder: set(value: string);
+    value: get() -> string;
+    value: set(value: string);
+    focus: func();
   }
 
   resource element {
+    id: get() -> string;
+    id: set(value: string);
+    class-name: get() -> string;
+    class-name: set(value: string);
     class-list: get() -> DOM-token-list;
     text-content: get() -> option<string>;
     text-content: set(value: option<string>);
+    child-element-count: get() -> u32;
+    first-element-child: get() -> option<element>;
+    has-attribute: func(qualified-name: string) -> bool;
+    set-attribute: func(qualified-name: string, value: string);
+    remove-attribute: func(qualified-name: string);
+    append: func(node: borrow<element>);
+    @external-id("append")
+    append-input: func(node: borrow<HTML-input-element>);
+    @external-id("append")
+    append-node: func(node: borrow<node>);
+    @external-id("append")
+    append-comment: func(node: borrow<comment>);
+    @external-id("append")
+    append-fragment: func(node: borrow<document-fragment>);
+    remove: func();
+    add-event-listener: func(%type: string, listener: borrow<event-listener>);
   }
 
   resource HTML-element {
     append: func(node: borrow<element>);
-    append-child: func(child: borrow<element>) -> element;
   }
 
   resource document {
+    title: get() -> string;
+    title: set(value: string);
     body: get() -> option<HTML-element>;
     create-element: func(local-name: string) -> element;
+    @external-id("createElement")
+    create-input: func(local-name: string) -> HTML-input-element;
+    @external-id("createElement")
+    create-template: func(local-name: string) -> HTML-template-element;
+    create-text-node: func(data: string) -> node;
+    create-comment: func(data: string) -> comment;
+    import-node: func(node: borrow<document-fragment>, deep: bool) -> document-fragment;
+    create-tree-walker: func(root: borrow<node>, what-to-show: u32) -> tree-walker;
+    get-element-by-id: func(element-id: string) -> option<element>;
+    @external-id("getElementById")
+    get-input-by-id: func(element-id: string) -> option<HTML-input-element>;
   }
+}
 
-  @external-id("document")
-  import global-document: get() -> document;
+interface cast {
+  use global.{node, comment, element, HTML-input-element, document-fragment};
 
-  export run: func();
+  node-to-element: func(v: borrow<node>) -> element;
+  node-to-comment: func(v: borrow<node>) -> comment;
+  node-to-input: func(v: borrow<node>) -> HTML-input-element;
+  fragment-to-node: func(v: borrow<document-fragment>) -> node;
+  element-to-node: func(v: borrow<element>) -> node;
+}
+
+// Own properties on JavaScript's `globalThis` (such as `globalThis.document`).
+//
+// Separated from `interface global` only because WIT forbids a type
+// (`resource document`) and a getter (`document: get()`) from sharing a name
+// in the same interface. Worlds import this with `@external-id("wasm:js/global")`
+// so the host binds it to the same `globalThis` object.
+interface globals {
+  use global.{document as document-type};
+  document: get() -> document-type;
+}
+
+interface console {
+  log: func(msg: string);
 }
