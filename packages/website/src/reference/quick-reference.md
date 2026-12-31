@@ -209,7 +209,9 @@ Code that runs in a worker may use only `local` variables and constants. A
 function sent to a worker (`pool.run(() => …)`, `pool.map(items, f)`,
 `spawn(f)`) is an error when it, or anything it calls, reads or assigns another
 library variable or `static` field whose value can change: a `var`, or a `let`
-that holds something assignable, such as a `HashMap`.
+that holds something assignable, such as a `HashMap`. A `let` whose initializer
+calls a host function, such as `let started = now()`,
+counts too: each instance initializes its own.
 
 ```zena
 var hashed = 0;

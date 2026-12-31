@@ -1504,7 +1504,30 @@ declaration is `local`. A value can change when the declaration is a
 `var`, and when it is a `let` whose value has something assignable in
 it, such as a `HashMap` or an object with a `var` field. A `let` of a
 number, a `String` or a record of them is a constant, and any code may
-read it.
+read it, with one exception. A `let` is initialized in each instance,
+when the instance first reads it. So a `let` whose initializer calls a
+host function, itself or in a function it calls, has a value of its
+own in each instance, and code that runs in a worker may read it only
+when it is `local`:
+
+```zena
+let started = now(); // the time at which each instance first read it
+
+// error: 'elapsed' crosses to another instance, and it reads
+// 'started', whose initializer calls 'now', which is a host function.
+// Each instance has its own 'started'. Declare it 'local let' if that
+// is meant.
+await pool.run(elapsed);
+```
+
+An initializer that calls no host function is a constant whatever else
+it does: `let shout = 'abc'.toUpperCase()` is the same string in every
+instance. Creating an `Error` does not count as a host call, so an
+initializer that can throw is a constant too, and neither does a host
+function whose result depends on its arguments alone, such as the
+string operations of a JavaScript host. A `let` initialized from a
+`local` variable (`let first = requests`) is not reported, though each
+instance reads its own `requests`.
 
 ```zena
 var hashed = 0;
