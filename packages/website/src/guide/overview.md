@@ -190,10 +190,9 @@ integrated SMT verifier. See [Contracts](/guide/contracts/) and
 
 ## Concurrency and workers
 
-`async`/`await` with `TaskGroup` provides structured concurrency and
-scoped cancellation on a single thread. For multi-core parallelism,
-`zena:worker` provides `WorkerPool` and typed channels (`Sender<T>`,
-`Receiver<T>`) across isolated instances of the same compiled program. See
+`async`/`await` provides structured concurrency and scoped cancellation on a
+single thread. For multi-core parallelism, `zena:worker` adds isolated workers,
+worker pools, and typed message passing. See
 [Concurrency Overview](/guide/concurrency/), [Async Programming](/guide/async/),
 and [Workers](/guide/workers/).
 

@@ -7,21 +7,21 @@ statusType: warning
 
 ::: warning In Progress Feature
 
-Typed workers, `Sendable` encoding, `WorkerPool`, and structured lifecycle
-management (`TaskGroup` cancellation, automatic cleanup, `killAfter`) work on
-the `zena` / Wasmtime host. Typed remote worker object APIs, browser and
-Node.js host support, and zero-copy buffer sharing are in progress or planned.
+Typed workers, `Sendable` messaging, `WorkerPool`, and structured lifecycle
+management (scoped cancellation, automatic cleanup, and hard timeouts) work in
+the `zena` CLI. Typed remote worker object APIs, browser and Node.js host
+support, and zero-copy buffer sharing are in progress or planned.
 
 :::
 
 While [`async` and `await`](/guide/async/) run concurrently on a single thread,
-**workers** (`zena:worker`) run CPU-bound work in parallel across OS threads.
-Each worker is an isolated WebAssembly instance of the same compiled program.
+**workers** (`zena:worker`) run CPU-bound work in parallel across threads with
+isolated state and no shared-memory data races.
 
-Because every worker runs an instance of the same `.wasm` program, there is no
-separate worker bundle to build and no manual serialization protocol to keep in
-sync. The parent and its workers share the exact same types and functions, and
-the compiler generates encoders and decoders for every `Sendable` type.
+Workers run directly from your existing program—there is no separate worker
+bundle to build and no manual serialization protocol to maintain. Both sides
+share the exact same types and functions, and Zena handles transferring
+`Sendable` values automatically.
 
 ## Running parallel work with `WorkerPool`
 
@@ -99,15 +99,14 @@ export async function main(): Future<void> {
 
 Key properties of typed channels:
 
-- **Compiler-generated codecs.** Primitives, strings, enums, tuples, records,
-  arrays, standard library collections (`GrowableArray`, `HashMap`, `HashSet`,
-  `Box`), `Option`, `Result`, `Error` subclasses, sealed hierarchies, and
-  classes implementing `Sendable` encode and decode directly through linear
-  memory, preserving object identity and cycles.
-- **Channel ends can move.** `Sender<T>` and `Receiver<T>` are affine
-  `resource class` handles. You can include an `Own<Sender<Reply>>` inside a
-  message to send a reply channel to another worker; ownership moves to the
-  receiver and the sender can no longer use that handle.
+- **Rich typed messages.** Primitives, strings, enums, tuples, records, arrays,
+  standard library collections (`GrowableArray`, `HashMap`, `HashSet`, `Box`),
+  `Option`, `Result`, `Error` subclasses, sealed hierarchies, and classes
+  implementing `Sendable` transfer automatically while preserving object
+  identity and cycles.
+- **Transferable channel ends.** You can include an `Own<Sender<Reply>>` inside
+  a message to send a reply channel to another worker. Ownership moves to the
+  receiver, so the sender can no longer use that handle.
 - **Async iteration.** Both `Receiver<T>` and `Worker<In, Out>` work directly
   with `for await`.
 
@@ -145,8 +144,8 @@ workers:
 
 ## Instance isolation and `local var`
 
-Each worker has its own Wasm GC heap and its own copy of every module variable.
-To make per-instance state explicit, mutable library variables accessed from
+Each worker has its own isolated heap and its own copy of every module variable.
+To make per-worker state explicit, mutable library variables accessed from
 worker code are declared with `local var`:
 
 ```zena

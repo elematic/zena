@@ -282,8 +282,8 @@ Zena pairs runtime contracts with two tiers of compile-time verification (see
   `zena build --verify` run Zena's integrated SMT verifier, reporting concrete
   counterexamples for broken clauses, stripping proved runtime checks from
   output binaries, enforcing zero-runtime-error strict mode under
-  `--verify=strict`, and caching proved verdicts in `zena-proofs.json` for fast
-  incremental and cross-package builds.
+  `--verify=strict`, and caching proved verdicts for fast incremental and
+  cross-package builds.
 
 ### Built-in testing
 

@@ -91,8 +91,8 @@ Plain `where` refinements are structural (`Positive` is assignable to
 `NonNegative`). Adding `distinct` creates a nominal barrier so `UserId` cannot
 be passed where another `i32` refinement is expected.
 
-**Template literal types** constrain `String` values with the same zero-cost
-erasure:
+**Template literal types** constrain `String` values with no wrapper
+allocation:
 
 ```zena
 type Route = `${'GET' | 'POST'} /${String}`;
@@ -208,8 +208,7 @@ SMT verification should not slow down every edit or force downstream consumers
 to re-prove their dependencies.
 
 When `zena check --verify` succeeds on a package with zero faults, it records
-proved verdicts keyed by source and semantic hashes in `zena-proofs.json`
-beside `zena-package.json`:
+proved verdicts in `zena-proofs.json` beside `zena-package.json`:
 
 - **Fast incremental checks.** Unchanged functions match their recorded hash
   and skip the solver.

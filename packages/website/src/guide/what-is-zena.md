@@ -115,28 +115,23 @@ In Zena, control flow constructs are expressions. `if`, `match`, `try`/`catch`,
 `throw`, `return`, `continue`, and `break` all produce values, allowing you to
 write concise, declarative code without temporary mutable variables.
 
-### Unboxed value types and zero-allocation optimizations
+### Unboxed value types and zero-allocation data
 
 Records and tuples have value semantics, and inline tuples compile directly to
 WebAssembly multi-value returns with zero heap allocation. Core APIs use this
 extensively: `Map.get()` returns `(found, value)` and `Iterator.next()` returns
-`(hasValue, value)` without allocating wrapper objects. In the ZIR optimizer,
-scalar replacement of aggregates (SRoA) and argument explosion decompose
-short-lived records and structs into scalar locals and registers across calls
-and loops.
+`(hasValue, value)` without allocating wrapper objects, and compiler
+optimizations eliminate short-lived record allocations automatically.
 
-### Structured concurrency and multi-core workers
+### Structured concurrency and workers
 
-Async functions return `Future<T>` and suspend explicitly at `await` points.
-`TaskGroup` provides structured concurrency with ambient cancellation through a
-dedicated channel, triggering cleanup in `cancel` and `finally` blocks while
-`shielded` blocks protect critical unwind operations.
+Async functions return `Future<T>` and suspend explicitly at `await` points,
+with scoped cancellation flowing through a dedicated channel (`cancel` and
+`finally` blocks, plus `shielded` cleanup).
 
-For CPU-bound parallelism, `zena:worker` runs isolated WebAssembly instances of
-the same compiled program across OS threads. `WorkerPool` runs sendable
-closures and functions with `run` and `map`, while `spawn` starts long-lived
-workers communicating over typed channels (`Sender<T>`, `Receiver<T>`) with
-compiler-generated codecs and `TaskGroup` cancellation propagation. See
+For CPU-bound parallelism, `zena:worker` runs isolated workers across threads
+with worker pools, rich typed message passing, automatic cleanup on scope exit,
+and cancellation propagation from enclosing task groups. See
 [Concurrency](/guide/concurrency/) and [Workers](/guide/workers/).
 
 ### Resource management and ownership
@@ -165,24 +160,20 @@ functional patterns fit naturally into everyday code.
 ### Contracts and formal verification <span class="badge warning">In progress</span>
 
 First-class contract clauses (`requires`, `ensures` with `result` and `old()`,
-and loop `invariant`) and refinement types (`where` predicates and template
-literal types) attach correctness guarantees directly to signatures and types.
-Unmarked clauses run at runtime (throwing `ContractError`), `debug` clauses run
-in `zena test` and `-g` builds, and `spec` clauses are proved statically and
-never emitted. Value Analysis runs on every check, while
+and loop `invariant`) and refinement types attach correctness guarantees
+directly to signatures and types. Unmarked clauses run at runtime, `debug`
+clauses run in tests and debug builds, and `spec` clauses are proved statically
+and never emitted. Value Analysis runs on every check, while
 `zena check --verify` and `zena build --verify` invoke Zena's integrated SMT
 verifier to prove clauses, eliminate proved runtime checks, enforce strict
-zero-runtime-error mode (`--verify=strict`), and cache proofs in
-`zena-proofs.json`. See [Formal Verification](/guide/verification/) and
-[Contracts](/guide/contracts/).
+zero-runtime-error mode, and cache proofs. See
+[Formal Verification](/guide/verification/) and [Contracts](/guide/contracts/).
 
 ### Builder syntax, signals, and tail calls
 
-Zena also includes first-class builder syntax (`Builder.construct` and
-`Builder.entry`) for declarative trees and configs, fine-grained reactive
-signals (`zena:signals` with `State`, `Computed`, `Effect`, and `@signal`), and
-explicit tail calls (`tail return`) compiling directly to WebAssembly's
-`return_call` instructions.
+Zena also includes first-class builder syntax for declarative trees and
+configs, fine-grained reactive signals (`zena:signals`), and explicit tail
+calls (`tail return`) for constant-space recursion.
 
 ### Units of measure <span class="badge info">Planned</span>
 
@@ -193,11 +184,10 @@ dimensional mismatches into compile errors.
 ## Where the project stands
 
 Zena is under active development and is **not yet ready for production use**.
-The entire toolchain—compiler, ZIR optimizer, serializable `.zir` cache, static
-verifier, formatter, linter, test and benchmark runners, Zebra build system,
-WIT parser, language server, and this website's server—is self-hosted in Zena.
-Work is focused on expanding formal verification, multi-core worker APIs,
-component model integration, and optimizations.
+The toolchain—compiler, verifier, formatter, linter, test and benchmark
+runners, build system, package manager, and language server—is written in Zena
+and passes its portable test suites. Work is focused on expanding formal
+verification, worker APIs, component model integration, and optimizations.
 
 → Read the [Status and Roadmap](/development/roadmap/) for details on what is
 implemented today and what is coming next.

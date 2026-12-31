@@ -184,8 +184,7 @@ Zena tries to make as many mistakes as possible into compile errors.
   in signatures. Value Analysis verifies literals and guards on every
   check, while `zena check --verify` and `zena build --verify` run Zena's
   integrated SMT verifier to prove clauses, strip proved runtime checks, and
-  cache proofs in `zena-proofs.json`
-  ([Formal Verification](/guide/verification/)).
+  cache proofs ([Formal Verification](/guide/verification/)).
 
 Numeric unit types are next on that path, so that adding meters to feet is a
 compile error rather than a post-mortem.

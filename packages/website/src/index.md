@@ -323,7 +323,7 @@ console.log(join(results.map((r) => `${r}`), ', '));
               <div class="icon">✓</div>
               <h2 class="title">Formal verification</h2>
             </div>
-            <p class="details">Built-in contracts and refinement types combine always-on value analysis with an integrated SMT solver that proves <code>spec</code> clauses, strips proved runtime checks, and caches proofs.</p>
+            <p class="details">Contracts and refinement types combine always-on value analysis with an integrated SMT verifier that proves properties at build time, strips proved checks, and caches proofs.</p>
             <div class="link-text">
               <p class="link-text-value">Verification <span class="icon-arrow-right link-text-icon"></span></p>
             </div>
@@ -379,7 +379,7 @@ console.log(join(results.map((r) => `${r}`), ', '));
               <div class="icon">🛠️</div>
               <h2 class="title">Unified toolchain</h2>
             </div>
-            <p class="details">Compiler, verifier, formatter, linter, test and benchmark runners, build system, WIT parser, LSP, and this site's server—all written in Zena and running on WebAssembly.</p>
+            <p class="details">Compiler, verifier, formatter, linter, test and benchmark runners, build system, package manager, and language server in a single CLI.</p>
             <div class="link-text">
               <p class="link-text-value">Zena CLI <span class="icon-arrow-right link-text-icon"></span></p>
             </div>
@@ -453,30 +453,30 @@ that elevate everyday safety, performance, and developer ergonomics:
         <h3 class="differentiator-title">Contracts, Refinement Types &amp; Formal Verification</h3>
         <span class="badge warning">In progress</span>
       </div>
-      <p class="differentiator-contrast">Preconditions, postconditions, loop invariants, and <code>where</code> refinements checked by local flow rules and an integrated SMT solver.</p>
-      <p class="differentiator-desc">Literals and local flow rules verify at check time with zero solver overhead. <code>zena check --verify</code> and <code>zena build --verify</code> prove <code>spec</code> clauses, strip proved runtime checks, enforce zero-runtime-error strict mode, and cache proofs in <code>zena-proofs.json</code>. <a href="/guide/verification/">Read the guide &rarr;</a></p>
+      <p class="differentiator-contrast">Express value constraints and function behavior directly in your code, checked at runtime or proved at build time.</p>
+      <p class="differentiator-desc">Refinement types and contract clauses (<code>requires</code>, <code>ensures</code>, <code>invariant</code>) are checked by fast, always-on value analysis, with an integrated SMT verifier that proves properties across all inputs, removes proved runtime checks, and caches proofs. <a href="/guide/verification/">Read the guide &rarr;</a></p>
     </div>
   </div>
   <div class="differentiator-item">
     <div class="differentiator-icon" aria-hidden="true">🧵</div>
     <div class="differentiator-content">
       <div class="differentiator-header">
-        <h3 class="differentiator-title">Structured Concurrency &amp; Multi-Core Workers</h3>
+        <h3 class="differentiator-title">Structured Concurrency &amp; Workers</h3>
         <span class="badge warning">In progress</span>
       </div>
-      <p class="differentiator-contrast">First-class async cancellation plus isolated multi-threaded workers running the same compiled program.</p>
-      <p class="differentiator-desc"><code>TaskGroup</code> cancellation flows through a dedicated language channel with <code>cancel</code> and <code>shielded</code> blocks—and propagates into OS-thread workers. <code>WorkerPool</code> and typed channels exchange <code>Sendable</code> classes and closures with compiler-generated codecs and zero shared-memory data races. <a href="/guide/workers/">Read the guide &rarr;</a></p>
+      <p class="differentiator-contrast">Scoped async cancellation paired with multi-core workers and rich typed message passing.</p>
+      <p class="differentiator-desc">Cancellation flows through a dedicated language channel with <code>cancel</code> and <code>shielded</code> blocks—and propagates into background workers. Worker pools and typed channels pass classes, collections, and closures across threads with no shared-memory data races. <a href="/guide/concurrency/">Read the guide &rarr;</a></p>
     </div>
   </div>
   <div class="differentiator-item">
     <div class="differentiator-icon" aria-hidden="true">⚡</div>
     <div class="differentiator-content">
       <div class="differentiator-header">
-        <h3 class="differentiator-title">Value Types &amp; Zero-Allocation Optimizations</h3>
+        <h3 class="differentiator-title">Value Types &amp; Zero-Allocation Data</h3>
         <span class="badge success">Complete</span>
       </div>
-      <p class="differentiator-contrast">Records, tuples, and multi-value returns without heap allocation overhead.</p>
-      <p class="differentiator-desc">Records and tuples have value semantics, and ZIR optimizations—scalar replacement of aggregates (SRoA), argument explosion, and WebAssembly multi-value returns—eliminate allocations across calls and loops. Unboxed value classes are next. <a href="#value-types">Learn more &darr;</a></p>
+      <p class="differentiator-contrast">Return multiple values and pass structured data without heap allocation overhead.</p>
+      <p class="differentiator-desc">Records and tuples have value semantics, passing unboxed across calls and multi-value returns while the optimizer eliminates short-lived allocations. Unboxed value classes are planned next. <a href="#value-types">Learn more &darr;</a></p>
     </div>
   </div>
   <div class="differentiator-item">
@@ -720,17 +720,16 @@ asynchronous cleanup completes safely.
 <details id="workers">
   <summary>Workers <span class="badge warning">In progress</span></summary>
 
-Zena runs parallel CPU-bound work across OS threads using isolated WebAssembly
-instances of the same compiled program (`zena:worker`).
+Zena runs CPU-bound work in parallel across threads using isolated workers
+(`zena:worker`) with no shared-memory data races.
 
-- **`WorkerPool`**: Run sendable closures and top-level functions across a pool
-  with `pool.run` and `pool.map`, copying captured values automatically.
-- **Typed channels**: `spawn` starts long-lived workers exchanging `Sendable`
-  values over `Sender<T>` and `Receiver<T>` with compiler-generated encoders
-  and decoders, including moving channel ends between workers.
-- **Structured lifecycle**: Workers are affine `resource class`es that clean up
-  automatically on scope exit, inherit `TaskGroup` cancellation, propagate
-  errors on `join()`, and support optional `killAfter` timeouts.
+- **Worker pools**: Run closures and top-level functions across a pool with
+  `pool.run` and `pool.map`, copying captured values automatically.
+- **Typed channels**: Start long-lived workers exchanging classes, collections,
+  records, errors, and even channel endpoints over typed channels.
+- **Structured lifecycle**: Workers shut down automatically on scope exit,
+  inherit cancellation from enclosing task groups, propagate errors on `join()`,
+  and support hard timeouts.
 
 Upcoming phases add typed remote worker object APIs, browser and Node.js host
 support, and zero-copy sharing. See the [Workers guide](/guide/workers/).
@@ -781,13 +780,11 @@ Future additions include typed arrays and SIMD operations on them.
 </details>
 
 <details id="value-types">
-  <summary>Value types &amp; zero-allocation optimizations</summary>
+  <summary>Value types &amp; zero-allocation data</summary>
 
-Records and tuples have value semantics and pass unboxed across `inline`
-parameters, `let` bindings, and multi-value returns. In the ZIR optimizer,
-scalar replacement of aggregates (SRoA) and argument explosion automatically
-decompose short-lived records and structs into scalar locals and registers,
-eliminating heap allocations without requiring manual annotations.
+Records and tuples have value semantics and pass unboxed across calls and
+multi-value returns, while compiler optimizations eliminate short-lived heap
+allocations automatically.
 
 Planned work adds nominal unboxed value classes, flattened composite fields in
 structs and arrays, and a Struct-of-Arrays (SoA) container for data-oriented
@@ -831,17 +828,16 @@ and an integrated SMT verifier:
 - **Contracts (`requires`, `ensures`, `invariant`)**: Attach preconditions,
   postconditions (with `result` and `old()`), and loop invariants to functions,
   methods, constructors, closures, and loops. Unmarked clauses run in every
-  build (throwing `ContractError`), `debug` clauses run in `zena test` and `-g`
-  builds, and `spec` clauses are proved statically and never emitted.
-- **Refinement &amp; template literal types**: `where` predicates and string
-  pattern types constrain values with zero wrapper allocation. Literals and
-  local flow rules verify at check time; unproved boundaries require an
-  explicit guard (`is`), cast (`as`), or `spec assert`.
-- **SMT verification &amp; proof caching**: `zena check --verify` and
-  `zena build --verify` prove clauses across arithmetic, loops, fields, arrays,
-  and calls, eliminate proved runtime checks from output binaries, support
-  zero-runtime-error strict mode (`--verify=strict`), and record source-hashed
-  proofs in `zena-proofs.json` for fast incremental and cross-package builds.
+  build, `debug` clauses run in tests and debug builds, and `spec` clauses are
+  proved statically and never emitted.
+- **Refinement &amp; template literal types**: Constrain numbers, records, and
+  strings directly in the type system with no wrapper allocation. Literals and
+  local checks verify at check time; unproved boundaries require an explicit
+  `is` check or `as` cast.
+- **Build-time verification &amp; proof caching**: Opt into SMT verification to
+  prove clauses across all inputs, eliminate proved runtime checks, enforce
+  zero-runtime-error strict mode, and cache proofs for fast incremental and
+  cross-package builds.
 
 See the [Formal Verification guide](/guide/verification/) and
 [Contracts guide](/guide/contracts/).
@@ -869,10 +865,9 @@ system.
   <summary>Builder syntax &amp; declarative APIs</summary>
 
 Zena supports type-checked tagged template literals for embedded languages like
-HTML, SVG, CSS, and SQL, as well as first-class builder syntax
-(`Builder.construct` and `Builder.entry`) for constructing nested objects,
-style rules, and UI trees with comma-free properties, spreads, and typed
-children.
+HTML, SVG, CSS, and SQL, as well as first-class builder syntax for constructing
+nested objects, style rules, and UI trees with comma-free properties, spreads,
+and typed children.
 
 </details>
 
