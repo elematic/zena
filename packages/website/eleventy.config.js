@@ -201,6 +201,53 @@ export default async function (eleventyConfig) {
     '../zenafx/out/shell-bin/zebra.wasm': 'demos/shell/bin/zebra.wasm',
     '../cli/out/zena.wasm': 'demos/shell/bin/zena.wasm',
   });
+  // Prebuilt standalone WebAssembly Component browser demos at
+  // `/demos/components-web/standalone/` (paired with the live playground at
+  // `/demos/components-web/`).
+  eleventyConfig.addPassthroughCopy({
+    '../../examples/components-web/index.html':
+      'demos/components-web/standalone/index.html',
+    '../../examples/components-web/style.css':
+      'demos/components-web/standalone/style.css',
+    '../../examples/components-web/web-host.js':
+      'demos/components-web/standalone/web-host.js',
+    '../../examples/components-web/hello-js/index.html':
+      'demos/components-web/standalone/hello-js/index.html',
+    '../../examples/components-web/hello-js/main.js':
+      'demos/components-web/standalone/hello-js/main.js',
+    '../../examples/components-web/hello-js/hello-js.wasm':
+      'demos/components-web/standalone/hello-js/hello-js.wasm',
+    '../../examples/components-web/hello-dom/index.html':
+      'demos/components-web/standalone/hello-dom/index.html',
+    '../../examples/components-web/hello-dom/main.js':
+      'demos/components-web/standalone/hello-dom/main.js',
+    '../../examples/components-web/hello-dom/hello-dom.wasm':
+      'demos/components-web/standalone/hello-dom/hello-dom.wasm',
+    '../../examples/components-web/dom-app/index.html':
+      'demos/components-web/standalone/dom-app/index.html',
+    '../../examples/components-web/dom-app/main.js':
+      'demos/components-web/standalone/dom-app/main.js',
+    '../../examples/components-web/dom-app/dom-app.wasm':
+      'demos/components-web/standalone/dom-app/dom-app.wasm',
+    '../../examples/components-web/hello-dom-native/index.html':
+      'demos/components-web/standalone/hello-dom-native/index.html',
+    '../../examples/components-web/hello-dom-native/main.js':
+      'demos/components-web/standalone/hello-dom-native/main.js',
+    '../../examples/components-web/hello-dom-native/hello-dom-native.wasm':
+      'demos/components-web/standalone/hello-dom-native/hello-dom-native.wasm',
+    '../../examples/components-web/hello-dom-zero-js/index.html':
+      'demos/components-web/standalone/hello-dom-zero-js/index.html',
+    '../../examples/components-web/hello-dom-zero-js/hello-dom-zero-js.wasm':
+      'demos/components-web/standalone/hello-dom-zero-js/hello-dom-zero-js.wasm',
+    '../../examples/components-web/zero-js/index.html':
+      'demos/components-web/standalone/zero-js/index.html',
+    '../../examples/components-web/zero-js/zero-js.wasm':
+      'demos/components-web/standalone/zero-js/zero-js.wasm',
+    '../../examples/components-web/templates/index.html':
+      'demos/components-web/standalone/templates/index.html',
+    '../../examples/components-web/templates/templates.wasm':
+      'demos/components-web/standalone/templates/templates.wasm',
+  });
 
   /* Search index & precompression ---------------------------------------- */
 
