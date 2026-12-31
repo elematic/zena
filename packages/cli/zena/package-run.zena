@@ -24,7 +24,7 @@ import {
   PackageStepRunner,
   StepExecution,
 } from 'zebra/builder';
-import { joinWorkspace, withRoot } from 'zebra/fs-util';
+import { withRoot } from 'zebra/fs-util';
 import { appendShellArgs } from 'zebra/shell';
 import { compilerFingerprint } from './compile.zena';
 import { Options, cliModule, parallelism, stdlibDir, workspaceRoot } from './env.zena';
@@ -38,8 +38,6 @@ function createStandalonePackageGroups(limit: i32) {
 }
 
 function packageCheckArgs(
-  packageDir: String,
-  entries: Array<String>,
   target: String,
   emitZir: boolean,
 ) {
@@ -53,18 +51,10 @@ function packageCheckArgs(
     args.push('--target');
     args.push(target);
   }
-  for (let item in entries) {
-    if (item.startsWith('zena:')) {
-      args.push(item);
-    } else {
-      args.push(joinWorkspace(packageDir, item));
-    }
-  }
   return args;
 }
 
 function formatPackageLabel(
-  entries: Array<String>,
   targets: Array<String>,
   emitZir: boolean,
 ) {
@@ -75,9 +65,6 @@ function formatPackageLabel(
   if (targets.length == 1) {
     args.push('--target');
     args.push(targets[0]);
-  }
-  for (let e in entries) {
-    args.push(e);
   }
   let base = appendShellArgs('zena check', args);
   if (targets.length > 1) {
@@ -147,7 +134,7 @@ export class CliPackageStepRunner implements PackageStepRunner {
     queueId: i32,
   ): Future<RunResult> {
     let permit = await groups.acquire(buildGroup, queueId);
-    let args = packageCheckArgs(request.packageDir, request.entries, target, request.emitZir);
+    let args = packageCheckArgs(target, request.emitZir);
     return try {
       await runModule(activeCli.value, {
         args: args,
@@ -169,17 +156,15 @@ export class CliPackageStepRunner implements PackageStepRunner {
 
   async runPackage(request: PackageStepRequest): Future<StepExecution> {
     let startNs = monotonic() as i64;
-    let label = formatPackageLabel(request.entries, request.targets, request.emitZir);
+    let label = formatPackageLabel(request.targets, request.emitZir);
     let activeCli = await this.#activeCliModule();
     let envOverrides = new GrowableArray<(String, String)>();
     for (let pair in request.env) {
       envOverrides.push(pair);
     }
-    // When no explicit entries are given, `zena check` inspects `userCwd()`
-    // to locate the package manifest in `request.packageDir`.
-    if (request.entries.length == 0) {
-      envOverrides.push(('ZENA_CWD', withRoot(request.root, request.packageDir)));
-    }
+    // `zena check` inspects `userCwd()` to locate the package manifest in
+    // `request.packageDir`.
+    envOverrides.push(('ZENA_CWD', withRoot(request.root, request.packageDir)));
     let compiler = request.compiler;
     if (compiler != null) {
       envOverrides.push(('ZENA_COMPILER_WASM', withRoot(request.root, compiler)));
