@@ -2,8 +2,7 @@
 
 The static verifier for Zena: it proves, without running a program, that
 a clause a function states holds on every call. The design is
-[docs/design/verifier.md](../../docs/design/verifier.md). This is its
-first version, and it does a small part of that design.
+[docs/design/verifier.md](../../docs/design/verifier.md).
 
 ```zena
 export function next(n: i32): i32
@@ -142,7 +141,7 @@ What it calls a fault depends on the clause:
   knowing something. A `spec requires` is the exception inside its
   own function: the body supposes it, and proving it is each caller's
   part, which the verifier asks about at each call.
-- **A `static` or `debug` clause is proved only where its condition
+- **A `spec` or `debug` clause is proved only where its condition
   has a value.** The condition `div(total, n) >= 0` has none when `n`
   is 0, and `values[i] > 0` has none when `i` is not an index. A build
   that runs a clause stops there. A build that does not run it goes
@@ -183,13 +182,13 @@ for (let result in verifier.results) {
 
 ## What it proves today
 
-An `ensures` clause, unmarked, `debug` or `static`, of a function whose
+An `ensures` clause, unmarked, `debug` or `spec`, of a function whose
 body works on `i32` and `i64` values, on the fields of objects, on
 module variables and on arrays: arithmetic, comparisons, bitwise
 operations, shifts, conversions between the two widths, `if`, `&&` and
 `||`, early returns, field reads and writes, reads of and assignments
 to module variables, an array's length and its elements, and `===` and
-`!==` of references. The function's unmarked and `static` `requires`
+`!==` of references. The function's unmarked and `spec` `requires`
 clauses are assumed.
 
 A clause is proved for every argument at once, with arithmetic that
@@ -332,7 +331,7 @@ export function quarter(n: i32): i32
 
 - **What the callee ensures is supposed after the call**, for an
   unmarked `ensures`, which the callee checks before it returns, and
-  for a `static` one, which is the callee's to prove.
+  for a `spec` one, which is the callee's to prove.
 
 - **A call is also known by its callee's body**, for a clause that
   the callee's clauses do not prove. `double` has no `ensures`, so a
@@ -863,7 +862,7 @@ report says when that may be the case.
   invariants, those bounds and its own test allow: after
   `while (i < n)`, the test gives `i >= n`.
   An unmarked invariant is relied on whether or not it was proved,
-  because the program checks it. A `debug` or `static` one is relied on
+  because the program checks it. A `debug` or `spec` one is relied on
   once it is proved, and not before.
 - **What a call returns, beyond what its callee ensures, where the
   callee's body is not read.** That is a call through an interface, a
@@ -936,6 +935,4 @@ report says when that may be the case.
   one the function made and never handed over.
 - **An array's elements that are not `i32`, `i64` or references**: an
   array of bytes, of floats.
-- **A `GrowableArray`'s elements**, which are in an array it holds in a
-  field.
 - **Strings, floats.**

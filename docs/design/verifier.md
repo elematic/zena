@@ -1,13 +1,22 @@
 # The verifier
 
-Status: **Implemented core verifier on pre-reachability Open ZIR; proof caching and bounded quantifiers remain.** The bit-vector/array SMT solver
-(`packages/sat`, `packages/smt`) and verifier (`packages/verifier`) run directly
-on pre-reachability Open ZIR (`OpenProgram`, `OpenWriteBounds`,
-`OpenValueAnalysis`) for both `zena check --verify` (files, libraries, and
-packages) and `zena build --verify` (which strips proved runtime clauses and
-casts via `ProvedChecks` and `stripClauses`). `packages/verifier/README.md`
-lists current capabilities and limits. Per-function proof caching, published
-package proof records, and bounded quantifiers remain to be built.
+Status: **Implemented core verifier, quantifiers, model fields, and collection contracts on pre-reachability Open ZIR; incremental proof caching and package-registry verification remain.**
+The bit-vector/array SMT solver (`packages/sat`, `packages/smt`) and verifier
+(`packages/verifier`) run directly on pre-reachability Open ZIR
+(`OpenProgram`, `OpenWriteBounds`, `OpenValueAnalysis`) for both
+`zena check --verify` (files, libraries, and packages) and
+`zena build --verify` (which strips proved runtime clauses and casts via
+`ProvedChecks` and `stripClauses`). Built features include bounded and
+type-domain `forall`/`exists` quantifiers, `spec` model fields (`spec` and
+`spec var`) with `ImmutableList`/`ImmutableMap`/`ImmutableSet` theories,
+polymorphic collection contracts on `Array`, `MutableArray`, `Map`, and `Set`,
+multi-lane inline-tuple-union `ensures`, `spec` functions and statements,
+lexicographic `decreases`, mutable `#`-private class invariants, and
+`ProofRecord` serialization (`zena.proofs.json`).
+`packages/verifier/README.md` lists current capabilities and limits.
+Per-function incremental proof caching, published package proof verification
+in the registry and CLI, executable `spec` checks in `zena test`, and
+ownership-backed aliasing for derived model fields remain to be built.
 
 The verifier proves, before a program runs, that conditions written in
 it hold on every execution:
@@ -121,19 +130,19 @@ the failure
 An assumption is a condition the verifier may take as true at a point.
 The rule is that it assumes what is checked at run time or proved:
 
-| condition                                 | assumed                                   |
-| ----------------------------------------- | ----------------------------------------- |
-| the function's own unmarked `requires`    | at entry: it was checked                  |
-| the function's own `spec requires`        | at entry: every caller proved it          |
-| the function's own `debug requires`       | never: a release build does not check it  |
-| a callee's unmarked or `static` `ensures` | after the call                            |
-| a callee's `debug ensures`                | after the call, if it was proved          |
-| a callee's unmarked `requires`            | after the call returns: it was checked    |
-| an unmarked `invariant`                   | at the top of each iteration              |
-| a `static` or `debug` `invariant`         | at the top of each iteration, once proved |
-| a refinement's predicate                  | wherever a value of the type appears      |
-| the condition of a branch taken           | on that branch                            |
-| an operation that would have trapped      | after it: `a[i]` means `i` was in bounds  |
+| condition                               | assumed                                   |
+| --------------------------------------- | ----------------------------------------- |
+| the function's own unmarked `requires`  | at entry: it was checked                  |
+| the function's own `spec requires`      | at entry: every caller proved it          |
+| the function's own `debug requires`     | never: a release build does not check it  |
+| a callee's unmarked or `spec` `ensures` | after the call                            |
+| a callee's `debug ensures`              | after the call, if it was proved          |
+| a callee's unmarked `requires`          | after the call returns: it was checked    |
+| an unmarked `invariant`                 | at the top of each iteration              |
+| a `spec` or `debug` `invariant`         | at the top of each iteration, once proved |
+| a refinement's predicate                | wherever a value of the type appears      |
+| the condition of a branch taken         | on that branch                            |
+| an operation that would have trapped    | after it: `a[i]` means `i` was in bounds  |
 
 The `debug requires` row matches the checker, which does not narrow
 from one (contracts.md, "Kinds of clause").
@@ -170,7 +179,7 @@ The verifier's compile is `compileForVerification` ([ir.md](./ir.md)
 any pass, with where the body's parts came from (`IrSources`):
 
 - **Every clause, as a recorded check.** In this compile lowering makes
-  a check of every clause, `static` and `debug` ones included, and
+  a check of every clause, `spec` and `debug` ones included, and
   records each one (`IrSources.clauses`): the clause, the branch on its
   condition, the edge taken when it holds, and for an invariant its
   loop's header. The values of `old(e)` are recorded with them
@@ -939,7 +948,7 @@ when it is proved on a fast one.
 
 A clause that no question proves, and whose questions depend on a
 call whose body may be read, is asked about up to three times. Most
-clauses that are not proved are unmarked, which means neither `static`
+clauses that are not proved are unmarked, which means neither `spec`
 nor `debug`. The program checks an unmarked clause when it runs, so an
 unmarked clause that is not proved is no fault. Whether such a clause
 should get the second and third question is open
@@ -1002,7 +1011,7 @@ body of `bothOf` is read for the call, the verifier knows that `low`
 is 3 and `high` is 4.
 
 A clause gets its second and third question whatever its marker:
-`static`, `debug` or none. Whether an unmarked clause should get them
+`spec`, `debug` or none. Whether an unmarked clause should get them
 is still open
 ([Open questions](#open-questions), "Reading a callee's body").
 
@@ -1676,13 +1685,14 @@ final class GrowableArray<T> {
 }
 ```
 
-`ImmutableList<T>`, `ImmutableMap<K, V>`, and `ImmutableSet<T>` (in
-`zena:collections`) are ordinary run-time immutable value collections with
-extensional `operator ==` and pure update methods (`push`, `pop`, `set`,
-`slice`, `concat`, `has`, `get`, `remove`, `add`, `union`, `intersect`,
-`difference`, `isSubsetOf`). Because they are real collection types rather
-than proof-only duplicates, the same types work both in run-time code and
-in `spec` clauses and model fields.
+`ImmutableList<T>` (in `zena:core`, re-exported by `zena:collections`),
+`ImmutableMap<K, V>`, and `ImmutableSet<T>` (in `zena:collections`) are
+ordinary run-time immutable value collections with extensional `operator ==`
+and pure update methods (`push`, `pop`, `set`, `slice`, `concat`, `has`,
+`get`, `keys`, `remove`, `add`, `union`, `intersect`, `difference`,
+`isSubsetOf`). Because they are real collection types rather than proof-only
+duplicates, the same types work both in run-time code and in `spec` clauses
+and model fields.
 
 A caller then proves things about an array from its clauses alone:
 
@@ -1722,37 +1732,55 @@ lists has its own `ImmutableList`, whose elements have model fields of
 their own: `outer.contents[i].contents`.
 
 **Names.** A `spec` model field declared in a class is named like any
-member of the class, and its author picks a name that is free there. The
-case where a name could collide is a model field that an interface
-declares, since every class that implements the interface gets the
-member, and may already have a real one of that name. `contents`,
-`view` and `text` are all names a class might use. So an interface
-declares its model field under a symbol (or a regular name), which is
-what symbols are for:
+member of the class, and its author picks a name that is free there. An
+interface can declare its model field under a regular name (as the standard
+library does on `Array<T>`, `Map<K, V>`, and `Set<T>`) or under a symbol
+when avoiding name collisions with implementing classes:
 
 ```zena
-interface MutableArray<T> {
-  static symbol contents;
-  spec [MutableArray.contents]: ImmutableList<T>;
+interface Array<T> {
+  spec contents: ImmutableList<T>;
+  length: i32 { get; }
+  readonly operator [](index: i32): T
+    requires (index >= 0 && index < this.length)
+    spec ensures (result === this.contents[index]);
+}
 
+interface MutableArray<T> extends Array<T> {
   operator []=(index: i32, value: T): void
+    requires (index >= 0 && index < this.length)
+    spec ensures (this.contents == old(this.contents).set(index, value));
+}
+
+interface Map<K, V> {
+  spec entries: ImmutableMap<K, V>;
+  size: i32 { get; }
+  get(key: K): inline (true, V) | inline (false, _)
+    spec ensures (this.entries == old(this.entries) && this.size == old(this.size))
     spec ensures (
-      this.[MutableArray.contents] ==
-        old(this.[MutableArray.contents]).set(index, value)
+      if (let (true, v) = result)
+        (this.entries.has(key) && v === this.entries[key])
+      else
+        !this.entries.has(key)
     );
+  operator []=(key: K, value: V): void
+    spec ensures (this.entries == old(this.entries).set(key, value));
 }
 ```
 
-A call through the interface is known by the interface's clauses
+A call through an interface is known by the interface's clauses
 ([Overrides](#overrides)), so the interface is where the shared model
-has to be declared for generic code to reason about any array. A class
-says what the symbol's field is for it, by a derived definition or a
-`spec var` field, as it does for a model field of its own. When checking
-an implementing class method against inherited interface clauses, the
-verifier dispatches `this.[Sym]` to the class's concrete `spec` field;
-when verifying an abstract caller against the interface, `v.[Sym]` is
-modeled as a per-object field slot preserved across `readonly` calls and
-updated via the interface method's `ensures` clauses on mutating calls.
+has to be declared for polymorphic code to reason about any `Array`,
+`MutableArray`, `Map`, or `Set`. A class gives its concrete definition for
+the field by a derived definition or a `spec var` field (for example,
+`GrowableArray` derives `contents` from its backing buffer, `HashMap`
+maintains `spec var entries`, and `MapBackedSet` derives
+`spec elements = this.#map.entries.keys()`). When checking an implementing
+class method against inherited interface clauses, the verifier dispatches the
+model field to the class's concrete `spec` field; when verifying an abstract
+caller against the interface, the model field is tracked as a per-object
+slot preserved across `readonly` calls and updated by the interface method's
+`ensures` clauses on mutating calls.
 
 **What the solver does with immutable collections.**
 
@@ -1765,7 +1793,8 @@ updated via the interface method's `ensures` clauses on mutating calls.
 - **`ImmutableMap<K, V>`**: size (`>= 0`), membership (`(ref, key) -> bv1`),
   and values (`(ref, key) -> val`) for 32-bit keys (`i32`, `u32`, `boolean`,
   `String`, and references). `empty`, `size`, `has`, `get`, `[]`, `set`,
-  `remove`, and extensional `==` instantiate frame and extensionality
+  `remove`, `keys` (producing an `ImmutableSet<K>` with matching membership
+  and size), and extensional `==` instantiate frame and extensionality
   axioms over the candidate key pool (shared with quantifier indices when
   quantifiers are present).
 - **`ImmutableSet<T>`**: size (`>= 0`) and membership (`(ref, elem) -> bv1`)
@@ -2011,8 +2040,9 @@ does not depend on what is installed.
 ## Builds
 
 The compiler never relies on a `spec` condition it has not proved,
-and no build runs one. This section is decided and not built: no
-build runs the verifier yet.
+and no build runs one. `zena build --verify` runs the verifier and strips
+proved runtime clauses and casts; running verification automatically in
+every build awaits per-function incremental proof caching.
 
 ### What each marker means
 
@@ -2020,10 +2050,10 @@ build runs the verifier yet.
 | -------- | -------------------------------- | ------------------------------------------------------ |
 | unmarked | checked, in every build          | attempted by `zena check --verify`; never required     |
 | `debug`  | checked in test and debug builds | attempted; never required; relied on when it is proved |
-| `static` | never                            | required, in every build                               |
+| `spec`   | never                            | required, in every build                               |
 
-`static` means "prove this", and `debug` means "run this in tests".
-An earlier version of this section had test builds run every `static`
+`spec` means "prove this", and `debug` means "run this in tests".
+An earlier version of this section had test builds run every `spec`
 condition in place of proving it. That works only while every
 condition can be run, and a condition will not always be: one may hold
 an unbounded quantifier or a value that exists only for proofs
@@ -2043,7 +2073,7 @@ the condition:
 - No build runs a `spec` clause, and a release build runs no `debug`
   one. A call of `share(total: i32, n: i32)`, which has
   `spec requires (div(total, n) >= 0)`, with `n` 0 goes on into the
-  body of `share`. So a `static` or `debug` clause is proved only when
+  body of `share`. So a `spec` or `debug` clause is proved only when
   the verifier shows two things: that the computing of the condition
   gets to its end, and that the condition is true. `share(10, 0)` is
   reported as a call that does not meet the clause.
@@ -2688,7 +2718,7 @@ decided. `zena check --verify --declare` is used here.
 - **For a function whose body the verifier reads**, an `ensures` that
   states the body: `spec ensures (result == this.#cells.length)`.
 
-The clauses are `static`. The verifier proved each before writing it,
+The clauses are `spec`. The verifier proved each before writing it,
 so none needs a check when the program runs, and an edit that breaks
 one is an error at the clause. The author has to remove the clause to
 make the edit, which is the point of writing it down.
@@ -2829,10 +2859,14 @@ build relies on proofs, an error in one of these produces wrong code:
 - interval analysis, whose ranges are not checked by anything else;
 - the solver's rewriter and bit-blaster
   ([Checked answers](#checked-answers) covers the rest of it);
-- purity inference, for what a call may write. It reads the syntax
-  tree today and has known gaps (pure-functions.md, "What the analysis
-  does not follow"). Moving it onto ZIR would remove a second reading
-  of the source;
+- write-bound analysis (`OpenWriteBounds`), which runs on Open ZIR to
+  determine which fields, arrays, and module variables a call may write;
+- the trusted bucket-coupling clauses on `HashMap.#findEntry` and
+  `HashMap.#unlinkEntry` (`isTrustedSpec` in `packages/verifier/src/verify.zena`),
+  which relate the `#buckets` linked-list chain to `HashMap`'s `entries`
+  model field while linked-list reachability and hash congruence remain
+  unproved. All public `Map`, `HashMap`, `Set`, and `HashSet` contracts are
+  proved against this boundary;
 - that no array has 2^31 elements or more. An array's length is an
   `i32` to a program, and the verifier takes it for one that is not
   negative. WebAssembly allows a longer array, and no runtime Zena runs
@@ -2855,9 +2889,9 @@ function with its operations open, resolve them, and compare the
 result with the ordinary lowering (library-proofs.md, "Open
 operations"). The verifier's tests check that a clause proved in a
 library compile is not shown to fail in a program's own compile. The
-solver's test suite compares its answers with Z3's. And `zena test`
-can run the `spec` conditions that can be run, so a wrong proof of
-one fails a test ([Two kinds of condition](#two-kinds-of-condition)).
+solver's test suite compares its answers with Z3's. Running executable
+`spec` conditions in `zena test` so a wrong proof fails a test is planned
+([Two kinds of condition](#two-kinds-of-condition)).
 
 ## Alternatives considered
 
@@ -3194,7 +3228,7 @@ rules were considered:
   callee's `ensures` after the call, a loop's invariant at the loop,
   what a constructor gives at the read of a field. The clause is
   proved when no values make every assumption true. The second kind
-  is for the function's other clauses that are marked `static` or
+  is for the function's other clauses that are marked `spec` or
   `debug` ([What each marker means](#what-each-marker-means)) and are
   already proved. Each has a boolean variable. The formula says "if
   the variable is true, then the clause holds", and the variable is
@@ -3261,9 +3295,10 @@ rules were considered:
   proof that shows nothing, and whether the command keeps the lists
   for the report of a clause that is no longer proved.
 
-- **Quantifier syntax.** Whether a quantifier is an expression form,
-  as sketched, or a call of a standard library function over an arrow
-  function.
+- **Quantifier syntax (built).** Quantifiers are expression forms:
+  `forall (let x in domain) (body)` and `exists (let x in domain) (body)`
+  over integer ranges, arrays, `ImmutableList`, `ImmutableMap`,
+  `ImmutableSet`, and `spec`-only type domains.
 - **Function values.** A call of one forgets everything and promises
   nothing. Clauses and purity on function types would fix both, and
   are a larger change to the type system (pure-functions.md, "Open
@@ -3278,21 +3313,13 @@ rules were considered:
   does not want a report for every index. An addition that wraps is
   not one of them: it is defined behavior
   ([Integers as mathematical integers](#integers-as-mathematical-integers)).
-- **What a collection's clauses can say.** `push` on a `GrowableArray`
-  should promise that the length grew by one, that the last element is
-  the one pushed, and that the others are as they were. The first two
-  are ordinary conditions. The third is about every index. Three ways
-  to say it:
-  - a model field that holds the contents as a sequence, with `static`
-    clauses about it ([Model fields](#model-fields));
-  - a bounded quantifier ([Quantifiers](#quantifiers)), which is the
-    only one of the three that can also be an unmarked clause that
-    runs;
-  - the verifier knowing the standard collections as it knows fields,
-    with nothing written in their source.
-
-  The direction is the first. It reads best and keeps the
-  proof that the buffer agrees with the sequence inside the class.
+- **What a collection's clauses can say (built).** The standard library
+  uses `spec` model fields (`contents`, `entries`, `elements`) backed by
+  `ImmutableList`, `ImmutableMap`, and `ImmutableSet`
+  ([Model fields](#model-fields)), declared on the `Array`, `MutableArray`,
+  `Map`, and `Set` interfaces and proved by `GrowableArray`, `HashMap`,
+  `OrderedMap`, and `MapBackedSet`. Bounded quantifiers are also available
+  when a clause needs to quantify directly over indices or elements.
 
 - **Who proves a condition of the second kind.**
   [Two kinds of condition](#two-kinds-of-condition) hands unbounded
@@ -3378,11 +3405,10 @@ rules were considered:
   what has no lexical owner: a global cache, a task that runs for the
   life of the program.
 
-- **Termination measures.** `decreases (e)` takes one integer. Dafny
-  also takes several, compared in order, and orders a sequence by its
-  length and a data structure by its parts. Whether a function over a
-  sealed class needs more than `decreases (depth)` with a depth the
-  author passes is not known until lemmas are written.
+- **Termination measures.** Single and lexicographic integer tuples
+  `decreases (e1, e2, ...)` are built. Ordering a sequence by its length
+  or a sealed class structurally by its parts remains open until lemmas
+  need them.
 - **Declared write bounds on an open method.** Today's plan for a
   dispatched call is all or nothing: `readonly`, or forget everything.
   See "Finer write bounds" above. A `modifies` clause on every open
@@ -3418,13 +3444,11 @@ rules were considered:
   the constructor to, and so does the constructor of each subclass,
   so the verifier would have to follow those calls. Whether the rule
   should cover either kind is open.
-- **Class invariants.** [class-invariants.md](./class-invariants.md)
-  designs the ones over state that cannot change: proved at each
-  constructor, and assumed of every object of the class. A condition
-  over fields that methods assign holds of an object between its
-  methods, and is a clause the verifier would assume at entry to each
-  method and prove at each return. That part is not designed
-  (class-invariants.md, "Later steps").
+- **Class invariants.** Immutable invariants and mutable `#`-private
+  class invariants (assumed at entry and after non-private calls and
+  `await`, proved at constructor and method returns) are built
+  ([class-invariants.md](./class-invariants.md)). Invariants over public
+  or subclass-visible mutable fields remain open.
 - **The language service.** It could show unproved obligations in an
   editor as the author types. That needs lowering and proofs on demand
   for one function.
@@ -3436,19 +3460,18 @@ rules were considered:
 2. The rest of the solver for bit-vectors: terms, the rewriter, the
    bit-blaster, models, the SMT-LIB printer and reader, and the test
    suite's comparison with Z3.
-3. Every clause recorded as a check in the verifier's compile, `static`
+3. Every clause recorded as a check in the verifier's compile, `spec`
    ones included (#1392), and the `assert` statement in its three
    kinds.
 4. `zena check --verify` over the ZIR the compiler lowers today: integers,
    booleans, enums, immutable records and tuples; branches, loops with
    invariants, direct calls by their clauses; reports as text and as
-   data. A read of mutable state is an unknown value. `static`
+   data. A read of mutable state is an unknown value. `spec`
    conditions still affect nothing a build generates.
-5. Interval analysis over ZIR, as a prover before the solver and as a
-   source of loop invariants for it. Interval analysis is not built.
-   For loop invariants something else is built: the verifier guesses
-   the bounds of a loop's counters, and the solver proves the guesses
+5. Value/range analysis over Open ZIR (`OpenValueAnalysis`) as a prover
+   before the solver, and counter-bound loop guesses proved by the solver
    ([Loop facts the verifier finds](#loop-facts-the-verifier-finds)).
+   Both are built.
 6. Casts to refinements as obligations, and predicates as assumptions.
    Built: a cast is a clause check of the function it is in, and the
    predicate of a refinement type is a fact in a function's body, for
@@ -3465,18 +3488,21 @@ rules were considered:
    keep their fields until they leave the body; then the contents and
    lengths of `ImmutableArray` and `FixedArray`, with the index of a
    range or array loop known to be in bounds.
-8. Builds that verify: the rules under [Builds](#builds), the proof
-   cache, narrowing from a `spec requires`, and proved casts without
-   their checks.
+8. Builds that verify: `zena build --verify`, narrowing from a
+   `spec requires`, and proved clauses and casts stripped (`ProvedChecks`,
+   `stripClauses`) are built; per-function incremental proof caching
+   remains.
 9. A library compile as the input (library-proofs.md): a package
    verified alone, open operations read as they land, dispatched calls
    by their clauses, overrides verified against inherited clauses,
    `readonly` as the bound on a dispatched call, one proof per body of a
    generic function, and proofs shared between programs.
-10. Lemmas, `decreases`, proof-only statements, and unfolding of
-    recursive pure functions to a fixed depth.
-11. Model fields and `Sequence`, and with them the clauses of the
-    standard collections; bounded quantifiers over arrays.
+10. Lemmas, lexicographic `decreases`, `spec` functions and statements,
+    and unfolding of recursive pure functions to a fixed depth (built).
+11. Model fields, `ImmutableList`/`ImmutableMap`/`ImmutableSet` theories,
+    polymorphic collection contracts on `Array`, `MutableArray`, `Map`,
+    and `Set`, inline-tuple-union `ensures`, and bounded and type-domain
+    quantifiers (built).
 12. Reading a callee's body for a clause that is not proved without
     it: every call that can run only one function, at two levels,
     which is built.
