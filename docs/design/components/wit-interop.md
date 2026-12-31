@@ -386,7 +386,7 @@ Notes on the representation choices above (all landed):
 ### Browser Component Model conventions (`wasm:js/*`)
 
 To support browser component hosts implementing the Component Model JS-API
-conventions (e.g. Firefox's `wasm:js/*` prototype, `examples/web-components/`),
+conventions (e.g. Firefox's `wasm:js/*` prototype, `examples/components-web/`),
 `wit-parser`, `wit-module-synth.zena`, `wit-imports.zena`, and
 `component-emitter.zena` implement four web-specific extensions:
 
@@ -397,8 +397,10 @@ conventions (e.g. Firefox's `wasm:js/*` prototype, `examples/web-components/`),
    by `Binary.md`). In `wit-module-synth.zena`, an instance `[get]` method with
    zero parameters and a non-void result synthesizes as a Zena property getter
    (paired with its matching void `[set]` method as a Zena property setter,
-   forwarding to `#witGet*`/`#witSet*` helpers); fallible or static setters
-   render as `setFoo` / `getFoo` methods.
+   forwarding to `#witGet*`/`#witSet*` helpers), and an interface-level or
+   world-level infallible `[get]` synthesizes as an exported Zena module
+   accessor (paired with its matching void `[set]`); fallible, async, or
+   unpaired setters render as `setFoo` / `getFoo` functions.
 2. **`@external-id("...")` attributes.** `wit-parser` parses
    `@external-id("...")` on WIT items (`externalIdOf`), and both
    `component-encoder.zena` and `component-emitter.zena` emit `0x02`
