@@ -31,7 +31,7 @@ summary of it.
 | Value classes                             | <span class="badge info">Planned</span>        |
 | Remote worker object APIs                 | <span class="badge info">Planned</span>        |
 | Parallel compiler                         | <span class="badge info">Planned</span>        |
-| Verify stdlib &amp; compiler              | <span class="badge info">Planned</span>        |
+| Verified standard library &amp; compiler              | <span class="badge info">Planned</span>        |
 | Units of measure, n-dimensional arrays    | <span class="badge info">Planned</span>        |
 
 Working today: classes, mixins, interfaces, sealed classes and case classes;
