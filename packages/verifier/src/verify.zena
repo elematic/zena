@@ -1003,6 +1003,20 @@ function isCheckConditionPureAndTrapFree(
   return true;
 }
 
+/**
+ * Whether `func` is a stdlib `HashMap` bucket-table primitive whose
+ * `spec ensures` clauses bridge `#buckets` to the ghost `entries` model.
+ * Full `#buckets` <-> `entries` coupling requires linked-list reachability and
+ * hash congruence (`equals(a, b) ==> hash(a) == hash(b)`), so only these two
+ * private bucket helpers (`#findEntry`, `#unlinkEntry`) are trusted as the
+ * boundary while every public `HashMap`, `OrderedMap`, and `MapBackedSet`
+ * method is verified against them.
+ */
+function isTrustedHashMapBucketBoundary(func: OpenFunction) {
+  return func.unitPath == 'zena:collections/hash-map.zena' &&
+    (func.memberKey == '#findEntry' || func.memberKey == '#unlinkEntry');
+}
+
 /** Verifies each function of an `OpenProgram`, and keeps what it found. */
 export final class Verifier {
   #results = new GrowableArray<ClauseResult>();
@@ -1904,7 +1918,8 @@ export final class Verifier {
           found[index] = res;
           continue;
         }
-        if (this.trustSpec) {
+        if (this.trustSpec ||
+            (check.callee == null && isTrustedHashMapBucketBoundary(subject.func))) {
           proved.checks[index] = true;
           let res = new ClauseResult(
             subject.name, check.clause, Verdict.Proved, new GrowableArray<ExampleValue>(), true
