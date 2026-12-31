@@ -60,60 +60,22 @@ in pure Zena using `<template>`, `innerHTML`, `document.importNode()`,
 
 ## Build
 
-Requires a built Zena CLI (`./target/release/zena`, via
-`cargo build --release -p zena` and `./target/release/zena build ./packages/cli:build`).
-
-From `examples/components-web/`:
+Build all demos from the repository root (also builds the CLI if needed):
 
 ```bash
-# Plain Firefox Nightly demos
-../../target/release/zena -O 2 build -t component \
-  --wit hello-js/world.wit \
-  hello-js/hello-js.zena \
-  -o hello-js/hello-js.wasm
-
-../../target/release/zena -O 2 build -t component \
-  --wit hello-dom/world.wit \
-  hello-dom/hello-dom.zena \
-  -o hello-dom/hello-dom.wasm
-
-../../target/release/zena -O 2 build -t component \
-  --wit dom-app/world.wit \
-  dom-app/dom-app.zena \
-  -o dom-app/dom-app.wasm
-
-# Full Web Preview demos (shared web.wit via zena-package.json)
-../../target/release/zena -O 2 build -t component \
-  --wit hello-dom-native/world.wit \
-  hello-dom-native/hello-dom-native.zena \
-  -o hello-dom-native/hello-dom-native.wasm
-
-../../target/release/zena -O 2 build -t component \
-  --wit hello-dom-zero-js/world.wit \
-  hello-dom-zero-js/hello-dom-zero-js.zena \
-  -o hello-dom-zero-js/hello-dom-zero-js.wasm
-
-../../target/release/zena -O 2 build -t component \
-  --wit zero-js/world.wit \
-  zero-js/zero-js.zena \
-  -o zero-js/zero-js.wasm
-
-../../target/release/zena -O 2 build -t component \
-  --wit templates/world.wit \
-  templates/templates.zena \
-  -o templates/templates.wasm
+./target/release/zena build ./examples/components-web:build
 ```
 
-Validate any emitted component with `wasm-tools`:
+Build a single demo (e.g. `hello-dom`, `dom-app`, `zero-js`, `templates`):
 
 ```bash
-wasm-tools validate --features all hello-js/hello-js.wasm
-wasm-tools validate --features all hello-dom/hello-dom.wasm
-wasm-tools validate --features all dom-app/dom-app.wasm
-wasm-tools validate --features all hello-dom-native/hello-dom-native.wasm
-wasm-tools validate --features all hello-dom-zero-js/hello-dom-zero-js.wasm
-wasm-tools validate --features all zero-js/zero-js.wasm
-wasm-tools validate --features all templates/templates.wasm
+./target/release/zena build ./examples/components-web:build:templates
+```
+
+Build and validate every emitted component with `wasm-tools`:
+
+```bash
+./target/release/zena build ./examples/components-web:validate
 ```
 
 ## Interactive Playground (Website)
