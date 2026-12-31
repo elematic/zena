@@ -14,6 +14,10 @@ function adaptHtml(html) {
     .replace(/^\s*<(?:nav|div) id="nav">.*?<\/(?:nav|div)>\r?\n/m, '');
 }
 
+function adaptShimmedMainJs(js) {
+  return js.replaceAll('../web-host.js', './web-host.js');
+}
+
 function escapeSampleScript(content) {
   return content.replace(/<\/script>/gi, '<\\/script>');
 }
@@ -27,6 +31,9 @@ const DEMOS = [
     id: 'hello-js',
     title: 'Hello World',
     worldName: 'hello',
+    standaloneHref: '/demos/components-web/standalone/hello-js/',
+    description:
+      'Requires: Component Model JS-API (javascript.options.wasm_components).',
     files: [
       {
         name: 'hello-js.zena',
@@ -40,8 +47,8 @@ const DEMOS = [
             '// Imports a `log` function and exports `run()`, instantiated via',
             '// WebAssembly.Component in main.js.',
             '//',
-            '// Requires Firefox Nightly with:',
-            '//   javascript.options.wasm_components = true',
+            '// Features required:',
+            '//   - Component Model JS-API (Firefox: javascript.options.wasm_components)',
           ].join('\n'),
         ),
       },
@@ -64,9 +71,61 @@ const DEMOS = [
     ],
   },
   {
+    id: 'hello-dom-shimmed',
+    title: 'Hello DOM (Shimmed)',
+    worldName: 'hello-dom',
+    standaloneHref: '/demos/components-web/standalone/hello-dom/',
+    description:
+      'Requires: Component Model JS-API (javascript.options.wasm_components). Uses a small JS shim for DOM property accessors.',
+    files: [
+      {
+        name: 'hello-dom.zena',
+        src: 'hello-dom/hello-dom.zena',
+        type: 'zena',
+        selected: true,
+        transform: prependComment(
+          [
+            '// Hello DOM (Shimmed)',
+            '//',
+            '// Appends an <h1> to document.body using world-level DOM resource',
+            '// imports and the minimal property-accessor shim in web-host.js.',
+            '//',
+            '// Features required:',
+            '//   - Component Model JS-API (Firefox: javascript.options.wasm_components)',
+          ].join('\n'),
+        ),
+      },
+      {
+        name: 'world.wit',
+        src: 'hello-dom/world.wit',
+        type: 'wit',
+      },
+      {
+        name: 'index.html',
+        src: 'hello-dom/index.html',
+        type: 'html',
+        transform: adaptHtml,
+      },
+      {
+        name: 'main.js',
+        src: 'hello-dom/main.js',
+        type: 'js',
+        transform: adaptShimmedMainJs,
+      },
+      {
+        name: 'web-host.js',
+        src: 'web-host.js',
+        type: 'js',
+      },
+    ],
+  },
+  {
     id: 'hello-dom',
     title: 'Hello DOM',
     worldName: 'hello-dom',
+    standaloneHref: '/demos/components-web/standalone/hello-dom-native/',
+    description:
+      'Requires: Component Model JS-API + Web Preview bindings (js/global, get/set accessors).',
     files: [
       {
         name: 'hello-dom-native.zena',
@@ -81,8 +140,9 @@ const DEMOS = [
             '// instantiated via WebAssembly.Component with { builtins: ["js/global"] }.',
             '// Compare with "Hello DOM (No JS)" to see the component and JS size difference.',
             '//',
-            '// Requires Firefox Nightly with:',
-            '//   javascript.options.wasm_components = true',
+            '// Features required:',
+            '//   - Component Model JS-API (Firefox: javascript.options.wasm_components)',
+            '//   - Web Preview bindings (js/global, get/set accessors, @external-id)',
           ].join('\n'),
         ),
       },
@@ -113,6 +173,9 @@ const DEMOS = [
     id: 'hello-dom-no-js',
     title: 'Hello DOM (No JS)',
     worldName: 'hello-dom',
+    standaloneHref: '/demos/components-web/standalone/hello-dom-zero-js/',
+    description:
+      'Requires: Component Model JS-API + Web Preview bindings + Wasm ESM integration (javascript.options.experimental.wasm_esm_integration).',
     files: [
       {
         name: 'hello-dom-zero-js.zena',
@@ -126,9 +189,10 @@ const DEMOS = [
             '// Same DOM update using the shared web.wit interfaces, loaded directly via',
             '// <script type="module" src="./hello-dom-zero-js.wasm"> with no JavaScript.',
             '//',
-            '// Requires Firefox Nightly with:',
-            '//   javascript.options.wasm_components = true',
-            '//   javascript.options.experimental.wasm_esm_integration = true',
+            '// Features required:',
+            '//   - Component Model JS-API (Firefox: javascript.options.wasm_components)',
+            '//   - Web Preview bindings (js/global, get/set accessors, @external-id)',
+            '//   - Wasm ESM integration (Firefox: javascript.options.experimental.wasm_esm_integration)',
           ].join('\n'),
         ),
       },
@@ -154,6 +218,9 @@ const DEMOS = [
     id: 'simple-app',
     title: 'Simple App',
     worldName: 'simple-app',
+    standaloneHref: '/demos/components-web/standalone/zero-js/',
+    description:
+      'Requires: Component Model JS-API + Web Preview bindings (including callbacks) + Wasm ESM integration.',
     files: [
       {
         name: 'zero-js.zena',
@@ -167,9 +234,10 @@ const DEMOS = [
             '// Counter and todo list using the shared web.wit interfaces, loaded directly',
             '// via <script type="module" src="./zero-js.wasm"> with no JavaScript.',
             '//',
-            '// Requires Firefox Nightly with:',
-            '//   javascript.options.wasm_components = true',
-            '//   javascript.options.experimental.wasm_esm_integration = true',
+            '// Features required:',
+            '//   - Component Model JS-API (Firefox: javascript.options.wasm_components)',
+            '//   - Web Preview bindings (js/global, callbacks, get/set, @external-id)',
+            '//   - Wasm ESM integration (Firefox: javascript.options.experimental.wasm_esm_integration)',
           ].join('\n'),
         ),
       },
@@ -195,6 +263,9 @@ const DEMOS = [
     id: 'templates',
     title: 'Templates',
     worldName: 'templates',
+    standaloneHref: '/demos/components-web/standalone/templates/',
+    description:
+      'Requires: Component Model JS-API + Web Preview bindings (callbacks, cast) + Wasm ESM integration.',
     files: [
       {
         name: 'templates.zena',
@@ -209,9 +280,10 @@ const DEMOS = [
             '// using <template>, innerHTML, document.importNode(), TreeWalker, and',
             '// wasm:js/cast with no JavaScript.',
             '//',
-            '// Requires Firefox Nightly with:',
-            '//   javascript.options.wasm_components = true',
-            '//   javascript.options.experimental.wasm_esm_integration = true',
+            '// Features required:',
+            '//   - Component Model JS-API (Firefox: javascript.options.wasm_components)',
+            '//   - Web Preview bindings (js/global, callbacks, cast, get/set, @external-id)',
+            '//   - Wasm ESM integration (Firefox: javascript.options.experimental.wasm_esm_integration)',
           ].join('\n'),
         ),
       },
@@ -271,6 +343,8 @@ export default async function () {
         id: demo.id,
         title: demo.title,
         worldName: demo.worldName,
+        standaloneHref: demo.standaloneHref,
+        description: demo.description,
         files,
       };
     }),

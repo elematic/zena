@@ -1,50 +1,49 @@
-# WebAssembly Components for the Web (Firefox Nightly)
+# WebAssembly Components for the Web
 
 Demonstrates compiling Zena directly to WebAssembly components that run in the
-browser against Firefox Nightly's Component Model JS-API.
+browser against the Component Model JS-API.
 
-## Two Firefox Nightly Targets
+## Required Browser Features
 
-The demos are organized around two levels of browser support:
+The demos are organized by the browser features they rely on:
 
-1. **Plain Firefox Nightly** (stock Nightly builds, with
-   `javascript.options.wasm_components = true` in `about:config`): supports the
-   initial reviewed subset of the Component Model JS-API — world-level
-   function/resource imports and direct calls to native DOM methods
+1. **Component Model JS-API (Core)** (Firefox:
+   `javascript.options.wasm_components = true`): supports `WebAssembly.Component`,
+   world-level function/resource imports, and calling native DOM methods
    (`createElement`, `getElementById`, `setAttribute`, `append`, `remove`,
-   `classList.add`). It does not yet support imported WIT interfaces
-   (`wasm:js/global`), `{ builtins: ['js/global'] }`, or `get()`/`set()`
-   property accessors, so `hello-dom` and `dom-app` pair a flat `world.wit` with
-   the small property-accessor shim in `web-host.js`.
-2. **Full Web Preview build** (Firefox preview builds with the complete web
-   preview, plus `javascript.options.experimental.wasm_esm_integration = true`
-   for the no-JS `<script type="module">` demos): binds `globalThis`,
-   `get()`/`set()` property accessors, `@external-id`, `wasm:js/callbacks`,
-   `wasm:js/cast`, and `wasm:js/init` natively with no JS DOM shims at all.
+   `classList.add`) directly. `hello-dom` and `dom-app` pair a flat `world.wit`
+   with the small property-accessor shim in `web-host.js`.
+2. **Web Preview bindings** (`builtins: ['js/global']`, `get()`/`set()`
+   property accessors, `@external-id`, `wasm:js/callbacks`, `wasm:js/cast`,
+   `wasm:js/init`): binds `globalThis` and DOM properties natively with no JS
+   DOM shims.
+3. **Wasm ESM integration** (Firefox:
+   `javascript.options.experimental.wasm_esm_integration = true`): required by
+   the no-JS demos loaded directly via `<script type="module" src="....wasm">`.
 
 ## Structure
 
 - **`web.wit`** — Shared Web Platform WIT interfaces (`package wasm:js`:
-  `global`, `globals`, `callbacks`, `cast`, `console`) for the full web preview
+  `global`, `globals`, `callbacks`, `cast`, `console`) for the Web Preview
   demos, registered as the `wasm` WIT dependency in `zena-package.json`.
-- **`web-host.js`** — Minimal JS host shim for the plain-Nightly demos
-  (`hello-dom` and `dom-app`), passing DOM constructors, `getDocument`, `log`,
-  and method aliases for the few DOM properties that lack method equivalents.
+- **`web-host.js`** — Minimal JS host shim for the shimmed demos (`hello-dom`
+  and `dom-app`), passing DOM constructors, `getDocument`, `log`, and method
+  aliases for the few DOM properties that lack method equivalents.
 - Each demo directory contains its own `world.wit` declaring only the imports
   and exports that component needs.
 
 ## Demos
 
-### Plain Firefox Nightly
+### Component Model JS-API (Core)
 
 - **`hello-js/`** — Imports a world-level `log: func(msg: string)` and exports
   `run: func()`, instantiated via `WebAssembly.Component` in `main.js`.
 - **`hello-dom/`** — Appends `<h1 class="hello from-zena">Hello from Zena!</h1>`
-  to `document.body` using flat world-level DOM resources and `web-host.js`.
-- **`dom-app/`** — Interactive counter and dynamic DOM list using flat
-  world-level DOM resources and `web-host.js`.
+  to `document.body` using world-level DOM resources and `web-host.js`.
+- **`dom-app/`** — Interactive counter and dynamic DOM list using world-level
+  DOM resources and `web-host.js`.
 
-### Full Web Preview Build (No JS DOM Shims)
+### Web Preview Bindings (No JS DOM Shims)
 
 - **`hello-dom-native/`** — Appends `<h1 class="hello from-zena">Hello from Zena!</h1>`
   to `document.body` using `web.wit` directly against `globalThis` via
@@ -78,14 +77,20 @@ Build and validate every emitted component with `wasm-tools`:
 ./target/release/zena run ./examples/components-web:validate
 ```
 
-## Interactive Playground (Website)
+## Website & Playground
 
-The full web preview demos (plus `hello-js`) are available as live, editable
-projects in the website playground at `/demos/components-web/` (compiled
-directly to WebAssembly components in the browser):
+Building the website automatically compiles and deploys both:
+
+- **`/demos/components-web/`** — Interactive playground where each demo can be
+  edited and compiled to a WebAssembly component directly in the browser.
+- **`/demos/components-web/standalone/`** — Prebuilt standalone HTML + `.wasm`
+  pages served directly without playground chrome or a Service Worker.
+
+Run locally with:
 
 ```bash
 ./target/release/zena run ./packages/website:serve
 ```
 
-Then open `http://localhost:8080/demos/components-web/` in Firefox Nightly.
+Then open `http://localhost:8080/demos/components-web/` or
+`http://localhost:8080/demos/components-web/standalone/`.
