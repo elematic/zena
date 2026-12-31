@@ -25,13 +25,14 @@ let unit = null;
  */
 class MapBackedSet<T extends Hashable> with IterableUtils<T> implements Set<T> {
   #map: HashMap<T, null>;
-  spec var elements = ImmutableSet.empty<T>();
+  spec elements = this.#map.entries.keys();
 
   // A set can be sent to a worker when its members can.
   when (T extends Sendable) implements Sendable {}
 
-  new(this.#map)
-    spec ensures (this.elements == ImmutableSet.empty<T>());
+  new(map: HashMap<T, null>)
+    spec ensures (this.elements == map.entries.keys())
+    : #map = map;
 
   size: NonNegative {
     get {
@@ -44,32 +45,32 @@ class MapBackedSet<T extends Hashable> with IterableUtils<T> implements Set<T> {
    * false if it already existed.
    */
   add(value: T): boolean
+    spec ensures (result == !old(this.elements).has(value))
     spec ensures (this.elements == old(this.elements).add(value))
+    spec ensures (this.size == if (result) old(this.size) + 1 else old(this.size))
   {
     if (this.#map.has(value)) {
-      spec {
-        this.elements = this.elements.add(value);
-      }
       return false;
     }
     this.#map[value] = unit;
-    spec {
-      this.elements = this.elements.add(value);
-    }
     return true;
   }
 
   /**
    * Checks if the set contains the given value.
    */
-  readonly operator [](value: T): boolean {
+  readonly operator [](value: T): boolean
+    spec ensures (result == this.elements.has(value))
+  {
     return this.#map.has(value);
   }
 
   /**
    * Checks if the set contains the given value.
    */
-  readonly has(value: T): boolean {
+  readonly has(value: T): boolean
+    spec ensures (result == this.elements.has(value))
+  {
     return this.#map.has(value);
   }
 
@@ -78,25 +79,20 @@ class MapBackedSet<T extends Hashable> with IterableUtils<T> implements Set<T> {
    * false if it didn't exist.
    */
   delete(value: T): boolean
+    spec ensures (result == old(this.elements).has(value))
     spec ensures (this.elements == old(this.elements).remove(value))
+    spec ensures (this.size == if (result && old(this.size) > 0) old(this.size) - 1 else old(this.size))
   {
-    let removed = this.#map.delete(value);
-    spec {
-      this.elements = this.elements.remove(value);
-    }
-    return removed;
+    return this.#map.delete(value);
   }
 
   /**
    * Removes all values from the set.
    */
   clear(): void
-    spec ensures (this.elements == ImmutableSet.empty<T>())
+    spec ensures (this.size == 0 && this.elements == ImmutableSet.empty<T>())
   {
     this.#map.clear();
-    spec {
-      this.elements = ImmutableSet.empty<T>();
-    }
   }
 
   /**
@@ -116,7 +112,7 @@ class MapBackedSet<T extends Hashable> with IterableUtils<T> implements Set<T> {
 export final class HashSet<T extends Hashable> extends MapBackedSet<T> {
   new(capacity: i32 = 16)
     requires (capacity <= 0x40000000)
-    spec ensures (this.elements == ImmutableSet.empty<T>())
+    spec ensures (this.size == 0 && this.elements == ImmutableSet.empty<T>())
     : super(new HashMap<T, null>(capacity));
 }
 
@@ -137,6 +133,6 @@ export final class HashSet<T extends Hashable> extends MapBackedSet<T> {
 export final class OrderedHashSet<T extends Hashable> extends MapBackedSet<T> {
   new(capacity: i32 = 16)
     requires (capacity <= 0x40000000)
-    spec ensures (this.elements == ImmutableSet.empty<T>())
+    spec ensures (this.size == 0 && this.elements == ImmutableSet.empty<T>())
     : super(new OrderedMap<T, null>(capacity));
 }

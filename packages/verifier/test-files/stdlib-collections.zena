@@ -190,33 +190,47 @@ export function growableContentsProof(a: i32, b: i32): i32
   return popped;
 }
 
-export function hashMapEntriesProof(k1: i32, k2: i32, v1: i32, v2: i32): void
-  requires (k1 != k2)
+export function hashMapEntriesProof(k1: i32, k2: i32, k3: i32, v1: i32, v2: i32): i32
+  requires (k1 != k2 && k1 != k3 && k2 != k3)
+  ensures (result == v1)
 {
   let m = new HashMap<i32, i32>(4);
-  spec assert (m.entries == ImmutableMap.empty<i32, i32>());
+  spec assert (m.entries == ImmutableMap.empty<i32, i32>() && m.size == 0);
+  spec assert (!m.has(k1));
+  spec assert (m.getOr(k3, 99) == 99);
   m[k1] = v1;
   m[k2] = v2;
-  spec assert (m.entries.has(k1) && m.entries[k1] == v1);
-  spec assert (m.entries.has(k2) && m.entries[k2] == v2);
-  m.delete(k1);
-  spec assert (!m.entries.has(k1) && m.entries.has(k2));
+  spec assert (m.size == 2);
+  spec assert (m.has(k1) && m[k1] == v1);
+  spec assert (m.has(k2) && m[k2] == v2);
+  spec assert (!m.has(k3) && m.getOr(k1, 0) == v1 && m.getOr(k3, 99) == 99);
+  let out = m[k1];
+  let removed1 = m.delete(k1);
+  spec assert (removed1 && !m.has(k1) && m.has(k2) && m.size == 1);
+  let removed1Again = m.delete(k1);
+  spec assert (!removed1Again && m.size == 1);
   m.clear();
-  spec assert (m.entries == ImmutableMap.empty<i32, i32>());
+  spec assert (m.size == 0 && !m.has(k2) && m.entries == ImmutableMap.empty<i32, i32>());
+  return out;
 }
 
-export function hashSetElementsProof(a: i32, b: i32): void
-  requires (a != b)
+export function hashSetElementsProof(a: i32, b: i32, c: i32): void
+  requires (a != b && a != c && b != c)
 {
   let s = new HashSet<i32>(4);
-  spec assert (s.elements == ImmutableSet.empty<i32>());
-  s.add(a);
-  s.add(b);
-  spec assert (s.elements.has(a) && s.elements.has(b));
-  s.delete(a);
-  spec assert (!s.elements.has(a) && s.elements.has(b));
+  spec assert (s.size == 0 && !s.has(a) && s.elements == ImmutableSet.empty<i32>());
+  let addedA = s.add(a);
+  spec assert (addedA && s.has(a) && s[a] && !s.has(b) && s.size == 1);
+  let addedAAgain = s.add(a);
+  spec assert (!addedAAgain && s.size == 1);
+  let addedB = s.add(b);
+  spec assert (addedB && s.has(a) && s.has(b) && !s.has(c) && s.size == 2);
+  let removedA = s.delete(a);
+  spec assert (removedA && !s.has(a) && s.has(b) && s.size == 1);
+  let removedAAgain = s.delete(a);
+  spec assert (!removedAAgain && s.size == 1);
   s.clear();
-  spec assert (s.elements == ImmutableSet.empty<i32>());
+  spec assert (s.size == 0 && !s.has(b) && s.elements == ImmutableSet.empty<i32>());
 }
 
 export function main(): i32 {
@@ -232,7 +246,7 @@ export function main(): i32 {
   useRanges(0..4, 4);
   useMapsAndSets(1, 2);
   growableContentsProof(10, 20);
-  hashMapEntriesProof(1, 2, 10, 20);
-  hashSetElementsProof(1, 2);
+  hashMapEntriesProof(1, 2, 3, 10, 20);
+  hashSetElementsProof(1, 2, 3);
   return 0;
 }

@@ -716,6 +716,7 @@ enum CollectionAxiomKind {
   MapEmpty,
   MapSet,
   MapRemove,
+  MapKeys,
   MapEq,
   SetEmpty,
   SetAdd,
@@ -5418,9 +5419,11 @@ final class Translator {
           if (used.has(r.index)) { setNeeded = true; break; }
         }
       }
+      var hasMapKeys = false;
       for (var ci = 0; ci < colAxioms.length; ci += 1) {
         if (!activeCol[ci]) { continue; }
         let ax = colAxioms[ci];
+        if (ax.kind == CollectionAxiomKind.MapKeys) { hasMapKeys = true; }
         if (ax.kind == CollectionAxiomKind.ListEq && ax.needsWitness) { listNeeded = true; }
         if (ax.kind == CollectionAxiomKind.MapEq && ax.needsWitness) { mapNeeded = true; }
         if ((ax.kind == CollectionAxiomKind.SetEq || ax.kind == CollectionAxiomKind.SetIsSubsetOf) && ax.needsWitness) {
@@ -5428,6 +5431,16 @@ final class Translator {
         }
         activeColList.push(ax);
         activeColSkolems.push(colSkolems[ci]);
+      }
+      if (hasMapKeys) {
+        if (setNeeded) { mapNeeded = true; }
+        if (mapNeeded) { setNeeded = true; }
+        for (let k in mapKeys) {
+          this.#addCandidateIndex(setKeys, setKeySeen, k);
+        }
+        for (let k in setKeys) {
+          this.#addCandidateIndex(mapKeys, mapKeySeen, k);
+        }
       }
       if (activeColList.length > 0) {
         this.#emitCollectionAxioms(
@@ -5671,6 +5684,19 @@ final class Translator {
               );
               axioms.push(terms.implies(diffKey, valEq));
             }
+          }
+        }
+        case CollectionAxiomKind.MapKeys: {
+          if (!mapNeeded && !setNeeded) { continue; }
+          let mHas = cols.mapHasArray();
+          let sHas = cols.setHasArray();
+          for (let k in setKeys) {
+            axioms.push(
+              terms.equal(
+                terms.select(sHas, this.#elementKey(ax.res, k)),
+                terms.select(mHas, this.#elementKey(ax.src, k)),
+              )
+            );
           }
         }
         case CollectionAxiomKind.MapEq: {
@@ -8240,6 +8266,21 @@ final class Translator {
             ));
           }
         }
+        return after;
+      }
+      case OpenCollectionOpKind.MapKeys: {
+        if (!this.#isReference(op.arg0)) {
+          return reached;
+        }
+        let mRef = this.#referenceOf(op.arg0);
+        let res = this.#referenceOf(inst);
+        let mSz = terms.select(cols.mapSizesArray(), mRef);
+        let sSz = terms.select(cols.setSizesArray(), res);
+        var after = this.#pastNullCheck(reached, op.arg0, mRef);
+        after = this.#grant(after, terms.distinct(res, this.#noObject()));
+        after = this.#grant(after, terms.signedGreaterOrEqual(mSz, zero32));
+        after = this.#grant(after, terms.equal(sSz, mSz));
+        cols.axioms.push(new CollectionAxiom(CollectionAxiomKind.MapKeys, res, mRef));
         return after;
       }
       case OpenCollectionOpKind.MapEq: {
