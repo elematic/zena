@@ -7,7 +7,8 @@ import { equal, isTrue, isFalse } from 'zena:assert';
 import { readFile } from 'zena:fs';
 import { JsonObject, parseJson } from 'zena:json';
 import { ModuleExport } from '../lib/module-resolver.zena';
-import { loadWorkspace, buildStdlibConfig } from '../lib/package-manifest.zena';
+import { loadWorkspace, buildStdlibConfig, loadStdlibConfig, setActiveStdlibConfig } from '../lib/package-manifest.zena';
+import { createCompiler } from '../lib/compiler.zena';
 import { stdlibLibraryOf, stdlibLibraryAnswers } from '../lib/stdlib-manifest.zena';
 import { MockHost } from './test-utils.zena';
 
@@ -601,6 +602,67 @@ export let tests = suite("Package Manifest", () => {
       equal(appDeps["zena-lang:semver"], "zena-lang:semver");
       let runtimeDeps = packages["lattice:runtime"].dependencies as HashMap<String, String>;
       equal(runtimeDeps["zena-lang:semver"], "zena-lang:semver");
+    });
+  });
+
+  suite("loadStdlibConfig", () => {
+    test("loads stdlib-manifest.json from stdlibRoot or its parent and drives publicLibraries", async () => {
+      // Layout 2: stdlibRoot is packages/stdlib with root="."
+      let host2 = new MockHost();
+      host2.addFile("/ws/packages/stdlib/stdlib-manifest.json", `{
+        "name": "zena",
+        "root": ".",
+        "modules": {
+          "json": {"path": "json/src/index.zena"},
+          "http": {"path": "http/src/index.zena"},
+          "http/client": {"path": "http/src/client.zena"},
+          "http/transport.zena": {
+            "virtual": {"core": "http/src/transport-none.zena", "component": "http/src/transport-wasi.zena"},
+            "internal": true
+          },
+          "cli": {
+            "virtual": {"component": "cli/src/component.zena"}
+          }
+        }
+      }`);
+      let cfg2 = await loadStdlibConfig(host2, "/ws/packages/stdlib");
+      equal(cfg2.root, "/ws/packages/stdlib");
+      equal(cfg2.witRoot as String, "/ws/packages/stdlib/host-wit");
+      equal(stdlibLibraryOf("zena:json/src/index.zena") as String, "json");
+      equal(stdlibLibraryOf("zena:http/src/client.zena") as String, "http");
+      equal(stdlibLibraryOf("zena:http/src/transport-wasi.zena") as String, "http");
+
+      let compiler = createCompiler(host2, {
+        stdlibRoot: cfg2.root,
+        stdlibConfig: cfg2,
+        packages: new Map(),
+      });
+      let httpLibs = await compiler.publicLibraries("zena:http", "core");
+      equal(httpLibs.length, 2);
+      equal(httpLibs[0], "zena:http/src/client.zena");
+      equal(httpLibs[1], "zena:http/src/index.zena");
+      // Target-restricted stdlib package returns empty on unsupported target and its entry on supported target.
+      let cliCore = await compiler.publicLibraries("zena:cli", "core");
+      equal(cliCore.length, 0);
+      let cliComp = await compiler.publicLibraries("zena:cli", "component");
+      equal(cliComp.length, 1);
+      equal(cliComp[0], "zena:cli/src/component.zena");
+
+      // Layout 1: stdlibRoot is packages/stdlib/zena, manifest is in parent with root="zena".
+      let host1 = new MockHost();
+      host1.addFile("/ws/packages/stdlib/stdlib-manifest.json", `{
+        "name": "zena",
+        "root": "zena",
+        "modules": {
+          "json": {}
+        }
+      }`);
+      let cfg1 = await loadStdlibConfig(host1, "/ws/packages/stdlib/zena");
+      equal(cfg1.root, "/ws/packages/stdlib/zena");
+      equal(stdlibLibraryOf("zena:json") as String, "json");
+
+      // Restore built-in fallback config for subsequent tests in the suite.
+      setActiveStdlibConfig(buildStdlibConfig(""));
     });
   });
 });

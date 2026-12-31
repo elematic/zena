@@ -118,6 +118,11 @@ fn host_to_guest_path(path: &Path) -> String {
     raw.into_owned()
 }
 
+fn has_stdlib_dir(root: &Path) -> bool {
+    root.join("packages/stdlib/zena").is_dir()
+        || root.join("packages/stdlib/stdlib-manifest.json").is_file()
+}
+
 /// Explicit checkout override from `ZENA_ROOT`, if set and pointing to a Zena checkout.
 fn env_zena_root() -> Option<PathBuf> {
     let dir = std::env::var("ZENA_ROOT").ok()?;
@@ -126,7 +131,7 @@ fn env_zena_root() -> Option<PathBuf> {
     }
     let path = PathBuf::from(&dir);
     let canonical = clean_canonicalize(&path).unwrap_or(path);
-    if canonical.join("packages/stdlib/zena").is_dir() && canonical.join("packages/cli").is_dir() {
+    if has_stdlib_dir(&canonical) && canonical.join("packages/cli").is_dir() {
         Some(canonical)
     } else {
         None
@@ -150,7 +155,7 @@ fn checkout_containing(exe: &Path) -> Option<PathBuf> {
     canonical
         .ancestors()
         .skip(1)
-        .find(|dir| dir.join("packages/stdlib/zena").is_dir() && dir.join("packages/cli").is_dir())
+        .find(|dir| has_stdlib_dir(dir) && dir.join("packages/cli").is_dir())
         .map(Path::to_path_buf)
 }
 
@@ -165,7 +170,7 @@ fn build_checkout() -> Option<PathBuf> {
         .parent()
         .and_then(|p| p.parent())
         .and_then(|p| clean_canonicalize(p).ok())?;
-    if root.join("packages/stdlib/zena").is_dir() && root.join("packages/cli").is_dir() {
+    if has_stdlib_dir(&root) && root.join("packages/cli").is_dir() {
         Some(root)
     } else {
         None
@@ -227,7 +232,7 @@ fn lists_package(root: &Path, package: &Path) -> bool {
 /// checkout of Zena, as a worktree is, else the checkout the binary was
 /// built in, else neither, for the bundled copies.
 fn source_root(workspace: &Path, checkout: Option<&Path>) -> Option<PathBuf> {
-    if workspace.join("packages/stdlib/zena").is_dir() {
+    if has_stdlib_dir(workspace) {
         return Some(workspace.to_path_buf());
     }
     checkout.map(Path::to_path_buf)
@@ -248,8 +253,17 @@ fn resolve_stdlib_dir(sources: Option<&Path>) -> Result<PathBuf> {
         }
     }
     if let Some(root) = sources {
-        let stdlib = root.join("packages/stdlib/zena");
-        if stdlib.is_dir() {
+        let legacy_stdlib = root.join("packages/stdlib/zena");
+        if legacy_stdlib.is_dir() {
+            return clean_canonicalize(&legacy_stdlib).with_context(|| {
+                format!(
+                    "Failed to canonicalize stdlib dir: {}",
+                    legacy_stdlib.display()
+                )
+            });
+        }
+        let stdlib = root.join("packages/stdlib");
+        if stdlib.join("stdlib-manifest.json").is_file() {
             return clean_canonicalize(&stdlib).with_context(|| {
                 format!("Failed to canonicalize stdlib dir: {}", stdlib.display())
             });
