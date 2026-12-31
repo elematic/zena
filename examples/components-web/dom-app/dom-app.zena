@@ -1,0 +1,166 @@
+import { getDocument, log } from 'example:dom-app/dom-app';
+
+var count = 0;
+var nextItemId = 1;
+
+function updateCounterDisplay(): void {
+  let doc = getDocument();
+  if (let (true, el) = doc.getElementById('counter-value')) {
+    el.setTextContent(`${count}`);
+    el.setAttribute('data-state', if (count > 0) {
+      'positive'
+    } else if (count < 0) {
+      'negative'
+    } else {
+      'zero'
+    });
+  }
+  if (let (true, el) = doc.getElementById('counter-badge')) {
+    el.setTextContent(if (count == 0) {
+      'neutral'
+    } else if (count > 0) {
+      `+${count}`
+    } else {
+      `${count}`
+    });
+  }
+}
+
+function updateItemCount(): void {
+  let doc = getDocument();
+  var total: u32 = 0;
+  if (let (true, listEl) = doc.getElementById('item-list')) {
+    total = listEl.getChildElementCount();
+  }
+  if (let (true, summaryEl) = doc.getElementById('item-count')) {
+    summaryEl.setTextContent(if (total == 1) {
+      '1 item in DOM'
+    } else {
+      `${total} items in DOM`
+    });
+  }
+  if (let (true, noteEl) = doc.getElementById('empty-note')) {
+    if (total == 0) {
+      noteEl.removeAttribute('hidden');
+    } else {
+      noteEl.setAttribute('hidden', '');
+    }
+  }
+}
+
+function appendListItem(label: String): void {
+  let doc = getDocument();
+  if (let (true, listEl) = doc.getElementById('item-list')) {
+    let item = doc.createElement('li');
+    item.setAttribute('class', 'item-row');
+    let itemNum = nextItemId;
+    nextItemId += 1;
+    item.setAttribute('data-item-id', `${itemNum}`);
+
+    let tag = doc.createElement('span');
+    tag.setAttribute('class', 'item-index');
+    tag.setTextContent(`#${itemNum}`);
+    item.append(tag);
+
+    let text = doc.createElement('span');
+    text.setAttribute('class', 'item-label');
+    text.setTextContent(label);
+    item.append(text);
+
+    listEl.append(item);
+  }
+  updateItemCount();
+}
+
+export function mount(): void {
+  log('Mounting Zena DOM demo component...');
+  let doc = getDocument();
+  doc.setTitle('Zena Components for the Web — DOM Demo');
+
+  if (let (true, rootEl) = doc.getElementById('app')) {
+    rootEl.setTextContent('');
+
+    // Counter card
+    let card = doc.createElement('section');
+    card.setAttribute('class', 'card');
+
+    let h2 = doc.createElement('h2');
+    h2.setTextContent('Counter (updated from Zena)');
+    card.append(h2);
+
+    let readout = doc.createElement('div');
+    readout.setAttribute('class', 'counter-readout');
+
+    let valueEl = doc.createElement('span');
+    valueEl.setAttribute('id', 'counter-value');
+    valueEl.setAttribute('class', 'counter-value');
+    readout.append(valueEl);
+
+    let badgeEl = doc.createElement('span');
+    badgeEl.setAttribute('id', 'counter-badge');
+    badgeEl.setAttribute('class', 'badge');
+    readout.append(badgeEl);
+
+    card.append(readout);
+    rootEl.append(card);
+
+    // List card
+    let listCard = doc.createElement('section');
+    listCard.setAttribute('class', 'card');
+
+    let headerRow = doc.createElement('div');
+    headerRow.setAttribute('class', 'card-header');
+
+    let listHeading = doc.createElement('h2');
+    listHeading.setTextContent('Dynamic DOM List');
+    headerRow.append(listHeading);
+
+    let countEl = doc.createElement('span');
+    countEl.setAttribute('id', 'item-count');
+    countEl.setAttribute('class', 'muted');
+    headerRow.append(countEl);
+
+    listCard.append(headerRow);
+
+    let emptyEl = doc.createElement('p');
+    emptyEl.setAttribute('id', 'empty-note');
+    emptyEl.setAttribute('class', 'muted');
+    emptyEl.setTextContent('No items yet. Add one above.');
+    listCard.append(emptyEl);
+
+    let ul = doc.createElement('ul');
+    ul.setAttribute('id', 'item-list');
+    ul.setAttribute('class', 'item-list');
+    listCard.append(ul);
+
+    rootEl.append(listCard);
+  }
+
+  updateCounterDisplay();
+  appendListItem('Created by Zena via WebAssembly Component Model');
+  appendListItem('Direct DOM resource handles with automatic drop');
+}
+
+export function increment(): void {
+  count += 1;
+  updateCounterDisplay();
+}
+
+export function decrement(): void {
+  count -= 1;
+  updateCounterDisplay();
+}
+
+export function addItem(label: String): void {
+  if (label.length == 0) { return; }
+  appendListItem(label);
+}
+
+export function clearItems(): void {
+  if (let (true, listEl) = getDocument().getElementById('item-list')) {
+    while (let (true, childEl) = listEl.getFirstElementChild()) {
+      childEl.remove();
+    }
+  }
+  updateItemCount();
+}
