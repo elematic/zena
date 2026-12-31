@@ -3136,16 +3136,9 @@ export async function synthesizeWitModule(host: CompilerHost, canonicalPath: Str
               .append(reason).append("\n");
         }
       }
-      continue;
-    }
-    let nf = item.func as NamedFunc;
-    let rendered = renderFunc(body, nf, interfaceName, iface.def.items,
-        uses);
-    if (rendered != "") {
-      skipped.append("//   ").append(nf.name.name).append(": ")
-          .append(rendered).append("\n");
     }
   }
+  renderInterfaceFuncs(body, skipped, iface.def.items, interfaceName, uses);
   drainHelpers(body, uses, interfaceName);
   emitHelperTrailer(body, uses);
   if (uses.fixedArray) {
@@ -3411,38 +3404,126 @@ function zenaMemberName(witName: String): String {
   return camel;
 }
 
-function renderFunc(
-  sb: StringBuilder,
-  nf: NamedFunc,
-  interfaceName: String,
+/**
+ * Render an interface's or world's top-level functions, pairing infallible
+ * `get()`/`set()` accessors into exported Zena module accessors so callers
+ * read `document` directly rather than calling `document()`.
+ */
+function renderInterfaceFuncs(
+  body: StringBuilder,
+  skipped: StringBuilder,
   ifaceItems: GrowableArray<InterfaceItem>,
+  interfaceName: String,
   uses: SynthUses
-): String {
-  let externField = exportedFuncName(nf.name.name, nf.func.accessor);
-  var zenaName = camelName(nf.name.name);
-  var rawName = zenaName;
-  if (nf.func.accessor == FuncAccessor.Get) {
-    var hasSetter = false;
-    for (let item in ifaceItems) {
-      if (item.tag == InterfaceItemTag.Func) {
-        let other = item.func as NamedFunc;
-        if (other.name.name == nf.name.name &&
-            other.func.accessor == FuncAccessor.Set) {
-          hasSetter = true;
-        }
+): void {
+  let propNames = new Array<String>();
+  let propWitNames = new Array<String>();
+  let propTypes = new Array<String>();
+  let propHasSetter = new Array<boolean>();
+
+  let getterUsesAccessor = (nf: NamedFunc): boolean => {
+    if (nf.func.accessor != FuncAccessor.Get || nf.func.isAsync ||
+        nf.func.params.length != 0) {
+      return false;
+    }
+    let res = nf.func.result;
+    if (res == null) { return false; }
+    let ty = classifyType(res, ifaceItems);
+    return ty.kind != TyKind.Unsupported && ty.kind != TyKind.ResultT;
+  };
+
+  let propIndexOf = (witName: String): i32 => {
+    for (var i = 0; i < propWitNames.length; i += 1) {
+      if (propWitNames[i] == witName) { return i; }
+    }
+    return -1;
+  };
+
+  // First pass: regular functions and getters.
+  for (let item in ifaceItems) {
+    if (item.tag != InterfaceItemTag.Func) { continue; }
+    let nf = item.func as NamedFunc;
+    if (nf.func.accessor == FuncAccessor.Set) { continue; }
+    let fnName = nf.name.name;
+    let externField = exportedFuncName(fnName, nf.func.accessor);
+    var mode = new FnMode("", "", "", "", false);
+    var isPropGetter = false;
+    if (nf.func.accessor == FuncAccessor.Get) {
+      let pas = pascalName(fnName);
+      if (getterUsesAccessor(nf)) {
+        isPropGetter = true;
+        mode = new FnMode(externField, "witGet" + pas, "witGet" + pas,
+            "function ", false);
+      } else {
+        mode = new FnMode(externField, "get" + pas, "get" + pas,
+            "export function ", false);
+      }
+    } else {
+      let zName = zenaMemberName(fnName);
+      mode = new FnMode(externField, zName, zName, "export function ", false);
+    }
+    let rendered = renderFuncIn(body, body, nf, interfaceName, ifaceItems,
+        uses, mode);
+    if (rendered != "") {
+      skipped.append("//   ").append(fnName).append(": ")
+          .append(rendered).append("\n");
+    } else if (isPropGetter) {
+      let resTy = classifyType(nf.func.result as Type, ifaceItems);
+      propNames.push(zenaMemberName(fnName));
+      propWitNames.push(fnName);
+      propTypes.push(zenaTypeOf(resTy, uses));
+      propHasSetter.push(false);
+    }
+  }
+
+  // Second pass: setters, pairing void setters with their module accessors
+  // and rendering fallible or unpaired setters as `setFoo`.
+  for (let item in ifaceItems) {
+    if (item.tag != InterfaceItemTag.Func) { continue; }
+    let nf = item.func as NamedFunc;
+    if (nf.func.accessor != FuncAccessor.Set) { continue; }
+    let fnName = nf.name.name;
+    let pas = pascalName(fnName);
+    let externField = exportedFuncName(fnName, nf.func.accessor);
+    let pIdx = propIndexOf(fnName);
+    let canPair = pIdx >= 0 && nf.func.result == null && !nf.func.isAsync &&
+        nf.func.params.length == 1 &&
+        zenaTypeOf(classifyType(nf.func.params[0].type, ifaceItems), uses) ==
+            propTypes[pIdx];
+    if (canPair) {
+      let mode = new FnMode(externField, "witSet" + pas, "witSet" + pas,
+          "function ", false);
+      let rendered = renderFuncIn(body, body, nf, interfaceName, ifaceItems,
+          uses, mode);
+      if (rendered != "") {
+        skipped.append("//   ").append(fnName).append(" (set): ")
+            .append(rendered).append("\n");
+      } else {
+        propHasSetter[pIdx] = true;
+      }
+    } else {
+      let mode = new FnMode(externField, "set" + pas, "set" + pas,
+          "export function ", false);
+      let rendered = renderFuncIn(body, body, nf, interfaceName, ifaceItems,
+          uses, mode);
+      if (rendered != "") {
+        skipped.append("//   ").append(fnName).append(" (set): ")
+            .append(rendered).append("\n");
       }
     }
-    rawName = "get" + pascalName(nf.name.name);
-    if (hasSetter) {
-      zenaName = rawName;
-    }
-  } else if (nf.func.accessor == FuncAccessor.Set) {
-    rawName = "set" + pascalName(nf.name.name);
-    zenaName = rawName;
   }
-  return renderFuncIn(sb, sb, nf, interfaceName, ifaceItems, uses,
-      new FnMode(externField, zenaName, rawName, "export function ",
-          false));
+
+  // Emit exported Zena module accessors forwarding to the private helpers.
+  for (var i = 0; i < propNames.length; i += 1) {
+    let prop = propNames[i];
+    let pas = pascalName(propWitNames[i]);
+    body.append("export ").append(prop).append(": ").append(propTypes[i])
+        .append(" {\n  get { return witGet").append(pas).append("(); }\n");
+    if (propHasSetter[i]) {
+      body.append("  set(value) { witSet").append(pas).append("(value); }\n");
+    }
+    body.append("}\n\n");
+  }
 }
 
 /**
@@ -3508,15 +3589,9 @@ function synthesizeWorldImportsModule(
         skipped.append("//   ").append(td.name.name).append(": ")
             .append(reason).append("\n");
       }
-      continue;
-    }
-    let nf = item.func as NamedFunc;
-    let rendered = renderFunc(body, nf, worldNamespace, synthItems, uses);
-    if (rendered != "") {
-      skipped.append("//   ").append(nf.name.name).append(": ")
-          .append(rendered).append("\n");
     }
   }
+  renderInterfaceFuncs(body, skipped, synthItems, worldNamespace, uses);
   drainHelpers(body, uses, worldNamespace);
   emitHelperTrailer(body, uses);
   if (uses.fixedArray) {
@@ -3701,7 +3776,9 @@ function renderFuncIn(
     }
   }
   let zenaName = mode.zenaName;
-  let freeMode = mode.declHead == "export function " && !mode.selfHandle;
+  let isExportedFree = mode.declHead == "export function " && !mode.selfHandle;
+  let freeMode = (isExportedFree || mode.declHead == "function ") &&
+      !mode.selfHandle;
 
   if (func.isAsync) {
     if (!anyRich && !hasResult && freeMode && !paramsSpill) {
@@ -3729,7 +3806,8 @@ function renderFuncIn(
           .append("_raw(").append(sig.toString()).append("): i32;\n");
       // A frame that is cancelled while it waits ends the call, as in
       // the wrapper below.
-      rawSink.append("export async function ").append(zenaName)
+      rawSink.append(if (isExportedFree) "export async function " else "async function ")
+          .append(zenaName)
           .append("(").append(sig.toString())
           .append("): Future<void> {\n  let packed = ")
           .append(zenaName).append("_raw(").append(args.toString())
@@ -3760,7 +3838,8 @@ function renderFuncIn(
     }
     rawSink.append("@external(\"").append(interfaceName).append("\", \"")
         .append(mode.externField).append("\")\n");
-    rawSink.append("export declare function ").append(zenaName)
+    rawSink.append(if (isExportedFree) "export declare function " else "declare function ")
+        .append(zenaName)
         .append("(").append(sig.toString()).append("): ")
         .append(if (hasResult) resultTy.scalar else "void")
         .append(";\n");
@@ -3884,8 +3963,11 @@ function renderFuncIn(
     uses.hasAsync = true;
     // A free function exports; a method, static or constructor keeps
     // its member head with `async` in front.
-    declHead = if (freeMode) "export async function "
-        else mode.declHead + "async ";
+    declHead = if (freeMode) {
+      if (isExportedFree) "export async function " else "async function "
+    } else {
+      mode.declHead + "async "
+    };
     wrapResult = `Future<${wrapResult}>`;
   }
   sb.append(declHead).append(zenaName).append("(")

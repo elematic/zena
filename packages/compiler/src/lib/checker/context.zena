@@ -13,7 +13,7 @@ import {
 import {
   ClassDeclaration, DeclareFunction, EnumDeclaration, Expression,
   FunctionExpression, Identifier, ImportSpecifier, InterfaceDeclaration, MixinDeclaration,
-  Module, Node, NodeId, Parameter, SealedVariant, SourceLocation, StringLiteral,
+  Module, ModuleAccessorDeclaration, Node, NodeId, Parameter, SealedVariant, SourceLocation, StringLiteral,
   TypeAliasDeclaration, TypeAnnotation, TypeParameter, VariableDeclaration, decoratorStringArg,
   makeNodeIdGenerator
 } from '../ast.zena';
@@ -3031,6 +3031,14 @@ export final class CheckerContext {
     loc: SourceLocation | null,
     exprNode: Node | null = null,
   ): void {
+    // Reading a module accessor invokes its getter and yields a fresh value;
+    // it never moves out of a stored variable binding.
+    if (exprNode is Identifier) {
+      let sym = this.model.resolve(exprNode);
+      if (sym != null && sym.resolveTarget().declaration is ModuleAccessorDeclaration) {
+        return;
+      }
+    }
     this.#body.hasOwnershipMove = true;
     if (exprNode != null) {
       this.model.setMovedExpr(exprNode, id);
