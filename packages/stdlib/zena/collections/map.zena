@@ -75,10 +75,14 @@ export interface Map<K, V> extends Iterable<MapEntry<K, V>> {
    * reach for it only when the key's presence is an invariant rather than a
    * question.
    */
-  operator [](key: K): V;
+  operator [](key: K): V
+    spec ensures (this.entries == old(this.entries) && this.size == old(this.size))
+    spec ensures (this.entries.has(key) && result === this.entries[key]);
 
   /** Associates `value` with `key`, replacing any value already there. */
-  operator []=(key: K, value: V): void;
+  operator []=(key: K, value: V): void
+    spec ensures (this.entries == old(this.entries).set(key, value))
+    spec ensures (this.size == if (old(this.entries).has(key)) old(this.size) else old(this.size) + 1);
 
   /**
    * Updates the value for `key` with `updater` if present, or inserts the
@@ -101,7 +105,9 @@ export interface Map<K, V> extends Iterable<MapEntry<K, V>> {
   get(key: K): inline (true, V) | inline (false, _);
 
   /** The value for `key`, or `defaultValue` if the key is absent. */
-  getOr(key: K, defaultValue: V): V;
+  getOr(key: K, defaultValue: V): V
+    spec ensures (this.entries == old(this.entries) && this.size == old(this.size))
+    spec ensures (if (this.entries.has(key)) result === this.entries[key] else result === defaultValue);
 
   /**
    * `(true, value)` if the key is present, `(false, _)` otherwise.
@@ -113,13 +119,19 @@ export interface Map<K, V> extends Iterable<MapEntry<K, V>> {
   getOption(key: K): Option<V>;
 
   /** Whether `key` is present. */
-  has(key: K): boolean;
+  has(key: K): boolean
+    spec ensures (this.entries == old(this.entries) && this.size == old(this.size))
+    spec ensures (result == this.entries.has(key));
 
   /** Removes `key`. Returns whether it was present. */
-  delete(key: K): boolean;
+  delete(key: K): boolean
+    spec ensures (result == old(this.entries).has(key))
+    spec ensures (this.entries == old(this.entries).remove(key))
+    spec ensures (this.size == if (result && old(this.size) > 0) old(this.size) - 1 else old(this.size));
 
   /** Removes every entry. */
-  clear(): void;
+  clear(): void
+    spec ensures (this.size == 0 && this.entries == ImmutableMap.empty<K, V>());
 
   /** An iterator over the keys, in the map's iteration order. */
   keys(): Iterator<K>;

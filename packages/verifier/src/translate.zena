@@ -62,6 +62,7 @@ import {
   OpenRefIfaceUnwrap,
   OpenRefInlineGet,
   OpenRefInlineTupleNew,
+  OpenRefInterfaceMethod,
   OpenRefRecordField,
   OpenRefRecordNew,
   OpenRefRecordUnionField,
@@ -88,6 +89,7 @@ import {
   OpenMethodCall,
   REFERENCE_WIDTH,
   UnknownCall,
+  callArgList,
   collectCallTypeSubst,
   displayName,
   isOpenNonNullReference,
@@ -103,7 +105,6 @@ import {
   openArrayCopyDestAt,
   openArrayElemKey,
   openArrayIfaceAccessAt,
-  openArrayIfaceLengthAt,
   openArrayKeyFromType,
   openArrayKeyOfValue,
   openArrayLenAt,
@@ -115,6 +116,7 @@ import {
   openFieldWriteAt,
   openGlobalSlotAt,
   openGlobalSlotFromKey,
+  openIfaceGetterFieldAt,
   openIntegerWidth,
   openInterfaceSpecFieldAt,
   openRefAt,
@@ -122,10 +124,12 @@ import {
   openSemanticTypeOf,
   openTermWidth,
   openWidthOfTerm,
+  resolveInterfaceClauseOnly,
   resolveOpenCall,
   sameIntegerBaseType,
   semanticStorageWidth,
   semanticTermWidth,
+  siteOfInst,
   substituteOpenType,
   substituteTypeParams,
   widthInOpen,
@@ -781,6 +785,7 @@ final class CollectionState {
   setKeys = new GrowableArray<Term>();
   setKeySet = new HashSet<i32>();
   listOfMemo = new HashMap<String, Term>();
+  mapKeysMemo = new HashMap<i32, Term>();
   emptyLists = new HashMap<i32, Term>();
   var emptyMap = 0 as Term;
   var hasEmptyMap = false;
@@ -1977,13 +1982,17 @@ final class Translator {
         return true;
       }
     }
+    for (let oldRec in sources.olds) {
+      if (oldRec.value >= oldRec.first && inst >= oldRec.first && inst <= oldRec.value) {
+        return true;
+      }
+    }
     return false;
   }
 
   /**
-   * Whether `inst` is an instruction of a `requires` or `ensures` check of the
-   * body: one from the first instruction of the condition to the
-   * check's `br_if`.
+   * Whether `inst` is an instruction of a `requires` or `ensures` check (or
+   * one of its `old(...)` captures) of the body.
    */
   #isInRequires(inst: i32): boolean {
     let sources = this.#body.sources;
@@ -1998,6 +2007,11 @@ final class Translator {
         (record.clause.kind == ContractKind.Requires || record.clause.kind == ContractKind.Ensures) &&
         inst >= record.first && inst <= record.check
       ) {
+        return true;
+      }
+    }
+    for (let oldRec in sources.olds) {
+      if (oldRec.value >= oldRec.first && inst >= oldRec.first && inst <= oldRec.value) {
         return true;
       }
     }
@@ -2811,6 +2825,7 @@ final class Translator {
         // certain. A call in the condition is a call of this body, so
         // a clause that rests on the condition can have its callee's
         // body read.
+        this.#suppose(terms.implies(reached, isTrue));
         this.#addEdge(passing.target, terms.and(reached, isTrue), passing.argStart);
         return;
       }
@@ -3022,13 +3037,27 @@ final class Translator {
         if (ifaceSlot != null) {
           this.#addField(ifaceSlot);
         }
-        let (arrIfaceLenSlot, _) = openArrayIfaceLengthAt(body, inst);
-        if (arrIfaceLenSlot != null) {
-          this.#addField(arrIfaceLenSlot);
+        let (ifaceGetterSlot, _, _) = openIfaceGetterFieldAt(openProg, body, inst);
+        if (ifaceGetterSlot != null) {
+          this.#addField(ifaceGetterSlot);
         }
         let (arrIfaceRecv, _, _, _, arrIfaceKey) = openArrayIfaceAccessAt(body, inst);
         if (arrIfaceRecv >= 0 && arrIfaceKey != null) {
           this.#addArray(arrIfaceKey);
+          if (withCallees) {
+            let ref = openRefAt(body, inst);
+            if (ref is OpenRefInterfaceMethod) {
+              let declared = resolveInterfaceClauseOnly(openProg, ref.interfaceType, ref.key, ref.chosenOverload);
+              if (declared != null) {
+                let calleeBody = this.#bodyWithClauses(declared);
+                if (calleeBody != null) {
+                  let args = callArgList(body, inst);
+                  let calleeSubst = collectCallTypeSubst(calleeBody, body, args, typeSubst, inst);
+                  this.#collectState(calleeBody, false, reading?.ofClauses(inst), calleeSubst);
+                }
+              }
+            }
+          }
         }
         let (derivedOwner, derivedKey, derivedRecv) = openDerivedSpecFieldAt(body, inst);
         if (derivedOwner != null) {
@@ -3213,7 +3242,8 @@ final class Translator {
         return null;
       }
       let term = this.#termOf(argument);
-      if (this.#isReference(argument) && twoValued.has(term as i32)) {
+      let argSem = openSemanticTypeOf(body.resultType(argument));
+      if (this.#isReference(argument) && !(argSem is ClassType) && twoValued.has(term as i32)) {
         return null;
       }
       inputs.push(term);
@@ -3572,6 +3602,12 @@ final class Translator {
       if (let (true, number) = this.#fieldNumbers.get(writeSlot.key)) {
         written[number] = true;
       }
+      for (var number = 0; number < fields.length; number += 1) {
+        let k = fields[number].key;
+        if (k.startsWith('iface:') || k.startsWith('iface-spec:') || k.startsWith('iface-get:')) {
+          written[number] = true;
+        }
+      }
       return true;
     }
     if (isUnknownFieldWrite) {
@@ -3586,6 +3622,26 @@ final class Translator {
       }
       return true;
     }
+    let (arrIfaceRecv, _, _, isArrIfaceWrite, arrIfaceKey) = openArrayIfaceAccessAt(body, inst);
+    if (arrIfaceRecv >= 0 && arrIfaceKey != null) {
+      if (isArrIfaceWrite) {
+        if (let (true, number) = this.#arrayNumbers.get(arrIfaceKey.key)) {
+          written[this.#elementSlotOf(number)] = true;
+        }
+        let sw = semanticStorageWidth(arrIfaceKey.elementType);
+        for (var number = 0; number < arrays.length; number += 1) {
+          if (semanticStorageWidth(arrays[number].elementType) == sw) {
+            written[this.#elementSlotOf(number)] = true;
+          }
+        }
+        for (var number = 0; number < fields.length; number += 1) {
+          if (fields[number].key.startsWith('iface-spec:')) {
+            written[number] = true;
+          }
+        }
+      }
+      return true;
+    }
     let (accArr, _, _, isArrWrite) = openArrayAccessAt(body, inst);
     if (accArr >= 0) {
       if (isArrWrite) {
@@ -3596,6 +3652,11 @@ final class Translator {
           }
         } else if (let (true, number) = this.#arrayNumbers.get(ak.key)) {
           written[this.#elementSlotOf(number)] = true;
+        }
+        for (var number = 0; number < fields.length; number += 1) {
+          if (fields[number].key.startsWith('iface-spec:')) {
+            written[number] = true;
+          }
         }
       }
       return true;
@@ -3737,7 +3798,12 @@ final class Translator {
         heap[number] = this.#unknownArray(number, this.#block);
       } else {
         let write = written.of(field.key);
-        heap[number] = if (write == null) {
+        let isIfaceField = field.key.startsWith('iface:') ||
+          field.key.startsWith('iface-spec:') ||
+          field.key.startsWith('iface-get:');
+        heap[number] = if (isIfaceField && !written.isEmpty) {
+          this.#unknownArray(number, this.#block)
+        } else if (write == null) {
           this.#heap[number]
         } else if (write.anywhere || args == null) {
           this.#unknownArray(number, this.#block)
@@ -6937,10 +7003,10 @@ final class Translator {
     if (ifaceSlot != null && ifaceRecv >= 0) {
       return this.#translateFieldRead(inst, ifaceSlot, ifaceRecv, ifaceOwner, reached);
     }
-    let (arrIfaceLenSlot, arrIfaceLenRecv) = openArrayIfaceLengthAt(body, inst);
-    if (arrIfaceLenSlot != null && arrIfaceLenRecv >= 0) {
-      let after = this.#translateFieldRead(inst, arrIfaceLenSlot, arrIfaceLenRecv, null, reached);
-      return this.#grantLength(after, this.#bitsOf(inst));
+    let (ifaceGetterSlot, ifaceGetterRecv, ifaceGetterNonNeg) = openIfaceGetterFieldAt(openProg, body, inst);
+    if (ifaceGetterSlot != null && ifaceGetterRecv >= 0) {
+      let after = this.#translateFieldRead(inst, ifaceGetterSlot, ifaceGetterRecv, null, reached);
+      return if (ifaceGetterNonNeg) this.#grantLength(after, this.#bitsOf(inst)) else after;
     }
     let (arrIfaceRecv, arrIfaceIdx, arrIfaceVal, arrIfaceWrite, arrIfaceKey) =
       openArrayIfaceAccessAt(body, inst);
@@ -7495,6 +7561,11 @@ final class Translator {
         this.#heap[this.#elementSlotOf(ifaceNum)] = this.#unknownElements(ifaceNum, this.#block);
       }
     }
+    for (var number = 0; number < this.#fields.length; number += 1) {
+      if (this.#fields[number].key.startsWith('iface-spec:')) {
+        this.#heap[number] = this.#unknownArray(number, this.#block);
+      }
+    }
     return this.#pastElementAccess(inst, reached, array, reference, position);
   }
 
@@ -7518,6 +7589,7 @@ final class Translator {
     let position = this.#bitsOf(index);
     this.#noteQuantifierIndex(position);
     if (isWrite) {
+      let heapBefore = this.#stateNow();
       if (let (true, number) = this.#arrayNumbers.get(key.key)) {
         let slot = this.#elementSlotOf(number);
         this.#heap[slot] = if (
@@ -7539,7 +7611,33 @@ final class Translator {
           this.#heap[this.#elementSlotOf(number)] = this.#unknownElements(number, this.#block);
         }
       }
-      return this.#pastNullCheck(reached, array, reference);
+      for (var number = 0; number < this.#fields.length; number += 1) {
+        if (this.#fields[number].key.startsWith('iface-spec:')) {
+          this.#heap[number] = this.#unknownArray(number, this.#block);
+        }
+      }
+      let after = this.#pastNullCheck(reached, array, reference);
+      let ref = openRefAt(body, inst);
+      if (ref is OpenRefInterfaceMethod) {
+        let declared = resolveInterfaceClauseOnly(
+          this.#openProgram, ref.interfaceType, ref.key, ref.chosenOverload,
+        );
+        if (declared != null) {
+          return this.#readClauses(
+            inst,
+            declared,
+            callArgList(body, inst),
+            inst,
+            siteOfInst(body, inst),
+            heapBefore,
+            after,
+            after,
+            true,
+            this.#granted,
+          );
+        }
+      }
+      return after;
     }
     let resultType = this.#resolvedTypeOf(inst);
     let width = openTermWidth(resultType);
@@ -7553,7 +7651,28 @@ final class Translator {
         }
       }
     }
-    return this.#pastNullCheck(reached, array, reference);
+    let after = this.#pastNullCheck(reached, array, reference);
+    let ref = openRefAt(body, inst);
+    if (ref is OpenRefInterfaceMethod) {
+      let declared = resolveInterfaceClauseOnly(
+        this.#openProgram, ref.interfaceType, ref.key, ref.chosenOverload,
+      );
+      if (declared != null) {
+        return this.#readClauses(
+          inst,
+          declared,
+          callArgList(body, inst),
+          inst,
+          siteOfInst(body, inst),
+          this.#stateNow(),
+          after,
+          after,
+          true,
+          this.#granted,
+        );
+      }
+    }
+    return after;
   }
 
   #forgetElements(array: OpenArrayKey | null): void {
@@ -7563,6 +7682,11 @@ final class Translator {
       let curKey = this.#arrays[number].key;
       if (array == null || curKey == array.key || (ifaceKey != '' && curKey == ifaceKey)) {
         this.#heap[this.#elementSlotOf(number)] = this.#unknownElements(number, this.#block);
+      }
+    }
+    for (var number = 0; number < this.#fields.length; number += 1) {
+      if (this.#fields[number].key.startsWith('iface-spec:')) {
+        this.#heap[number] = this.#unknownArray(number, this.#block);
       }
     }
   }
@@ -8048,6 +8172,10 @@ final class Translator {
         }
         let aRef = this.#referenceOf(op.arg0);
         let bRef = this.#referenceOf(op.arg1);
+        if (aRef == bRef) {
+          this.#truths[inst] = terms.booleanConstant(!op.negated);
+          return reached;
+        }
         let lengths = this.#lengthsArray();
         let id = cols.nextId;
         cols.nextId += 1;
@@ -8273,10 +8401,16 @@ final class Translator {
           return reached;
         }
         let mRef = this.#referenceOf(op.arg0);
+        var after = this.#pastNullCheck(reached, op.arg0, mRef);
+        let mKey = mRef as i32;
+        if (let (true, existing) = cols.mapKeysMemo.get(mKey)) {
+          this.#references[inst] = existing;
+          return after;
+        }
         let res = this.#referenceOf(inst);
+        cols.mapKeysMemo[mKey] = res;
         let mSz = terms.select(cols.mapSizesArray(), mRef);
         let sSz = terms.select(cols.setSizesArray(), res);
-        var after = this.#pastNullCheck(reached, op.arg0, mRef);
         after = this.#grant(after, terms.distinct(res, this.#noObject()));
         after = this.#grant(after, terms.signedGreaterOrEqual(mSz, zero32));
         after = this.#grant(after, terms.equal(sSz, mSz));
@@ -8289,6 +8423,10 @@ final class Translator {
         }
         let aRef = this.#referenceOf(op.arg0);
         let bRef = this.#referenceOf(op.arg1);
+        if (aRef == bRef) {
+          this.#truths[inst] = terms.booleanConstant(!op.negated);
+          return reached;
+        }
         let sizes = cols.mapSizesArray();
         let keyW = this.#collectionTypeArgWidth(op.classType, 0);
         let valW = this.#collectionTypeArgWidth(op.classType, 1);
@@ -8535,6 +8673,10 @@ final class Translator {
         }
         let aRef = this.#referenceOf(op.arg0);
         let bRef = this.#referenceOf(op.arg1);
+        if (aRef == bRef) {
+          this.#truths[inst] = terms.booleanConstant(!op.negated);
+          return reached;
+        }
         let sizes = cols.setSizesArray();
         let id = cols.nextId;
         cols.nextId += 1;
@@ -9059,9 +9201,10 @@ final class Translator {
         };
       }
     }
-    if (field.name == '#length') {
-      if (let (true, ifaceLenNum) = this.#fieldNumbers.get('iface:Array::length')) {
-        this.#heap[ifaceLenNum] = this.#unknownArray(ifaceLenNum, this.#block);
+    for (var number = 0; number < this.#fields.length; number += 1) {
+      let k = this.#fields[number].key;
+      if (k.startsWith('iface:') || k.startsWith('iface-spec:') || k.startsWith('iface-get:')) {
+        this.#heap[number] = this.#unknownArray(number, this.#block);
       }
     }
     return this.#pastNullCheck(reached, receiver, object);

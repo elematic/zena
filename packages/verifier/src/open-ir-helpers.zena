@@ -839,13 +839,25 @@ export function openFieldReadAt(
           return (slot, body.extra[start + 1], ref.superClass.canonical());
         }
       }
+    } else if (ref is OpenRefInterfaceMethod && ref.key.startsWith('get#')) {
+      let start = body.a[inst];
+      if (body.extra[start] >= 1) {
+        let propName = ref.key.sliceBytes(4, ref.key.length);
+        let (ct, unwrapped) = unwrapConcreteValue(body, body.extra[start + 1]);
+        if (ct != null && isDirectOpenField(openProg, openWorld, ct, propName, false)) {
+          let slot = openFieldSlotOf(ct, propName);
+          if (slot != null) {
+            return (slot, unwrapped, ct.canonical());
+          }
+        }
+      }
     }
   }
   return (null, -1, null);
 }
 
-/** Unwraps interface packing around `value` to find its underlying concrete `ClassType`, if known. */
-export function concreteClassOfValue(body: OpenBody, value: i32): ClassType | null {
+/** Unwraps interface packing around `value` to find its underlying concrete `(ClassType, value)`. */
+export function unwrapConcreteValue(body: OpenBody, value: i32): inline (ClassType | null, i32) {
   var cur = value;
   var depth = 0;
   while (cur >= 0 && cur < body.instCount() && depth < 8) {
@@ -853,7 +865,7 @@ export function concreteClassOfValue(body: OpenBody, value: i32): ClassType | nu
     if (ot is OpenSemantic) {
       let u = unwrapAllAliases(ot.type);
       if (u is ClassType) {
-        return u;
+        return (u, cur);
       }
     }
     let op = body.op(cur);
@@ -872,7 +884,12 @@ export function concreteClassOfValue(body: OpenBody, value: i32): ClassType | nu
     }
     break;
   }
-  return null;
+  return (null, value);
+}
+
+/** Unwraps interface packing around `value` to find its underlying concrete `ClassType`, if known. */
+export function concreteClassOfValue(body: OpenBody, value: i32): ClassType | null {
+  return unwrapConcreteValue(body, value)[0];
 }
 
 function lookupInterfaceSpecField(
@@ -944,11 +961,11 @@ export function openDerivedSpecFieldAt(
         let (_, ifi) = lookupInterfaceSpecField(ref.interfaceType, propName);
         if (ifi != null) {
           let recv = body.extra[s + 1];
-          let ct = concreteClassOfValue(body, recv);
+          let (ct, unwrapped) = unwrapConcreteValue(body, recv);
           if (ct != null) {
             let fi = lookupFieldInfo(ct, propName);
             if (fi != null && fi.isDerivedSpec) {
-              return (ct, propName, recv);
+              return (ct, propName, unwrapped);
             }
           }
         }
@@ -984,7 +1001,7 @@ export function openInterfaceSpecFieldAt(
     return (null, -1, null);
   }
   let recv = body.extra[s + 1];
-  let ct = concreteClassOfValue(body, recv);
+  let (ct, unwrapped) = unwrapConcreteValue(body, recv);
   if (ct != null) {
     let fi = lookupFieldInfo(ct, propName);
     if (fi != null && fi.isDerivedSpec) {
@@ -992,7 +1009,7 @@ export function openInterfaceSpecFieldAt(
     }
     let slot = openFieldSlotOf(ct, propName);
     if (slot != null) {
-      return (slot, recv, ct.canonical());
+      return (slot, unwrapped, ct.canonical());
     }
   }
   return (openInterfaceSpecFieldSlot(declIface, propName, ifi), recv, null);
@@ -1018,23 +1035,55 @@ export function isArrayInterfaceType(it: InterfaceType): boolean {
     isWellKnown(WellKnown.MutableArrayInterface, it.name, it.sourcePath);
 }
 
-/** Recognizes `Array<T>.length` / `MutableArray<T>.length` interface reads. */
-export function openArrayIfaceLengthAt(
+/**
+ * Recognizes a non-mutating interface getter (`get#...`) on an abstract interface
+ * receiver (no known concrete class), returning `(slot, recv, isNonNegative)`.
+ */
+export function openIfaceGetterFieldAt(
+  openProg: OpenProgram,
   body: OpenBody,
   inst: i32,
-): inline (OpenFieldSlot | null, i32) {
+): inline (OpenFieldSlot | null, i32, boolean) {
   if (body.op(inst) != IrOp.call) {
-    return (null, -1);
+    return (null, -1, false);
   }
   let ref = openRefAt(body, inst);
-  if (ref is OpenRefInterfaceMethod && isArrayInterfaceType(ref.interfaceType) &&
-      ref.key == 'get#length') {
-    let s = body.a[inst];
-    if (body.extra[s] >= 1) {
-      return (new OpenFieldSlot('iface:Array::length', 'length', null, true, new I32Type()), body.extra[s + 1]);
-    }
+  if (!(ref is OpenRefInterfaceMethod) || !ref.key.startsWith('get#')) {
+    return (null, -1, false);
   }
-  return (null, -1);
+  let s = body.a[inst];
+  if (body.extra[s] < 1) {
+    return (null, -1, false);
+  }
+  let recv = body.extra[s + 1];
+  if (concreteClassOfValue(body, recv) != null) {
+    return (null, -1, false);
+  }
+  let propName = ref.key.sliceBytes(4, ref.key.length);
+  if (lookupInterfaceSpecField(ref.interfaceType, propName)[0] != null) {
+    return (null, -1, false);
+  }
+  if (isArrayInterfaceType(ref.interfaceType) && propName == 'length') {
+    return (new OpenFieldSlot('iface:Array::length', 'length', null, true, new I32Type()), recv, true);
+  }
+  let decl = openProg.hierarchy.lookupInterfaceMember(ref.interfaceType, ref.key, ref.chosenOverload);
+  if (decl == null) {
+    return (null, -1, false);
+  }
+  if (!openProg.hierarchy.interfaceMemberPromisesReadOnly(ref.interfaceType, ref.key, ref.chosenOverload)) {
+    return (null, -1, false);
+  }
+  if (resolveInterfaceClauseOnly(openProg, ref.interfaceType, ref.key, ref.chosenOverload) != null) {
+    return (null, -1, false);
+  }
+  let retType = openSemanticTypeOf(body.resultType(inst));
+  if (retType == null || !(semanticTermWidth(retType) is Width)) {
+    return (null, -1, false);
+  }
+  let owner = decl.ownerInterface.genericSource ?? decl.ownerInterface;
+  let key = `iface-get:${owner.sourcePath}::${owner.name}#${owner.symbolId}::${propName}`;
+  let isNonNeg = propName == 'size' && (owner.name == 'Map' || owner.name == 'Set');
+  return (new OpenFieldSlot(key, propName, null, true, retType), recv, isNonNeg);
 }
 
 /** Recognizes `Array<T>[i]` / `MutableArray<T>[i] = v` interface operations with an `i32` index. */
@@ -1049,6 +1098,11 @@ export function openArrayIfaceAccessAt(
   if (!(ref is OpenRefInterfaceMethod) || !isArrayInterfaceType(ref.interfaceType)) {
     return (-1, -1, -1, false, null);
   }
+  let s = body.a[inst];
+  let argc = body.extra[s];
+  if (argc < 1 || concreteClassOfValue(body, body.extra[s + 1]) != null) {
+    return (-1, -1, -1, false, null);
+  }
   let targs = ref.interfaceType.typeArguments;
   if (targs == null || targs.length == 0) {
     return (-1, -1, -1, false, null);
@@ -1058,8 +1112,6 @@ export function openArrayIfaceAccessAt(
   if (!(sw is Width)) {
     return (-1, -1, -1, false, null);
   }
-  let s = body.a[inst];
-  let argc = body.extra[s];
   if (ref.key == '[]' && argc >= 2 && openIntegerWidth(body.resultType(body.extra[s + 2])) == 32) {
     return (
       body.extra[s + 1],
@@ -1444,6 +1496,14 @@ export function openArrayLenAt(body: OpenBody, inst: i32): i32 {
       if (body.extra[start] >= 1) {
         return body.extra[start + 1];
       }
+    } else if (ref is OpenRefInterfaceMethod && isArrayInterfaceType(ref.interfaceType) && ref.key == 'get#length') {
+      let start = body.a[inst];
+      if (body.extra[start] >= 1) {
+        let (_, unwrapped) = unwrapConcreteValue(body, body.extra[start + 1]);
+        if (openArrayTypeOf(body, unwrapped) != null) {
+          return unwrapped;
+        }
+      }
     }
   } else if (op == IrOp.open_member_get) {
     let ref = openRefAt(body, inst);
@@ -1616,7 +1676,7 @@ export function isPureOpenSymbolicCall(ref: OpenRef): boolean {
   };
 }
 
-function callArgList(body: OpenBody, inst: i32) {
+export function callArgList(body: OpenBody, inst: i32) {
   let start = body.a[inst];
   let argc = body.extra[start];
   let out = new GrowableArray<i32>(argc);
@@ -1626,7 +1686,7 @@ function callArgList(body: OpenBody, inst: i32) {
   return out;
 }
 
-function siteOfInst(body: OpenBody, inst: i32): SourceLocation | null {
+export function siteOfInst(body: OpenBody, inst: i32): SourceLocation | null {
   let sources = body.sources;
   if (sources != null && inst >= 0 && inst < sources.nodes.length) {
     return sources.nodes[inst]?.loc ?? null;
@@ -1658,7 +1718,7 @@ export function resolveOpenCall(
   if (openCollectionOpAt(body, inst) != null) {
     return new NotACall();
   }
-  if (openArrayIfaceLengthAt(body, inst)[0] != null ||
+  if (openIfaceGetterFieldAt(openProg, body, inst)[0] != null ||
       openArrayIfaceAccessAt(body, inst)[0] >= 0) {
     return new NotACall();
   }
@@ -1759,10 +1819,70 @@ export function resolveOpenCall(
       return new NotACall();
     }
     if (ref is OpenRefInterfaceMethod) {
+      let args = callArgList(body, inst);
+      if (args.length > 0) {
+        let (ct, unwrapped) = unwrapConcreteValue(body, args[0]);
+        if (ct != null) {
+          args[0] = unwrapped;
+          if (ref.key.startsWith('get#') || ref.key.startsWith('set#')) {
+            let isWrite = ref.key.startsWith('set#');
+            let propName = ref.key.sliceBytes(4, ref.key.length);
+            if (!isWrite && openArrayTypeOf(body, unwrapped) != null && propName == 'length') {
+              return new NotACall();
+            }
+            if (isDirectOpenField(openProg, openWorld, ct, propName, isWrite)) {
+              return new NotACall();
+            }
+            let isPrivate = isPrivateMemberName(propName);
+            let isOpen = !isPrivate && openProg.hierarchy.canHaveExternalSubclasses(ct, openWorld);
+            if (!isOpen) {
+              let sole = openProg.resolveClassAccessor(ct, propName, false, isWrite);
+              var single = sole != null;
+              if (single && !isPrivate) {
+                for (let sub in openProg.hierarchy.allSubclasses(ct)) {
+                  let subAcc = openProg.resolveClassAccessor(sub, propName, false, isWrite);
+                  if (subAcc == null || subAcc.key != (sole as OpenFunction).key) {
+                    single = false;
+                    break;
+                  }
+                }
+              }
+              if (single && sole != null) {
+                return new DirectCall(sole, args);
+              }
+              if (isBuiltinImmutableClass(ct)) {
+                return new UnknownCall(false, false);
+              }
+            }
+            let declared = openProg.resolveClassAccessor(ct, propName, false, isWrite);
+            let isRo = !isWrite;
+            return new OpenMethodCall(declared, args, isRo, siteOfInst(body, inst));
+          }
+          let isPrivate = isPrivateMemberName(ref.key);
+          let isOpen = !isPrivate && openProg.hierarchy.canHaveExternalSubclasses(ct, openWorld);
+          if (!isOpen) {
+            let targets = if (isPrivate) {
+              let m = openProg.resolveClassMethod(ct, ref.key, false, '');
+              if (m != null) growable<OpenFunction>([m]) else new GrowableArray<OpenFunction>()
+            } else {
+              openProg.resolveMethodOverrides(ct, ref.key, '')
+            };
+            if (targets.length == 1 && targets[0].kind == OpenFunctionKind.Method) {
+              return new DirectCall(targets[0], args);
+            }
+            if (targets.length == 0 && isBuiltinImmutableClass(ct)) {
+              return new UnknownCall(false, false);
+            }
+          }
+          let declared = openProg.resolveClassMethod(ct, ref.key, false, '');
+          let isRo = ref.key == '==' || ref.key == 'hashCode' || isBuiltinImmutableClass(ct) ||
+            openProg.hierarchy.memberPromisesReadOnly(ct, ref.key, false, '', ref.chosenOverload);
+          return new OpenMethodCall(declared, args, isRo, siteOfInst(body, inst));
+        }
+      }
       let isRo = openProg.hierarchy.interfaceMemberPromisesReadOnly(
         ref.interfaceType, ref.key, ref.chosenOverload,
       );
-      let args = callArgList(body, inst);
       let declared = resolveInterfaceClauseOnly(openProg, ref.interfaceType, ref.key, ref.chosenOverload);
       return new InterfaceCall(declared, args, isRo, siteOfInst(body, inst));
     }
@@ -1872,7 +1992,7 @@ export function resolveOpenCall(
   return new NotACall();
 }
 
-function resolveInterfaceClauseOnly(
+export function resolveInterfaceClauseOnly(
   openProg: OpenProgram,
   it: InterfaceType,
   key: String,
