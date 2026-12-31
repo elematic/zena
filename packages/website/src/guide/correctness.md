@@ -1,6 +1,6 @@
 ---
 title: 'Correctness and Safety'
-description: 'Why Zena prioritizes automated safety checks—from WebAssembly isolation and garbage collection to sound types, immutability, Result and Option, contracts, and testing.'
+description: 'Why Zena prioritizes automated safety checks—from WebAssembly isolation and garbage collection to sound types, refinement types, contracts, and SMT-backed formal verification.'
 ---
 
 Safety and correctness are key goals of Zena. Software safety has always
@@ -34,15 +34,15 @@ each module and keeps heap memory safe; in the middle, static types and data
 structures restrict what states a program can reach; at the top, explicit error
 types, contracts, units, and tests check domain behavior.
 
-| Layer                               | Mechanism                                                                           | What it catches or prevents                                               |
-| :---------------------------------- | :---------------------------------------------------------------------------------- | :------------------------------------------------------------------------ |
-| **External isolation**              | WebAssembly sandbox and explicit capabilities                                       | Corrupting the host or touching files, sockets, or memory not granted     |
-| **Internal memory safety**          | Garbage collection (Wasm GC), plus `using` / `Own<T>` for external handles          | Use-after-free, double frees, buffer overruns, and leaked handles         |
-| **Type safety**                     | Sound static types, non-nullability, initializer lists, `distinct` / `opaque` types | `null` dereferences, uninitialized fields, mixed-up IDs, silent coercions |
-| **Units of measure** _(planned)_    | Compile-time dimensional annotations (`f64<m>`, `f64<s>`)                           | Adding or comparing numbers with incompatible physical units              |
-| **State and data shapes**           | Immutability by default, array hierarchy, records vs. maps, exhaustive `match`      | Accidental mutation, dictionary/struct confusion, and unhandled cases     |
-| **Explicit errors**                 | `Option<T>`, `Result<T, E>`, and typed `Error` subclasses                           | Ignored missing values and untyped thrown exceptions                      |
-| **Contracts and automated testing** | `requires`, `ensures`, `invariant`, `debug` clauses, and `zena test`                | Violated preconditions, broken postconditions, bad loop bounds            |
+| Layer                            | Mechanism                                                                                                              | What it catches or prevents                                                               |
+| :------------------------------- | :--------------------------------------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------- |
+| **External isolation**           | WebAssembly sandbox and explicit capabilities                                                                          | Corrupting the host or touching files, sockets, or memory not granted                     |
+| **Internal memory safety**       | Garbage collection (Wasm GC), plus `using` / `Own<T>` for external handles                                             | Use-after-free, double frees, buffer overruns, and leaked handles                         |
+| **Type safety**                  | Sound static types, non-nullability, initializer lists, `distinct` / `opaque`, refinement &amp; template literal types | `null` dereferences, uninitialized fields, mixed-up IDs, invalid values, silent coercions |
+| **Units of measure** _(planned)_ | Compile-time dimensional annotations (`f64<m>`, `f64<s>`)                                                              | Adding or comparing numbers with incompatible physical units                              |
+| **State and data shapes**        | Immutability by default, array hierarchy, records vs. maps, exhaustive `match`                                         | Accidental mutation, dictionary/struct confusion, and unhandled cases                     |
+| **Explicit errors**              | `Option<T>`, `Result<T, E>`, and typed `Error` subclasses                                                              | Ignored missing values and untyped thrown exceptions                                      |
+| **Contracts &amp; verification** | `requires`, `ensures`, `invariant`, `debug`/`spec` clauses, check-time flow rules, SMT verifier, and `zena test`       | Violated preconditions, broken postconditions, bad loop bounds, provable traps            |
 
 ## Isolation and memory safety
 
@@ -118,6 +118,11 @@ export function nonEmpty(raw: String): NonEmptyString {
 }
 ```
 
+- **Refinement and template literal types**: `type Port = i32 where (self > 0 && self < 65536)`
+  and ``type Route = `${'GET' | 'POST'} /${String}` `` carry value constraints
+  in the type system with zero wrapper allocation. Literals and local flow rules
+  verify at check time; unproved conversions require an explicit guard (`is`) or
+  checked cast (`as`).
 - **Units of measure** <span class="badge info">Planned</span>: Distinct types
   keep unrelated IDs apart, while scientific and layout code also needs units
   that compose across arithmetic. Zena plans compile-time units of measure
@@ -260,18 +265,25 @@ function insertSorted(array: GrowableArray<i32>, item: i32)
 
 Unmarked clauses run in every build and throw `ContractError` with the failed
 condition text when violated; unmarked `requires` clauses also narrow parameter
-types in the function body. Prefixing a clause with `debug` (`debug requires`,
-`debug ensures`, `debug invariant`) enables it in `zena test` and `--debug`
-(`-g`) builds while emitting nothing in ordinary builds (without narrowing
-types), so thorough `O(n)` checks can run throughout testing at zero production
-cost.
+types in the function body. Prefixing a clause with `debug` enables it in
+`zena test` and `--debug` (`-g`) builds while emitting nothing in ordinary
+builds. Prefixing a clause with `spec` marks a specification that is never
+emitted at run time and must be proved statically.
 
-Contracts currently run on functions, closures, methods, constructors, and
-loops, while support for generators, bodyless interface/abstract methods, and
-`ensures` on `async` functions and `inline` returns is still in progress. Longer
-term, Zena plans to pass contracts and loop invariants on `@verify` functions to
-an SMT solver alongside specification-only `ghost` clauses to prove contracts at
-compile time.
+### Value Analysis and SMT verification
+
+Zena pairs runtime contracts with two tiers of compile-time verification (see
+[Formal Verification](/guide/verification/)):
+
+- **Always-on Value Analysis.** Every `zena check` and `zena build` runs
+  predictable local flow rules that verify refinement literals, guards, and
+  simple arithmetic bounds without invoking a solver.
+- **SMT-backed verification (`--verify`).** `zena check --verify` and
+  `zena build --verify` run Zena's integrated SMT verifier, reporting concrete
+  counterexamples for broken clauses, stripping proved runtime checks from
+  output binaries, enforcing zero-runtime-error strict mode under
+  `--verify=strict`, and caching proved verdicts for fast incremental and
+  cross-package builds.
 
 ### Built-in testing
 
@@ -283,7 +295,8 @@ to happen after every change—whether written by a person or by an agent.
 
 ## Next
 
-- [Contracts](/guide/contracts/) — preconditions, postconditions, `old()`, loop invariants, and `debug` clauses
+- [Formal Verification](/guide/verification/) — refinement types, check-time flow rules, SMT proofs, and proof caching
+- [Contracts](/guide/contracts/) — preconditions, postconditions, `old()`, loop invariants, and `debug` / `spec` clauses
 - [Working with AI Agents](/guide/ai-agents/) — how automated checks and fast tooling support agent workflows
 - [The Type System](/guide/type-system/) — subtyping, narrowing, and variance
 - [Resources and Ownership](/guide/resources/) — `using`, `Own<T>`, and `Borrow<T>` for external handles

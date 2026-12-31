@@ -1,17 +1,17 @@
 ---
 title: 'Contracts'
-description: 'Preconditions, postconditions, and loop invariants in Zena: runtime checks, type narrowing, AI-assisted specifications, and future static verification.'
+description: 'Preconditions, postconditions, and loop invariants in Zena: runtime checks, debug and spec clauses, type narrowing, and static verification.'
 status: In progress
 statusType: warning
 ---
 
 ::: warning In Progress Feature
 
-`requires()`, `ensures()`, and `invariant()` clauses—along with the `debug`
-modifier for test and `--debug` (`-g`) builds—are implemented for functions,
-closures, methods, constructors, and loops. Clauses on generators, methods
-without a body, and `ensures()` on `async` functions and `inline` returns are
-still being worked through, along with future static verification.
+`requires`, `ensures`, and `invariant` clauses—along with the `debug` and
+`spec` modifiers—are implemented for functions, closures, methods,
+constructors, `async` functions, generators, loops, and interface/abstract
+methods. Static verification is available through `zena check --verify` and
+`zena build --verify`. See [Formal Verification](/guide/verification/).
 
 :::
 
@@ -340,44 +340,38 @@ suspend execution or mutate local bindings. `requires`, `ensures`, `invariant`,
 and `debug` are contextual keywords, so existing variables and functions with
 those names remain valid.
 
-## Current limitations and roadmap
+## Specification clauses and static verification
 
-Contracts are expanding along two remaining tracks:
+Prefixing a clause with `spec` (`spec requires`, `spec ensures`,
+`spec invariant`) marks a condition that is never emitted at run time. `spec`
+clauses are type-checked and purity-checked in every build and must be proved
+statically by Zena's integrated SMT verifier (`zena check --verify` and
+`zena build --verify`), or matched against a recorded proof in
+`zena-proofs.json`.
 
-### Language coverage in progress
+Running `zena build --verify` also proves unmarked and `debug` clauses and
+deletes the runtime checks for clauses it proves. Under `--verify=strict`, any
+unproved clause, refinement `as` cast, or provable trap is a build error. See
+[Formal Verification](/guide/verification/) for the full model.
+
+## Current limitations
 
 Where the compiler cannot yet lower a clause, it reports a compile-time error
-so that no contract is ever silently ignored:
+so no contract is silently ignored:
 
-- **Generators (`gen`)**: Neither `requires` nor `ensures` is supported on
-  generator functions or methods yet, while semantics for eager vs. first-step
-  preconditions and per-yield postconditions are finalized.
-- **Async postconditions**: `requires` clauses on `async` functions work today
-  (rejecting the returned `Future` if violated before the first `await`), whereas
-  `ensures` on `async` functions is not yet supported across state-machine
-  splitting.
-- **Methods without bodies**: Clauses on `interface`, `abstract`, and `declare`
-  methods are rejected until contract inheritance rules on overrides are
-  settled.
-- **Inline returns and constructor edge cases**: `ensures` on functions returning
-  unboxed `inline` types, `ensures` on extension class constructors, and `old()`
-  inside constructor `ensures` clauses are not yet compiled.
+- **Inline returns and constructor edge cases**: `ensures` on functions
+  returning an `inline` record, `old()` of an `inline` value, `ensures` on
+  extension class constructors, and `old()` inside constructor `ensures`
+  clauses are rejected.
+- **`declare` methods**: `spec` clauses are checked; unmarked and `debug`
+  clauses are rejected because the body is provided by the host.
 - **Tail calls**: A function with `ensures` clauses cannot use `tail return`,
   because a tail call discards the stack frame needed to check postconditions
   after the callee returns.
 
-### Static verification (planned)
-
-Contracts are the runtime foundation for Zena's formal verification story (see
-[Correctness and Safety](/guide/correctness/) and
-[Working with AI Agents](/guide/ai-agents/)). Future milestones plan to integrate
-SMT-backed verification (`@verify`) to prove contracts at compile time for all
-inputs, alongside specification-only `ghost` clauses and quantifiers that carry
-zero runtime overhead.
-
 ## Next
 
+- [Formal Verification](/guide/verification/) — refinement types, check-time flow rules, SMT proofs, and proof caching
 - [Contracts Reference](/reference/contracts/) — complete syntax, scoping, narrowing, and diagnostic rules
 - [Correctness and Safety](/guide/correctness/) — how sound types, contracts, and proofs fit together
-- [Working with AI Agents](/guide/ai-agents/) — using contracts in agentic coding workflows
-- [Contracts Design](/development/design/contracts/) — syntax choices, lowering, and verification roadmap
+- [Working with AI Agents](/guide/ai-agents/) — using contracts and verification in agentic coding workflows

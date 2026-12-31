@@ -178,10 +178,13 @@ Zena tries to make as many mistakes as possible into compile errors.
   compile everywhere that needs attention.
 - **Distinct types** keep a user ID from being an order ID, and a customer name
   from being a file path.
-- **Contracts (`requires`, `ensures`, `invariant`, and `debug` clauses)** check
-  preconditions, postconditions, and loop invariants at runtime (or in
-  `zena test` / `-g` builds when marked `debug`), narrow types from unmarked
-  preconditions, and lay the groundwork for SMT-backed static verification.
+- **Contracts, refinement types, and formal verification.** Refinement
+  types, template literal types, and contract clauses (`requires`, `ensures`,
+  `invariant`, `debug`, `spec`) express value and behavior constraints directly
+  in signatures. Value Analysis verifies literals and guards on every
+  check, while `zena check --verify` and `zena build --verify` run Zena's
+  integrated SMT verifier to prove clauses, strip proved runtime checks, and
+  cache proofs ([Formal Verification](/guide/verification/)).
 
 Numeric unit types are next on that path, so that adding meters to feet is a
 compile error rather than a post-mortem.

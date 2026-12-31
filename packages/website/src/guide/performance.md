@@ -3,11 +3,14 @@ title: 'Performance'
 description: 'Performance characteristics, cost model, monomorphization, devirtualization, and binary size optimization in Zena.'
 ---
 
-Zena is designed to deliver predictable, near-native execution speed on
-WebAssembly GC.
+Zena is designed to deliver predictable, near-native execution speed and
+compact binaries on WebAssembly GC.
 
-This performance profile comes from two complementary factors:
-and hidden runtime checks simply by omitting those features from the language.
+This performance profile comes from two complementary factors: direct mapping
+to WebAssembly GC instructions and types (with no bundled runtime or collector),
+and ZIR compiler optimizations that eliminate abstraction overhead—including
+monomorphization, devirtualization, scalar replacement of aggregates (SRoA),
+argument explosion, and multi-value returns.
 
 ## What each construct costs
 
@@ -108,6 +111,15 @@ Even when a class is not explicitly marked `final`, Zena's compiler performs
 whole-program reachability analysis during compilation. If the compiler proves
 that a class has no derived subclasses instantiated anywhere in the application,
 it automatically devirtualizes calls on that class.
+
+### Scalar replacement (SRoA) and argument explosion
+
+Records and tuples have value semantics. In the ZIR optimizer, **scalar
+replacement of aggregates (SRoA)** breaks non-escaping records and structs into
+individual scalar locals, and **argument explosion** passes closed record
+arguments and returns as separate scalar values instead of allocating a heap
+object. Combined with WebAssembly multi-value returns (`inline (A, B)`),
+structured data often compiles down to registers with zero GC allocations.
 
 ## Boxing and how to avoid it
 
