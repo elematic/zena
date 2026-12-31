@@ -368,9 +368,9 @@ describe('ZenaProject preview support', () => {
   it('combines multi-file .wit projects with world-declaring files first', () => {
     const project = new ZenaProject();
     project.files = {
-      'web.wit': 'package wasm:js;\ninterface scope {}\n',
+      'web.wit': 'package wasm:js;\ninterface globals {}\n',
       'world.wit':
-        'package example:app;\nworld app {\n  import wasm:js/scope;\n}\n',
+        'package example:app;\nworld app {\n  import wasm:js/globals;\n}\n',
     };
     const combined = project.getWitSource();
     assert.ok(combined !== undefined);
@@ -391,7 +391,7 @@ describe('ZenaProject preview support', () => {
 
     const witSource = `package wasm:js;
 
-interface scope {
+interface globals {
   resource element {
     text-content: get() -> option<string>;
     text-content: set(value: option<string>);
@@ -404,17 +404,16 @@ interface scope {
 
 world hello {
   @external-id("wasm:js/global")
-  import scope;
+  import globals;
 
   @external-id("wasm:js/init")
   export init: func();
 }
 `;
-    const zenaSource = `import { some } from 'zena:core';
-import { document } from 'wasm:js/scope';
+    const zenaSource = `import { document } from 'wasm:js/globals';
 
 export function init(): void {
-  let doc = document();
+  let doc = document;
   let h1 = doc.createElement('h1');
   h1.textContent = some('Hello from Zena!');
 }
