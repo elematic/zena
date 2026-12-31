@@ -1,0 +1,36 @@
+// @mode: check
+// @compileTarget: zena-component
+
+// A module `let` whose initializer calls no host function is a
+// constant, also when the computation goes through standard library
+// code that keeps `local` state of its own: the scratch buffer that
+// formats a number, the case mapping tables. A function that can throw
+// does not make it module state either, though an `Error` asks the
+// host for its stack trace on some targets. Code that runs in a worker
+// reads each of these without an error.
+
+function square(n: i32): i32 {
+  return n * n;
+}
+
+function checked(n: i32): i32 {
+  if (n < 0) {
+    throw new Error(`negative: ${n}`);
+  }
+  return n;
+}
+
+let shout = 'abc'.toUpperCase();
+let label = `n=${square(4)}`;
+let limit = checked(64);
+let half = `${0.5}`;
+
+function readsAll(): String {
+  return `${shout} ${label} ${limit} ${half}`;
+}
+
+function later(work: sendable () => String): void {}
+
+export function main(): void {
+  later(readsAll);
+}

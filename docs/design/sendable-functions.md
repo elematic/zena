@@ -28,22 +28,36 @@ a `sendable` type is a Sendable value: a channel carries one, and it
 can be anywhere in a message that a value can be
 ([How a value of the type is used](#how-a-value-of-the-type-is-used)).
 
-Six things in this document are decided.
+Every choice in this document is decided but one.
 [Decision 4 of concurrency.md](./concurrency.md#decisions) records two
 rules. A function that runs in a worker may not use a module variable
 whose value can change, in its own body or in a function it calls,
 unless the variable is declared as one that each instance has for
 itself. And a closure that runs in a worker may not write to an object
-it captured. The other four are rows of [Decisions](#decisions): the
-word that declares such a variable is `local`, the compiler finds the
-functions a worker calls by following calls from the places where a
-function crosses ([Reach](#reach)), the type of a function that can
-be sent is written `sendable (item: A) => R`, and a function of that
-type is a Sendable value. The rest is proposed: whether a function
-that crosses may write to an object it was handed as a parameter,
-which `let`s count as module state, and when `readonly` function types
-are built. [Decisions](#decisions) lists each choice with a
-recommendation.
+it captured. The rows of [Decisions](#decisions) decide the rest:
+
+- The word that declares a variable as one that each instance has for
+  itself is `local`.
+- The compiler finds the functions a worker calls by following calls
+  from the places in the source where a function is handed over to run
+  in a worker ([Reach](#reach)).
+- The type of a function that can be sent is written
+  `sendable (item: A) => R`, and a function of that type is a Sendable
+  value.
+- A function that runs in a worker may write to an object it was
+  handed as a parameter.
+- `let started = now()` is treated like a variable whose value can
+  change, though nothing can assign it: `now` asks the host for the
+  time, so each instance has its own value. The same holds for every
+  module `let` whose initializer calls a function that the host
+  provides ([Local and ordinary](#local-and-ordinary)).
+- A closure's write to a captured object is an error when the compiler
+  could follow the object from the captured variable to the write. A
+  write that it could not follow compiles.
+
+One row is open: whether to build `readonly` function types now or
+when a first use needs them
+([`readonly` function types](#readonly-function-types)).
 
 ## Overview
 
@@ -129,8 +143,8 @@ calls.
 - **Sendable**, with a capital. The interface of `zena:worker` for a
   value that can be copied into a message
   ([concurrency.md](./concurrency.md#sendable-types)). A number, a
-  `String` and a class that declares it are Sendable. A function is
-  not.
+  `String` and a class that declares it are Sendable. So is a function
+  of a `sendable` type, and no other function.
 - **A function that crosses.** A function value that one instance
   sends, so that another instance runs its code. The closure in
   `pool.run(() => hashFile(path))` crosses.
@@ -373,19 +387,19 @@ captured variable to the assignment. Where a local variable holds
 either of two objects after an `if`, and one of them came from a
 captured variable, a write through it is an error whichever branch
 the program takes. Some writes to a captured object are not errors.
-[Decision 9](#decisions) is whether to report only what was traced, as
-now, or every write that the compiler cannot rule out.
+[Decision 9](#decisions) is to report only what was traced, and not
+every write that the compiler cannot rule out.
 
 One cost of forbidding these writes is known: a closure that sorts
 the array it captured and returns it is an error, and the author has
 to call a function that returns a sorted copy.
 
-A write through a parameter of the function that crosses compiles,
-and the proposal is to keep it so ([decision 6](#decisions)). In
+A write through a parameter of the function that crosses compiles
+([decision 6](#decisions)). In
 `pool.map(buffers, (buffer) => fill(buffer))`, each worker fills its
 own copy of a buffer, and the arrays in `buffers` stay as they were.
 That write is lost as a write through a captured variable is. The
-recommendation rests on what a person reading the program expects. A
+decision rests on what a person reading the program expects. A
 captured variable has the name of a variable a few lines above the
 closure, and the reader expects a write to it to show in that
 variable after the call. A parameter is a new name for a value that
@@ -487,13 +501,51 @@ program that calls the package from a worker then gets the error, so a
 package that is meant to be used from workers marks the state that
 each instance should have.
 
-A constant can still differ between instances in one case. A module
-`let` is initialized in each instance, when the instance first reads
-it. `let started = now()` holds a number, so it is a constant, and
-each instance has its own time in it. The proposed rule: a `let` whose
-initializer calls a host function or reads local state counts as
-module state, so code that runs in a worker can read it only when it
-is declared `local`.
+A `let` of a value that cannot change can still differ between
+instances ([row 7 of Decisions](#decisions)). A module `let` is
+initialized in each instance, when the instance first reads it.
+`let started = now()` holds a number, so it has nothing in it to
+assign, and each instance has its own time in it. `now` is a host
+function: the host provides it, and it can answer each instance
+differently. So a module `let`, or a `static` field, of a value that
+cannot change counts as module state when its initializer calls a host
+function. The call can be in the initializer, in any function that the
+initializer leads to, or in the initializer of a variable that one of
+them reads. Code that runs in a worker can read such a `let` only when
+it is declared `local`:
+
+```zena
+let started = now();
+
+function elapsed(): i64 {
+  return now() - started;
+}
+
+// error: 'elapsed' crosses to another instance, and it reads
+// 'started', whose initializer calls 'now', which is a host function.
+// Each instance has its own 'started'. Declare it 'local let' if that
+// is meant.
+await pool.run(elapsed);
+```
+
+Every other `let` of a value that cannot change stays a constant.
+`let limit = square(64)` computes the same number in every instance,
+and any code may read it.
+
+Three things an initializer can lead to do not count:
+
+- **A use of `local` state.** `let shout = 'abc'.toUpperCase()` is the
+  same string in every instance, and `toUpperCase` builds its tables
+  in a `local` variable the first time it runs. The standard library
+  has many such caches and scratch buffers, and the compiler cannot
+  tell one from a `local` variable that the value depends on. So
+  `let first = requests`, where `requests` is a `local var`, is not
+  reported, though each instance reads its own `requests`.
+- **A host function whose result depends on its arguments alone.** On
+  a JavaScript host the string operations are functions of the host.
+- **Creating an `Error`.** On some targets an error asks the host for
+  a stack trace when it is created. An initializer that can throw is
+  still a constant.
 
 Kotlin/Native's first memory model had the same two kinds. A top-level
 variable could be used only from the main thread unless it was
@@ -682,7 +734,7 @@ error of another kind is not searched for crossing points until that
 error is fixed.
 
 The check collects the reach by the four rules above. It differs from
-what this document describes in three places:
+what this document describes in two places:
 
 - A crossing point is a place where a function gets a `sendable`
   type, or an argument for a `FunctionId<F>` parameter. The check
@@ -701,13 +753,24 @@ what this document describes in three places:
   an interface, the reach can lack that method of the class that `T`
   stands for, and a use of module state in the method is then not
   reported.
-- A module `let` whose initializer calls a host function is treated as
-  a constant when nothing in its value can be assigned, so reading it
-  in a worker is no error. [Decision 7](#decisions) would make it
-  module state, and is open.
 
 A body in the reach is read with its `debug` clauses and without its
 `spec` clauses, because a `spec` clause never runs.
+
+The rule about a `let` whose initializer calls a host function
+([Local and ordinary](#local-and-ordinary)) needs a second search. The
+reach does not say which of its bodies an initializer leads to. Code
+that runs in a worker may call a host function anywhere, so a body in
+the reach that calls `now` may have nothing to do with an initializer.
+So for each initializer in the reach that belongs to a `let` or
+`static` field of a value that cannot change, declared without
+`local`, the check collects the bodies that this one initializer leads
+to. It uses the same four rules, and for rule 3 it counts only the
+classes that those bodies create objects of. It leaves out the
+constructors of `Error` and its subclasses. When one of the collected
+bodies calls a host function, the read of the `let` that brought the
+initializer into the reach is an error, reported at the crossing point
+like any other use of module state.
 
 The compiler leaves the body of a standard library function unchecked
 until something needs it, and `zena check` needs few of them. The
@@ -988,9 +1051,8 @@ closure in every program.
 ## Decisions
 
 The first option of each row is the decision where the row is decided,
-and the recommendation where it is not. Rows 1 to 5 are decided.
-The others are open, and the sections above describe the first option
-of each.
+and the recommendation where it is not. Every row but row 8 is
+decided, and the sections above describe the first option of each.
 The decided rule for a write through a captured value has no row here:
 it is part of decision 4 of concurrency.md. Row 9 is about how much of
 it the compiler enforces.

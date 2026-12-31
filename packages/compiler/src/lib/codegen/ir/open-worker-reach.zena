@@ -54,8 +54,8 @@ import {
 } from './open-program.zena';
 import { OpenBodySummary } from './open-summary.zena';
 import {
-  isOpenConstGlobalInit, moduleVariableCanChange, openModuleGlobalKey,
-  staticFieldCanChange,
+  fieldCanChange, isErrorClass, isOpenConstGlobalInit, isPureHostModule, moduleVariableCanChange,
+  openModuleGlobalKey, staticFieldCanChange, variableCanChange,
 } from './open-writes.zena';
 import { IrOp } from './opcodes.zena';
 
@@ -179,6 +179,13 @@ final class OpenReach {
   #arrivedTypes = new HashSet<Type>();
   #arrivedClasses = new HashSet<String>();
   #implicitKeys: GrowableArray<String>;
+  /**
+   * Whether the walk leaves out the constructors of `Error` and its
+   * subclasses. The walk that asks what a constant's value depends on
+   * does: an error that an initializer creates is thrown, and its
+   * constructor asks the host for a stack trace on some targets.
+   */
+  var skipsErrorConstructors = false;
 
   new(this.#program) : #implicitKeys = implicitMemberKeys();
 
@@ -282,6 +289,10 @@ final class OpenReach {
     variable: String,
   ): void {
     if (this.#steps.has(target.key)) { return; }
+    if (this.skipsErrorConstructors && target.kind == OpenFunctionKind.Constructor) {
+      let ct = target.classType;
+      if (ct != null && isErrorClass(ct)) { return; }
+    }
     let step = new ReachStep(target, from, kind, owner, variable);
     this.#steps[target.key] = step;
     this.#queue.push(step);
@@ -608,7 +619,7 @@ export function workerStateUses(
   let usesOf = new HashMap<String, GrowableArray<WorkerStateUse>>();
   reach.run((step, summary) => {
     if (let (true, crossing) = crossingOf.get(step.root().fn.key)) {
-      stateUsesIn(program, summary, (variableKey, clause, advice) => {
+      let report = (variableKey: String, clause: String, advice: String) => {
         if (!reported.add(`${crossing.target.key}|${variableKey}`)) { return; }
         let use = new WorkerStateUse(crossing, `${describeChain(step)} ${clause}. ${advice}`);
         if (let (true, found) = usesOf.get(crossing.target.key)) {
@@ -616,7 +627,11 @@ export function workerStateUses(
         } else {
           usesOf[crossing.target.key] = growable([use]);
         }
-      });
+      };
+      stateUsesIn(program, summary, report);
+      if (step.kind == ReachStepKind.Initializer) {
+        ownValueIn(program, step, report);
+      }
     }
   });
   // In the order of the crossing points, not the order the walk came
@@ -718,6 +733,66 @@ function stateUsesIn(
   }
 }
 
+/**
+ * Calls `report` when `step`, the initializer of a constant that is not
+ * `local`, gives each instance a value of its own: the initializer, or
+ * something it leads to, calls a host function. The constant is
+ * initialized in the instance that reads it first, so it is module
+ * state though nothing can assign it
+ * (`docs/design/sendable-functions.md`, "Local and ordinary").
+ *
+ * A use of `local` state is no reason to report. The standard library
+ * keeps scratch buffers and lazily built tables in `local` variables,
+ * and `'abc'.toUpperCase()` computes the same string in every instance
+ * through one of them. Neither is a call of a host function whose
+ * result depends on its arguments alone (`isPureHostModule`), nor the
+ * stack trace that an `Error` asks the host for when it is created.
+ *
+ * The initializer gets a walk of its own. In the walk of the whole
+ * reach, a host function that some other body calls too is a step of
+ * that body, and the same call from the initializer leaves no trace.
+ */
+function ownValueIn(
+  program: OpenProgram,
+  step: ReachStep,
+  report: (variableKey: String, clause: String, advice: String) => void,
+): void {
+  let declaration = step.fn.node;
+  var word = 'static local';
+  if (declaration is VariableDeclaration) {
+    if (declaration.isLocal || variableCanChange(declaration, step.fn.model)) { return; }
+    word = `local ${declaration.kind}`;
+  } else if (declaration is FieldDefinition) {
+    if (declaration.isLocal || fieldCanChange(declaration, step.fn.model)) { return; }
+  } else {
+    return;
+  }
+
+  let reach = new OpenReach(program);
+  reach.skipsErrorConstructors = true;
+  reach.addRoot(step.fn);
+  let causes = new Array<String>();
+  reach.run((inner, summary) => {
+    if (causes.length > 0) { return; }
+    let found = new Array<String>();
+    program.forEachEdge(inner.fn, summary, (target, kind, owner) => {
+      if (target.isExternal && !isPureHostModule(target.importModule)) {
+        found.push(`calls '${displayName(target)}', which is a host function`);
+      }
+    });
+    if (found.length == 0) { return; }
+    let (path, open) = describePath(inner);
+    causes.push(if (path == '') {
+      found[0]
+    } else {
+      `${path}${if (open) ' ' else ', which '}${found[0]}`
+    });
+  });
+  if (causes.length == 0) { return; }
+  let name = step.variable;
+  report(step.fn.key, causes[0], `Each instance has its own '${name}'. Declare it '${word}' if that is meant.`);
+}
+
 /** The name an error gives a member: a symbol's member key starts with `:`. */
 function memberName(fn: OpenFunction) {
   let raw = fn.memberKey ?? fn.name;
@@ -742,25 +817,38 @@ function displayName(fn: OpenFunction): String {
  * what the body does.
  */
 function describeChain(last: ReachStep): String {
+  let root = last.root();
+  let lead = if (root.fn.kind == OpenFunctionKind.Closure) {
+    'This closure crosses to another instance, and it'
+  } else {
+    `'${displayName(root.fn)}' crosses to another instance, and it`
+  };
+  let (path, open) = describePath(last);
+  if (path == '') { return lead; }
+  return if (open) `${lead} ${path}` else `${lead} ${path}, which`;
+}
+
+/**
+ * What leads from the body a walk started with to the body of `last`:
+ * "calls 'a', which reads 'b', whose initializer". Empty when `last`
+ * is the first body. The second value says how the next words follow:
+ * directly, as after "whose initializer", or after ", which".
+ */
+function describePath(last: ReachStep): inline (String, boolean) {
   let steps = new Array<ReachStep>();
   var cursor: ReachStep | null = last;
   while (cursor != null) {
     steps.push(cursor);
     cursor = cursor.from;
   }
-  let root = steps[steps.length - 1];
-  var text = if (root.fn.kind == OpenFunctionKind.Closure) {
-    'This closure crosses to another instance, and it'
-  } else {
-    `'${displayName(root.fn)}' crosses to another instance, and it`
-  };
+  var text = '';
   // After "whose 'next'" the next words follow directly. After a call
   // they follow ", which".
   var open = true;
   for (var i = steps.length - 2; i >= 0; i -= 1) {
     let step = steps[i];
     let fn = step.fn;
-    let joiner = if (open) ' ' else ', which ';
+    let joiner = if (text == '') '' else if (open) ' ' else ', which ';
     let owner = step.owner;
     open = false;
     let phrase = match (step.kind) {
@@ -784,5 +872,5 @@ function describeChain(last: ReachStep): String {
     };
     text = `${text}${joiner}${phrase}`;
   }
-  return if (open) text else `${text}, which`;
+  return (text, open);
 }

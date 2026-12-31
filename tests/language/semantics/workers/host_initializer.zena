@@ -1,0 +1,75 @@
+// @mode: check
+// @compileTarget: zena-component
+
+// A module `let` is initialized in the instance that reads it first. So
+// a `let` of a type that cannot change still has a value of its own in
+// each instance when its initializer calls a host function, itself or
+// through a function it calls or a variable it reads, and code that
+// runs in a worker reads it only when it is declared `local`. An
+// initializer that computes the same value in every instance needs no
+// word (`computed_constants.zena`).
+
+@external("env", "clock")
+declare function clock(): i32;
+
+function square(n: i32): i32 {
+  return n * n;
+}
+
+function sinceBoot(): i32 {
+  return clock() - 1000;
+}
+
+local var requests = 0;
+
+let area = square(12);
+let bootTime = clock();
+let uptime = sinceBoot();
+let afterBoot = bootTime + 1;
+local let localBootTime = clock();
+let firstStarted = localBootTime;
+// Not reported: the compiler cannot tell this read of a `local`
+// variable from a standard library function's use of a scratch buffer.
+let requestsAtFirstRead = requests;
+
+class Session {
+  static opened = clock();
+  static local openedHere = clock();
+  static size = square(4);
+}
+
+function constants(): i32 {
+  return area + localBootTime + Session.openedHere + Session.size + requestsAtFirstRead;
+}
+
+function readsBootTime(): i32 {
+  return bootTime;
+}
+
+function readsUptime(): i32 {
+  return uptime;
+}
+
+function readsFirstStarted(): i32 {
+  return firstStarted;
+}
+
+function readsAfterBoot(): i32 {
+  return afterBoot;
+}
+
+function readsOpened(): i32 {
+  return Session.opened;
+}
+
+function later(work: sendable () => i32): void {}
+
+export function main(): void {
+  later(constants);
+  later(readsBootTime); // @error: 'readsBootTime' crosses to another instance, and it reads 'bootTime', whose initializer calls 'clock', which is a host function. Each instance has its own 'bootTime'. Declare it 'local let' if that is meant.
+  later(readsUptime); // @error: 'readsUptime' crosses to another instance, and it reads 'uptime', whose initializer calls 'sinceBoot', which calls 'clock', which is a host function. Each instance has its own 'uptime'. Declare it 'local let' if that is meant.
+  later(readsFirstStarted); // @error: 'readsFirstStarted' crosses to another instance, and it reads 'firstStarted', whose initializer reads 'localBootTime', whose initializer calls 'clock', which is a host function. Each instance has its own 'firstStarted'. Declare it 'local let' if that is meant.
+  later(readsOpened); // @error: 'readsOpened' crosses to another instance, and it reads 'Session.opened', whose initializer calls 'clock', which is a host function. Each instance has its own 'Session.opened'. Declare it 'static local' if that is meant.
+  // `bootTime` itself was reported for `readsBootTime` above.
+  later(readsAfterBoot); // @error: 'readsAfterBoot' crosses to another instance, and it reads 'afterBoot', whose initializer reads 'bootTime', whose initializer calls 'clock', which is a host function. Each instance has its own 'afterBoot'. Declare it 'local let' if that is meant.
+}
