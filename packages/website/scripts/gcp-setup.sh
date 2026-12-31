@@ -3,7 +3,7 @@
 # One-time Google Cloud setup for deploying the site. Idempotent: safe to
 # re-run, and re-running is the fix if a deploy fails on permissions.
 #
-# Run it with `npm run deploy:setup -w @zena-lang/website`.
+# Run it with `./target/release/zena run ./packages/website:deploy:setup`.
 #
 # The non-obvious part is the last step. `gcloud builds submit` pushes the image
 # as Cloud Build's own service account, not as you, so your own access to the

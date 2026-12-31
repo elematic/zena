@@ -5,10 +5,11 @@
 #   scripts/gcp-deploy.sh            deploy and send traffic to the new revision
 #   scripts/gcp-deploy.sh preview    deploy with no traffic, reachable at a tag
 #
-# Run it through `npm run deploy -w @zena-lang/website` or `deploy:preview`.
+# Run it through `./target/release/zena run ./packages/website:deploy` or
+# `./target/release/zena run ./packages/website:deploy:preview`.
 #
 # Every prompt is answered by a flag, and --quiet turns off the rest. This runs
-# under wireit, which pipes the child's stdio: an interactive prompt still
+# under Zebra, which pipes the child's stdio: an interactive prompt still
 # prints, but keystrokes never reach gcloud, so the terminal echoes your answer
 # and the command hangs forever waiting for input it cannot receive.
 
