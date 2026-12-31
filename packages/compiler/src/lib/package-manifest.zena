@@ -7,6 +7,7 @@
 import { parseJson, JsonArray, JsonValue, JsonObject, JsonParseError } from 'zena:json';
 import { isKnownTarget, knownTargetsDescription } from './targets.zena';
 import { PackageConfig, ModuleExport } from './module-resolver.zena';
+import { buildStdlibConfig, setActiveStdlibConfig } from './stdlib-manifest.zena';
 import { CompilerHost } from './library-loader.zena';
 import { dirName, indexOfByte, normalizePath } from './module-resolver.zena';
 import { HashMap, HashSet } from 'zena:collections';
@@ -819,6 +820,95 @@ export function withBuiltinPackages(
   return all;
 }
 
+/**
+ * Parses a `stdlib-manifest.json` document into a `PackageConfig` whose root
+ * is resolved relative to `manifestDir`.
+ */
+export function parseStdlibManifest(
+  jsonText: String,
+  manifestDir: String,
+  manifestPath: String,
+): PackageConfig {
+  var raw: JsonValue = null;
+  try {
+    raw = parseJson(jsonText);
+  } catch (e) {
+    if (e is JsonParseError) {
+      throw new Error(`${manifestPath}: ${e.message}`);
+    }
+    throw e;
+  }
+  if (!(raw is JsonObject)) {
+    throw new Error(`${manifestPath}: expected a JSON object`);
+  }
+  let doc = raw;
+  var resolvedRoot = manifestDir;
+  let rootVal = doc["root"];
+  if (rootVal is String && rootVal != "" && rootVal != ".") {
+    resolvedRoot = normalizePath(`${manifestDir}/${rootVal}`);
+  }
+  let modulesVal = doc["modules"];
+  if (!(modulesVal is JsonObject)) {
+    throw new Error(`${manifestPath}: missing "modules" object`);
+  }
+  let exports = new Map<String, ModuleExport>();
+  modulesVal.forEach((modName, entryVal) => {
+    if (!(entryVal is JsonObject)) {
+      throw new Error(`${manifestPath}: module '${modName}' must be an object`);
+    }
+    let internalVal = entryVal["internal"];
+    let internal = if (internalVal is Box<boolean>) internalVal.value else false;
+    let pathVal = entryVal["path"];
+    let entryPath: String | null = if (pathVal is String) pathVal else null;
+    var virtualMap: HashMap<String, String> | null = null;
+    let virtualVal = entryVal["virtual"];
+    if (virtualVal is JsonObject) {
+      let map = new Map<String, String>();
+      virtualVal.forEach((targetName, targetPath) => {
+        if (targetPath is String) {
+          map[targetName] = targetPath;
+        }
+      });
+      virtualMap = map;
+    }
+    exports[modName] = new ModuleExport(virtualMap, entryPath, internal);
+  });
+  let config = new PackageConfig(resolvedRoot, exports);
+  config.witRoot = `${resolvedRoot}/host-wit`;
+  return config;
+}
+
+/**
+ * Loads the standard library `PackageConfig` from `stdlib-manifest.json`
+ * (probing `stdlibRoot` and then its parent directory), falling back to
+ * `buildStdlibConfig(stdlibRoot)` when no manifest file exists on disk.
+ */
+export async function loadStdlibConfig(
+  host: CompilerHost,
+  stdlibRoot: String,
+): Future<PackageConfig> {
+  if (stdlibRoot != "") {
+    let direct = `${stdlibRoot}/stdlib-manifest.json`;
+    if (await fileExists(host, direct)) {
+      let text = await host.readFile(direct);
+      let config = parseStdlibManifest(text, stdlibRoot, direct);
+      setActiveStdlibConfig(config);
+      return config;
+    }
+    let parent = dirName(stdlibRoot);
+    if (parent != "" && parent != stdlibRoot) {
+      let sibling = `${parent}/stdlib-manifest.json`;
+      if (await fileExists(host, sibling)) {
+        let text = await host.readFile(sibling);
+        let config = parseStdlibManifest(text, parent, sibling);
+        setActiveStdlibConfig(config);
+        return config;
+      }
+    }
+  }
+  return buildStdlibConfig(stdlibRoot);
+}
+
 // The stdlib's own manifest lives in ./stdlib-manifest.zena; re-exported
 // here so callers keep one import for both manifests.
-export { buildStdlibConfig } from './stdlib-manifest.zena';
+export { buildStdlibConfig, setActiveStdlibConfig } from './stdlib-manifest.zena';

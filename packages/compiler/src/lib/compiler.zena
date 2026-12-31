@@ -71,7 +71,7 @@ export {
 export { PackageConfig, ModuleExport, ResolvedModule } from './module-resolver.zena';
 export { SourceFile, SourceFileGraph } from './library-loader.zena';
 export {
-  loadWorkspace, buildStdlibConfig, withBuiltinPackages
+  loadWorkspace, loadStdlibConfig, buildStdlibConfig, withBuiltinPackages
 } from './package-manifest.zena';
 export { getStandardPrelude } from './prelude.zena';
 export { ScopeResult, Symbol, UnresolvedName } from './scope.zena';
@@ -450,6 +450,26 @@ export final class Compiler {
    */
   async publicLibraries(packageName: String, target: String): Future<GrowableArray<String>> {
     let compilerTarget = this.forTarget(target);
+    if (packageName.startsWith("zena:")) {
+      let subName = packageName.sliceBytes(5, packageName.length);
+      let stdlibConfig = this.#packageNamed("zena", target);
+      let libraries = new Array<String>();
+      let {exports} = stdlibConfig;
+      if (exports != null) {
+        let prefix = `${subName}/`;
+        for (let {key, value} in exports) {
+          if (value.internal) { continue; }
+          if (key != subName && !key.startsWith(prefix)) { continue; }
+          let {virtual} = value;
+          if (virtual != null && !virtual.has(target) && !virtual.has("default")) {
+            continue;
+          }
+          libraries.push(compilerTarget.resolve(`zena:${key}`, "").path);
+        }
+      }
+      libraries.sort((a, b) => a.compareTo(b));
+      return libraries;
+    }
     let config = this.#packageNamed(packageName, target);
     let libraries = new Array<String>();
     let {exports} = config;
@@ -512,7 +532,8 @@ export final class Compiler {
     let checks = new Array<LibraryCheck>();
     for (let target in options.targets) {
       let libraries = await this.publicLibraries(options.package, target);
-      let localDirectory = this.#packageNamed(options.package, target).root;
+      let pkgKey = if (options.package.startsWith("zena:")) "zena" else options.package;
+      let localDirectory = this.#packageNamed(pkgKey, target).root;
       let compilation = await this.compileLibraries({libraries, target, localDirectory});
       checks.push(new LibraryCheck(target, compilation,
           checkLibraryCompilation(compilation, null, zirCacheKeys, zirCompilerVersion)));

@@ -21,6 +21,7 @@ import { HashSet } from 'zena:collections';
 import { exists } from 'zena:fs';
 import { RelativePath, isAbsolute } from 'zena:path';
 import { CompileSession, defaultTarget, openCompileSession } from 'compiler/compile-file';
+import { stdlibLibraryOf } from 'compiler/stdlib-manifest';
 import { collectZenaFiles } from 'lint/files';
 import { DiskFiles, readWorkspace } from 'package-manager/workspace';
 import { packageCacheDir, zirCacheDir, zirCompilerVersion } from './compile.zena';
@@ -183,9 +184,13 @@ async function checkPackage(
     return 1;
   }
   let root = workspaceRoot();
-  let isOwn = (path: String) =>
-    !isAbsolute(path) && !path.contains(':') &&
-    workspace.packageAt(root.join(new RelativePath(path)).value).dir == own.dir;
+  let isOwn = (path: String) => {
+    if (scope == 'zena') {
+      return path.startsWith('zena:') && stdlibLibraryOf(path) == bareName;
+    }
+    return !isAbsolute(path) && !path.contains(':') &&
+      workspace.packageAt(root.join(new RelativePath(path)).value).dir == own.dir;
+  };
   for (let check in checks) {
     let program = check.program();
     let files = new GrowableArray<String>();

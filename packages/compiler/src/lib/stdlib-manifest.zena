@@ -360,8 +360,20 @@ export function buildStdlibConfig(stdlibRoot: String): PackageConfig {
 // Built once. The stdlib layout is compiled into the compiler rather than
 // read from the program being compiled, so the index is the same for every
 // compilation and a long-lived compiler can keep it.
+var activeStdlibConfig: PackageConfig | null = null;
 var libraryIndex: HashMap<String, String> | null = null;
 var moduleNameIndex: HashMap<String, String> | null = null;
+
+/**
+ * Installs a runtime-loaded stdlib `PackageConfig` (from `stdlib-manifest.json`)
+ * so `stdlibLibraryOf` and `stdlibModuleNameForEntryPath` reflect it instead of
+ * the built-in fallback table.
+ */
+export function setActiveStdlibConfig(config: PackageConfig): void {
+  activeStdlibConfig = config;
+  libraryIndex = null;
+  moduleNameIndex = null;
+}
 
 // Every id the manifest names outright: each library's own name, and each
 // entry file a `path` or `virtual` mapping points at. A library's private
@@ -371,16 +383,13 @@ function buildLibraryIndex() {
   let moduleNames = new Map<String, String>();
   // The root is only used to resolve entry files on disk, which nothing
   // reading this index does.
-  let config = buildStdlibConfig("");
+  let config = activeStdlibConfig ?? buildStdlibConfig("");
   let exports = config.exports as HashMap<String, ModuleExport>;
   exports.forEach((name, entry) => {
     // An internal entry named for a file, such as "core/string.zena" or
     // "url/url.zena", belongs to the library of its directory.
-    let owningLibrary = if (entry.internal) {
-      firstSegment(name)
-    } else {
-      name
-    };
+    // A submodule export such as "http/client" belongs to "http".
+    let owningLibrary = firstSegment(name);
     index[name] = owningLibrary;
     moduleNames[name] = name;
     let path = entry.path;
@@ -531,7 +540,7 @@ function buildLibraryMoves() {
  * (docs/design/wasm-web-ui.md), which only a js-target compile roots.
  */
 export function isHostBoundaryLibrary(path: String): boolean {
-  return path == "zena:js/index.zena" || isWebUiProtocolLibrary(path);
+  return path == "zena:js/index.zena" || path == "zena:js/src/index.zena" || isWebUiProtocolLibrary(path);
 }
 
 /**
@@ -540,7 +549,10 @@ export function isHostBoundaryLibrary(path: String): boolean {
  * their own names, on the js target.
  */
 export function isWebUiProtocolLibrary(path: String): boolean {
-  return path == "zena:web-templates/protocol.zena" || path == "zena:web-elements/protocol.zena";
+  return path == "zena:web-templates/protocol.zena" ||
+      path == "zena:web-templates/src/protocol.zena" ||
+      path == "zena:web-elements/protocol.zena" ||
+      path == "zena:web-elements/src/protocol.zena";
 }
 
 /**

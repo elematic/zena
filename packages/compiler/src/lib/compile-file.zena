@@ -18,7 +18,7 @@ import { PackageConfig, stdlibIdToRelativeFile } from './module-resolver.zena';
 import { loadWorkspace } from './package-manifest.zena';
 import {
   Compiler, CompilerOptions, ProgramCheckResult, createCompiler, CompileOptions,
-  checkCompilation, withBuiltinPackages, buildStdlibConfig, setCheckAllBodies,
+  checkCompilation, withBuiltinPackages, buildStdlibConfig, loadStdlibConfig, setCheckAllBodies,
   checkLibraryCompilation, LibraryCheck
 } from './compiler.zena';
 import {
@@ -233,7 +233,7 @@ function dispatchOf(options: CompileFileOptions) {
  */
 class FileHost implements CompilerHost {
   testMode: boolean;
-  stdlibRoot: String;
+  var stdlibRoot: String;
   onRead: (path: String) => void;
   /**
    * The entry of the compile in progress: in test mode, the one file
@@ -644,6 +644,8 @@ export async function openCompileSession(options: CompileFileOptions): Future<Co
   }
 
   let host = new FileHost(testMode, stdlibRoot, onRead);
+  let stdlibConfig = await loadStdlibConfig(host, stdlibRoot);
+  host.stdlibRoot = stdlibConfig.root;
   // The declared world's WIT: one file, or a directory whose *.wit
   // files are concatenated in name order into one document.
   var witSource = "";
@@ -741,8 +743,8 @@ export async function openCompileSession(options: CompileFileOptions): Future<Co
   if (targetEmitsComponent(target)) {
     // Including the packages the stdlib carries (`wasi` and `zena:host`),
     // the same set the resolver sees.
-    let allPackages = withBuiltinPackages(stdlibRoot, packages);
-    allPackages["zena"] = buildStdlibConfig(stdlibRoot);
+    let allPackages = withBuiltinPackages(stdlibConfig.root, packages);
+    allPackages["zena"] = stdlibConfig;
     let witPackages = new Array<String>();
     let packageNames = allPackages.keys();
     for (let packageName in packageNames) {
@@ -778,7 +780,9 @@ export async function openCompileSession(options: CompileFileOptions): Future<Co
     host.packagesWit = packagesWit;
   }
   return new CompileSession(
-      options, host, {stdlibRoot, packages, warnUnnecessaryCasts}, witSource, witDoc);
+      options, host,
+      {stdlibRoot: stdlibConfig.root, stdlibConfig, packages, warnUnnecessaryCasts},
+      witSource, witDoc);
 }
 
 /** A program that checked, with the interner its types were made through. */
@@ -1304,7 +1308,7 @@ export final class CompileSession {
         let tRuntimeModule = nowMs();
         performance.suspend();
         generator.runtimeMemoryModule =
-            await this.#runtimeMemoryModule(compiler, stdlibRoot, runtimeMemoryPath);
+            await this.#runtimeMemoryModule(compiler, this.#compilerOptions.stdlibRoot, runtimeMemoryPath);
         performance.resume();
         performance.add("codegen-runtime-module", nowMs() - tRuntimeModule);
         generator.importEncoder = importEncoder;
