@@ -1004,21 +1004,19 @@ export let tests = suite('zebra-config and plan-cache', () => {
     await checkBad(`{"scripts": {"b": {"type": "zena:build", "entries": [{"entry": "a.zena", "output": "dup.wasm"}, {"entry": "b.zena", "output": "dup.wasm"}]}}}`);
   });
 
-  test('ZenaPackageRuleResolver resolves entries, targets, compiler, and rejects invalid configs', async () => {
+  test('ZenaPackageRuleResolver requires named zena-package.json, resolves targets/compiler, and rejects invalid configs', async () => {
     let files = {
       'packages/pkg/zena-package.json' => `{
         "name": "demo:pkg",
-        "scripts": {
+        "tasks": {
           "pkg": {"type": "zena:package"},
           "sub": {
             "type": "zena:package",
-            "entries": ["src/a.zena", "src/b.zena"],
             "targets": ["zena-component", "zena-js"],
             "compiler": "../compiler/out/cli.wasm"
           },
           "single": {
             "type": "zena:package",
-            "entries": "src/a.zena",
             "target": "core"
           }
         }
@@ -1036,7 +1034,6 @@ export let tests = suite('zebra-config and plan-cache', () => {
     equal(refKey(pkg.dependencies[0].ref), 'packages/pkg:source');
     let pkgRule = pkg.rule;
     if (pkgRule is ZenaPackageRule) {
-      equal(pkgRule.entries.length, 0);
       equal(pkgRule.targets.length, 0);
       isNull(pkgRule.compiler);
     } else {
@@ -1044,12 +1041,9 @@ export let tests = suite('zebra-config and plan-cache', () => {
     }
 
     let sub = await ws.taskConfig(new TaskRef('packages/pkg', 'sub'));
-    isTrue(hasStr(sub.files, 'src/a.zena'));
-    isTrue(hasStr(sub.files, 'src/b.zena'));
     isTrue(hasStr(sub.files, '../compiler/out/cli.wasm'));
     let subRule = sub.rule;
     if (subRule is ZenaPackageRule) {
-      equal(subRule.entries.length, 2);
       equal(subRule.targets.length, 2);
       equal(subRule.targets[0], 'zena-component');
       equal(subRule.targets[1], 'zena-js');
@@ -1061,8 +1055,6 @@ export let tests = suite('zebra-config and plan-cache', () => {
     let single = await ws.taskConfig(new TaskRef('packages/pkg', 'single'));
     let singleRule = single.rule;
     if (singleRule is ZenaPackageRule) {
-      equal(singleRule.entries.length, 1);
-      equal(singleRule.entries[0], 'src/a.zena');
       equal(singleRule.targets.length, 1);
       equal(singleRule.targets[0], 'core');
     } else {
@@ -1075,14 +1067,21 @@ export let tests = suite('zebra-config and plan-cache', () => {
     equal(decoded.configs.length, 3);
     let rtSub = decoded.configs[1].rule;
     if (rtSub is ZenaPackageRule) {
-      equal(rtSub.entries.length, 2);
       equal(rtSub.targets.length, 2);
       equal(rtSub.compiler, '../compiler/out/cli.wasm');
     } else {
       throws(() => { throw new Error('expected round-tripped ZenaPackageRule'); });
     }
 
-    let checkBad = async (json: String) => {
+    let checkBadZenaPkg = async (json: String) => {
+      let badWs = new ZebraWorkspace(async (path): Future<String?> =>
+        if (path == 'zena-package.json') json else null,
+      );
+      await rejects(async () => {
+        await badWs.taskConfig(new TaskRef('', 'p'));
+      });
+    };
+    let checkBadZebraJson = async (json: String) => {
       let badWs = new ZebraWorkspace(async (path): Future<String?> =>
         if (path == 'zebra.json') json else null,
       );
@@ -1090,23 +1089,27 @@ export let tests = suite('zebra-config and plan-cache', () => {
         await badWs.taskConfig(new TaskRef('', 'p'));
       });
     };
-    await checkBad(`{"scripts": {"p": {"type": "zena:package", "output": ["a.zir"]}}}`);
-    await checkBad(`{"scripts": {"p": {"type": "zena:package", "command": "true"}}}`);
-    await checkBad(`{"scripts": {"p": {"type": "zena:package", "target": "core", "targets": ["js"]}}}`);
-    await checkBad(`{"scripts": {"p": {"type": "zena:package", "entries": []}}}`);
-    await checkBad(`{"scripts": {"p": {"type": "zena:package", "targets": []}}}`);
-    await checkBad(`{"scripts": {"p": {"type": "zena:package", "tests": []}}}`);
-    await checkBad(`{"scripts": {"p": {"type": "zena:package", "emitZir": "yes"}}}`);
+    // Requires a named zena-package.json.
+    await checkBadZebraJson(`{"tasks": {"p": {"type": "zena:package"}}}`);
+    await checkBadZenaPkg(`{"tasks": {"p": {"type": "zena:package"}}}`);
+    await checkBadZenaPkg(`{"name": "", "tasks": {"p": {"type": "zena:package"}}}`);
+    // Rejects unsupported or conflicting fields.
+    await checkBadZenaPkg(`{"name": "p", "tasks": {"p": {"type": "zena:package", "output": ["a.zir"]}}}`);
+    await checkBadZenaPkg(`{"name": "p", "tasks": {"p": {"type": "zena:package", "command": "true"}}}`);
+    await checkBadZenaPkg(`{"name": "p", "tasks": {"p": {"type": "zena:package", "entries": ["src/index.zena"]}}}`);
+    await checkBadZenaPkg(`{"name": "p", "tasks": {"p": {"type": "zena:package", "target": "core", "targets": ["js"]}}}`);
+    await checkBadZenaPkg(`{"name": "p", "tasks": {"p": {"type": "zena:package", "targets": []}}}`);
+    await checkBadZenaPkg(`{"name": "p", "tasks": {"p": {"type": "zena:package", "tests": []}}}`);
+    await checkBadZenaPkg(`{"name": "p", "tasks": {"p": {"type": "zena:package", "emitZir": "yes"}}}`);
   });
 
   test('zena:package macro-expands :check and :test actions and respects explicit overrides', async () => {
     let files = {
       'packages/lib/zena-package.json' => `{
         "name": "lib",
-        "scripts": {
+        "tasks": {
           "package": {
             "type": "zena:package",
-            "entries": ["src/index.zena"],
             "target": "core",
             "tests": "test/**/*_test.zena",
             "debug": true,
@@ -1116,7 +1119,6 @@ export let tests = suite('zebra-config and plan-cache', () => {
           "build:fixtures": {"command": "true", "files": ["test/fixtures/*.json"], "output": []},
           "custom": {
             "type": "zena:package",
-            "entries": ["src/index.zena"],
             "tests": "test/**/*_test.zena"
           },
           "custom:check": {"command": "echo custom-check", "files": [], "output": []}
@@ -1142,7 +1144,6 @@ export let tests = suite('zebra-config and plan-cache', () => {
     let chkRule = chk.rule;
     if (chkRule is ZenaPackageRule) {
       isFalse(chkRule.emitZir);
-      equal(chkRule.entries.length, 1);
       equal(chkRule.targets.length, 1);
       equal(chkRule.targets[0], 'core');
     } else {

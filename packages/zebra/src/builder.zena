@@ -201,7 +201,6 @@ export interface BuildStepRunner {
 export class PackageStepRequest {
   root: String;
   packageDir: String;
-  entries: Array<String>;
   targets: Array<String>;
   /** Optional workspace-relative path to an explicit compiler `.wasm` module. */
   compiler: String?;
@@ -217,7 +216,6 @@ export class PackageStepRequest {
   new(
     this.root,
     this.packageDir,
-    this.entries,
     this.targets,
     this.compiler = null,
     this.env = new GrowableArray<(String, String)>(),
@@ -403,9 +401,6 @@ function configFingerprint(
         appendSegment(sb, 'type:' + ZENA_PACKAGE_RULE_TYPE);
         appendSegment(sb, 'pkg-compiler:' + (pr.compiler ?? ''));
         appendSegment(sb, if (pr.emitZir) 'pkg-emit-zir:1' else 'pkg-emit-zir:0');
-        for (let item in pr.entries) {
-          appendSegment(sb, 'pkg-entry:' + item);
-        }
         for (let t in pr.targets) {
           appendSegment(sb, 'pkg-target:' + t);
         }
@@ -739,7 +734,6 @@ export async function runTask(
         new PackageStepRequest(
           root,
           config.ref.packageDir,
-          rule.entries,
           rule.targets,
           wsCompiler,
           envOverrides,
@@ -752,7 +746,7 @@ export async function runTask(
     } else {
       let startNs = monotonic() as i64;
       let cwd = withRoot(root, config.ref.packageDir);
-      let shellCmd = fallbackPackageShellCommand(rule.entries, rule.targets, rule.compiler, rule.emitZir);
+      let shellCmd = fallbackPackageShellCommand(rule.targets, rule.compiler, rule.emitZir);
       let wrapped =
         `export PATH="${binPathPrefix(config.ref.packageDir)}:$PATH"; ${shellCmd}`;
       let result = await runWith(['sh', '-c', wrapped], {
@@ -1158,7 +1152,6 @@ class CoalescedPackageRunnerLeaf {
 }
 
 function fallbackPackageShellCommand(
-  entries: Array<String>,
   targets: Array<String>,
   compiler: String?,
   emitZir: boolean = true,
@@ -1177,9 +1170,6 @@ function fallbackPackageShellCommand(
     if (t != '') {
       args.push('--target');
       args.push(t);
-    }
-    for (let e in entries) {
-      args.push(e);
     }
     let cmd = appendShellArgs('zena check', args);
     if (compiler != null) {

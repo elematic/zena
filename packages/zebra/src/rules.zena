@@ -713,8 +713,9 @@ export class ZenaBuildRuleResolver implements RuleResolver {
  * Resolver for `"type": "zena:package"` declarative Zena package check and
  * Open ZIR pre-lowering steps.
  *
- * Checks the package's public exports (or explicit `"entries"` files/directories)
- * and lowers them into the local `.zir` build cache without emitting Wasm.
+ * Each `zena:package` task corresponds 1-to-1 to a named package declared in
+ * `zena-package.json`: it checks the package's public exports and lowers them
+ * into the local `.zir` build cache without emitting Wasm.
  */
 export class ZenaPackageRuleResolver implements RuleResolver {
   ruleType: String {
@@ -750,6 +751,18 @@ export class ZenaPackageRuleResolver implements RuleResolver {
     forceNoEmitZir: boolean,
   ): TaskConfig {
     let where = `task "${ctx.where}"`;
+    let zenaJson = ctx.zenaJson;
+    if (zenaJson == null) {
+      throw new ConfigError(
+        `${where}: "type": "${ZENA_PACKAGE_RULE_TYPE}" requires a zena-package.json manifest`,
+      );
+    }
+    let pkgName = zenaJson['name'];
+    if (!(pkgName is String) || pkgName == '') {
+      throw new ConfigError(
+        `${where}: "type": "${ZENA_PACKAGE_RULE_TYPE}" requires a non-empty "name" in ${ctx.manifestPath}`,
+      );
+    }
     if (entry['output'] != null) {
       throw new ConfigError(
         `${where}: "type": "${ZENA_PACKAGE_RULE_TYPE}" cannot declare "output"`,
@@ -759,37 +772,11 @@ export class ZenaPackageRuleResolver implements RuleResolver {
       entry,
       ctx,
       [
-        'entries', 'target', 'targets', 'compiler',
+        'target', 'targets', 'compiler',
         'emitZir', 'tests', 'debug', 'testFiles', 'testDependencies',
       ],
       ZENA_PACKAGE_RULE_TYPE,
     );
-
-    let entries = new GrowableArray<String>();
-    let rawEntries = entry['entries'];
-    if (rawEntries != null) {
-      if (rawEntries is String) {
-        if (rawEntries == '') {
-          throw new ConfigError(`${where}: entries path must not be empty`);
-        }
-        entries.push(rawEntries);
-      } else if (rawEntries is JsonArray) {
-        let parsed = stringList(rawEntries, `${where}: entries`);
-        if (parsed.length == 0) {
-          throw new ConfigError(`${where}: entries must name at least one path`);
-        }
-        for (let p in parsed) {
-          if (p == '') {
-            throw new ConfigError(`${where}: entries path must not be empty`);
-          }
-          entries.push(p);
-        }
-      } else {
-        throw new ConfigError(
-          `${where}: entries must be a path string or an array of path strings`,
-        );
-      }
-    }
 
     let rawTarget = entry['target'];
     let rawTargets = entry['targets'];
@@ -869,11 +856,6 @@ export class ZenaPackageRuleResolver implements RuleResolver {
       }
     }
 
-    for (let item in entries) {
-      if (!item.startsWith('zena:')) {
-        addFileUnique(common.files, common.seenFiles, item);
-      }
-    }
     if (compiler != null) {
       addFileUnique(common.files, common.seenFiles, compiler);
     }
@@ -896,7 +878,7 @@ export class ZenaPackageRuleResolver implements RuleResolver {
       common.locks,
       common.cacheEnabled,
       false,
-      new ZenaPackageRule(entries, targets, compiler, emitZir),
+      new ZenaPackageRule(targets, compiler, emitZir),
       common.concurrencyGroup,
       common.remoteCacheEnabled,
     );
@@ -912,11 +894,23 @@ export class ZenaPackageRuleResolver implements RuleResolver {
     if (patterns == null) {
       return null;
     }
+    let zenaJson = ctx.zenaJson;
+    if (zenaJson == null) {
+      throw new ConfigError(
+        `${where}: "type": "${ZENA_PACKAGE_RULE_TYPE}" requires a zena-package.json manifest`,
+      );
+    }
+    let pkgName = zenaJson['name'];
+    if (!(pkgName is String) || pkgName == '') {
+      throw new ConfigError(
+        `${where}: "type": "${ZENA_PACKAGE_RULE_TYPE}" requires a non-empty "name" in ${ctx.manifestPath}`,
+      );
+    }
     let common = parseCommonRuleFields(
       entry,
       ctx,
       [
-        'entries', 'target', 'targets', 'compiler',
+        'target', 'targets', 'compiler',
         'emitZir', 'tests', 'debug', 'testFiles', 'testDependencies',
       ],
       ZENA_PACKAGE_RULE_TYPE,
