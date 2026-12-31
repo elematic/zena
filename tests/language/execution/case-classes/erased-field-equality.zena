@@ -1,0 +1,93 @@
+// @mode: run
+// @result: 0
+// The derived `==` of a case class compares each field with `==`. A field
+// typed as an interface, `anyref` or a union does not name the class of its
+// value, and the runtime class's operator answers, as it does for two such
+// values compared directly.
+interface Shape {
+  area(): i32;
+}
+
+class Square(side: i32) implements Shape {
+  area(): i32 { return this.side * this.side; }
+}
+
+class Room(name: String) implements Shape {
+  area(): i32 { return 1; }
+}
+
+// Declares no `==`, so two of them are equal when they are one object.
+final class Door implements Shape {
+  area(): i32 { return 2; }
+}
+
+class Anything(value: anyref, n: i32)
+class Maybe(value: anyref | null)
+class Drawn(shape: Shape)
+class Perhaps(shape: Shape | null)
+class Either(value: Square | Room)
+class Of<T>(value: T)
+
+// A distinct type holds its underlying type's value.
+distinct type Figure = Shape;
+distinct type FigureOrNull = Shape | null;
+class Distinct(shape: Figure)
+class DistinctOfUnion(shape: FigureOrNull)
+class DistinctOrNull(shape: Figure | null)
+
+function figure(side: i32): Figure {
+  let shape: Shape = new Square(side);
+  return shape as Figure;
+}
+
+function figureOrNull(side: i32): FigureOrNull {
+  let shape: Shape | null = new Square(side);
+  return shape as FigureOrNull;
+}
+
+function text(n: i32): String {
+  return `text ${n}`;
+}
+
+export function main(): i32 {
+  let door = new Door();
+
+  if (new Anything(new Square(1), 1) != new Anything(new Square(1), 1)) { return 1; }
+  if (new Anything(new Square(1), 1) == new Anything(new Square(2), 1)) { return 2; }
+  if (new Anything(new Square(1), 1) == new Anything(new Square(1), 2)) { return 3; }
+  if (new Anything(text(1), 1) != new Anything(text(1), 1)) { return 4; }
+  if (new Anything(door, 1) != new Anything(door, 1)) { return 5; }
+  if (new Anything(door, 1) == new Anything(new Door(), 1)) { return 6; }
+
+  if (new Maybe(null) != new Maybe(null)) { return 7; }
+  if (new Maybe(door) == new Maybe(null)) { return 8; }
+
+  // One object as an interface value and as itself.
+  let shape: Shape = door;
+  if (new Maybe(shape) != new Maybe(door)) { return 9; }
+
+  if (new Drawn(new Square(1)) != new Drawn(new Square(1))) { return 10; }
+  if (new Drawn(new Square(1)) == new Drawn(new Room('a'))) { return 11; }
+  if (new Drawn(door) != new Drawn(door)) { return 12; }
+  if (new Drawn(door) == new Drawn(new Door())) { return 13; }
+
+  if (new Perhaps(null) != new Perhaps(null)) { return 14; }
+  if (new Perhaps(new Square(1)) != new Perhaps(new Square(1))) { return 15; }
+  if (new Perhaps(new Square(1)) == new Perhaps(null)) { return 16; }
+
+  if (new Either(new Room('a')) != new Either(new Room('a'))) { return 17; }
+  if (new Either(new Room('a')) == new Either(new Square(1))) { return 18; }
+
+  if (new Of<Shape>(new Square(1)) != new Of<Shape>(new Square(1))) { return 19; }
+  if (new Of<anyref>(text(2)) != new Of<anyref>(text(2))) { return 20; }
+
+  if (new Distinct(figure(1)) != new Distinct(figure(1))) { return 22; }
+  if (new Distinct(figure(1)) == new Distinct(figure(2))) { return 23; }
+  if (new DistinctOfUnion(figureOrNull(1)) != new DistinctOfUnion(figureOrNull(1))) { return 24; }
+  if (new DistinctOrNull(figure(1)) != new DistinctOrNull(figure(1))) { return 25; }
+  if (new DistinctOrNull(figure(1)) == new DistinctOrNull(null)) { return 26; }
+
+  // Equal values have one hash code.
+  if (new Drawn(new Square(1)).hashCode() != new Drawn(new Square(1)).hashCode()) { return 21; }
+  return 0;
+}

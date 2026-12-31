@@ -787,6 +787,31 @@ export function unwrapExtensionForEq(wasm: WasmModule, tIn: Type): Type {
 }
 
 /**
+ * Whether the type `t` of an operand of `==` does not name the class of its
+ * value: an interface, `anyref`, or a union of several reference types. The
+ * erased comparison finds the class at run time (ir/equality.zena,
+ * lowerErasedEq).
+ */
+export function isErasedOperand(wasm: WasmModule, t: Type): boolean {
+  let vt = typeToValType(wasm, t);
+  if (vt is ValTypeAnyRef || vt is ValTypeEqRef || vt is ValTypeStructRef) {
+    return true;
+  }
+  let operand = unwrapAliases(t);
+  return operand is InterfaceType ||
+      (operand is UnionType && operand.types.some((m) => unwrapAliases(m) is InterfaceType));
+}
+
+/**
+ * Whether a case class's derived `==` compares a field of type `t` through
+ * the erased comparison. A union of tuples has a layout of its own.
+ */
+export function isErasedCaseField(wasm: WasmModule, t: Type): boolean {
+  let operand = unwrapExtensionForEq(wasm, t);
+  return !isTupleOrTupleUnion(operand) && isErasedOperand(wasm, operand);
+}
+
+/**
  * Peels extension classes unconditionally to their substituted `on` type,
  * preserving nullable unions, for representation-level operations like
  * fat-pointer unwrapping.
