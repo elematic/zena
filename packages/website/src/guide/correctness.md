@@ -270,20 +270,20 @@ types in the function body. Prefixing a clause with `debug` enables it in
 builds. Prefixing a clause with `spec` marks a specification that is never
 emitted at run time and must be proved statically.
 
-### Check-time flow rules and SMT verification
+### Value Analysis and SMT verification
 
 Zena pairs runtime contracts with two tiers of compile-time verification (see
 [Formal Verification](/guide/verification/)):
 
-- **Always-on check-time flow rules.** Every `zena check` and `zena build`
-  runs predictable local flow rules that verify refinement literals, guards,
-  and simple arithmetic bounds without invoking a solver.
+- **Always-on Value Analysis.** Every `zena check` and `zena build` runs
+  predictable local flow rules that verify refinement literals, guards, and
+  simple arithmetic bounds without invoking a solver.
 - **SMT-backed verification (`--verify`).** `zena check --verify` and
-  `zena build --verify` run Zena's self-hosted SAT/SMT verifier over lowered
-  Open ZIR, reporting concrete counterexamples for broken clauses, stripping
-  proved runtime checks from output binaries, enforcing zero-runtime-error
-  strict mode under `--verify=strict`, and caching proved verdicts in
-  `zena-proofs.json` for fast incremental and cross-package builds.
+  `zena build --verify` run Zena's integrated SMT verifier, reporting concrete
+  counterexamples for broken clauses, stripping proved runtime checks from
+  output binaries, enforcing zero-runtime-error strict mode under
+  `--verify=strict`, and caching proved verdicts in `zena-proofs.json` for fast
+  incremental and cross-package builds.
 
 ### Built-in testing
 

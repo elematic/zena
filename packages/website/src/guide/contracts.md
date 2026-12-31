@@ -345,7 +345,7 @@ those names remain valid.
 Prefixing a clause with `spec` (`spec requires`, `spec ensures`,
 `spec invariant`) marks a condition that is never emitted at run time. `spec`
 clauses are type-checked and purity-checked in every build and must be proved
-statically by Zena's self-hosted SMT verifier (`zena check --verify` and
+statically by Zena's integrated SMT verifier (`zena check --verify` and
 `zena build --verify`), or matched against a recorded proof in
 `zena-proofs.json`.
 

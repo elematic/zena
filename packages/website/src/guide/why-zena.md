@@ -178,12 +178,12 @@ Zena tries to make as many mistakes as possible into compile errors.
   compile everywhere that needs attention.
 - **Distinct types** keep a user ID from being an order ID, and a customer name
   from being a file path.
-- **Contracts, refinement types, and formal verification.** `where` refinement
+- **Contracts, refinement types, and formal verification.** Refinement
   types, template literal types, and contract clauses (`requires`, `ensures`,
   `invariant`, `debug`, `spec`) express value and behavior constraints directly
-  in signatures. Fixed local flow rules verify literals and guards on every
+  in signatures. Value Analysis verifies literals and guards on every
   check, while `zena check --verify` and `zena build --verify` run Zena's
-  self-hosted SMT verifier to prove clauses, strip proved runtime checks, and
+  integrated SMT verifier to prove clauses, strip proved runtime checks, and
   cache proofs in `zena-proofs.json`
   ([Formal Verification](/guide/verification/)).
 

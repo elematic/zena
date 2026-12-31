@@ -1,6 +1,6 @@
 ---
-title: 'Parallelism and Workers'
-description: 'Multi-core parallelism in Zena: WorkerPool, typed channels, Sendable types, structured concurrency, and instance isolation.'
+title: 'Workers'
+description: 'Multi-core workers in Zena: WorkerPool, typed channels, Sendable types, structured concurrency, and instance isolation.'
 status: In progress
 statusType: warning
 ---
@@ -8,19 +8,15 @@ statusType: warning
 ::: warning In Progress Feature
 
 Typed workers, `Sendable` encoding, `WorkerPool`, and structured lifecycle
-management (`TaskGroup` cancellation, `using` cleanup, `killAfter`) work on
-the `zena` / Wasmtime host. Typed remote-object worker APIs, browser and
+management (`TaskGroup` cancellation, automatic cleanup, `killAfter`) work on
+the `zena` / Wasmtime host. Typed remote worker object APIs, browser and
 Node.js host support, and zero-copy buffer sharing are in progress or planned.
 
 :::
 
-Zena separates **concurrency** from **parallelism**:
-
-- [`async` and `await`](/guide/async/) run concurrently on a single thread,
-  cooperatively switching at `await` points with no shared-memory data races.
-- **Workers** (`zena:worker`) run on separate OS threads for CPU-bound parallel
-  work, each in its own isolated WebAssembly instance of the same compiled
-  program.
+While [`async` and `await`](/guide/async/) run concurrently on a single thread,
+**workers** (`zena:worker`) run CPU-bound work in parallel across OS threads.
+Each worker is an isolated WebAssembly instance of the same compiled program.
 
 Because every worker runs an instance of the same `.wasm` program, there is no
 separate worker bundle to build and no manual serialization protocol to keep in
@@ -30,9 +26,8 @@ the compiler generates encoders and decoders for every `Sendable` type.
 ## Running parallel work with `WorkerPool`
 
 For most parallel workloads, `WorkerPool` is the simplest entry point. Create a
-pool with `WorkerPool.create`, bind it with `using` so its workers shut down
-when the block exits, and dispatch closures or top-level functions with `run`
-or `map`:
+pool with `WorkerPool.create` and dispatch closures or top-level functions with
+`run` or `map`:
 
 ```zena
 import {WorkerPool, parallelism} from 'zena:worker';
@@ -42,7 +37,7 @@ function square(n: i32): i32 {
 }
 
 export async function main(): Future<void> {
-  using pool = WorkerPool.create(parallelism());
+  let pool = WorkerPool.create(parallelism());
 
   // Run a closure on a worker; captured values are copied automatically.
   let factor = 3;
@@ -57,10 +52,11 @@ export async function main(): Future<void> {
 }
 ```
 
-Closures passed to `pool.run` or `pool.map` must be **sendable**: everything
+Top-level functions like `square` need no extra annotation. Closures passed to
+`pool.run` or `pool.map` are checked statically to be **sendable**: everything
 they capture must satisfy `Sendable`, and they cannot mutate variables from the
-enclosing scope. The compiler checks this statically before the closure ever
-crosses a thread boundary.
+enclosing scope. Because `WorkerPool` is a `resource class`, `pool` shuts down
+its workers automatically when `main` returns.
 
 ## Typed workers and channels
 
@@ -89,7 +85,7 @@ async function totals(
 }
 
 export async function main(): Future<void> {
-  using worker = spawn(totals);
+  let worker = spawn(totals);
   await worker.send({id: 1, lines: fixed([('bolt', 40), ('nut', 2)])});
 
   if (let (true, reply) = await worker.receive()) {
@@ -133,8 +129,8 @@ Zena extends its structured concurrency model from async tasks to OS-thread
 workers:
 
 - **Lexical ownership.** `Worker` and `WorkerPool` are `resource class`es.
-  Binding them with `using` guarantees they stop and clean up when leaving a
-  scope, even on early return, thrown exceptions, or cancellation.
+  They stop and clean up automatically when leaving their enclosing scope, even
+  on early return, thrown exceptions, or cancellation.
 - **Cancellation propagation.** Stopping a worker (`worker.stop()`), dropping
   it, or cancelling the enclosing `TaskGroup` delivers cancellation to the
   worker's entry function at its next `await` or `checkCancellation()`.
@@ -171,11 +167,12 @@ Workers are built in stages, and later phases extend the same model:
   `worker_threads` on JavaScript targets.
 - **Zero-copy sharing.** Share immutable data and byte buffers across workers
   without copying on every send.
-- **Parallel compiler.** Use Zena's worker pools inside the self-hosted
-  compiler to parse, check, and lower libraries in parallel.
+- **Parallel compiler.** Use Zena's worker pools inside the compiler to parse,
+  check, and lower libraries in parallel.
 
 ## Next
 
-- [Async Programming](/guide/async/) — `async`/`await`, `Future<T>`, and `TaskGroup` cancellation
+- [Concurrency Overview](/guide/concurrency/) — how async and workers fit together
+- [Async Programming](/guide/async/) — `async`/`await`, `Future<T>`, and scoped cancellation
 - [Resources and Ownership](/guide/resources/) — `using`, `Own<T>`, and `Borrow<T>`
 - [Concurrency Design](https://github.com/elematic/zena/blob/main/docs/design/concurrency.md) — full architecture and staged roadmap

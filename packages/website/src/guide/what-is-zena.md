@@ -137,7 +137,7 @@ the same compiled program across OS threads. `WorkerPool` runs sendable
 closures and functions with `run` and `map`, while `spawn` starts long-lived
 workers communicating over typed channels (`Sender<T>`, `Receiver<T>`) with
 compiler-generated codecs and `TaskGroup` cancellation propagation. See
-[Parallelism and Workers](/guide/workers/).
+[Concurrency](/guide/concurrency/) and [Workers](/guide/workers/).
 
 ### Resource management and ownership
 
@@ -169,8 +169,8 @@ and loop `invariant`) and refinement types (`where` predicates and template
 literal types) attach correctness guarantees directly to signatures and types.
 Unmarked clauses run at runtime (throwing `ContractError`), `debug` clauses run
 in `zena test` and `-g` builds, and `spec` clauses are proved statically and
-never emitted. Predictable local flow rules run on every check, while
-`zena check --verify` and `zena build --verify` invoke Zena's self-hosted SMT
+never emitted. Value Analysis runs on every check, while
+`zena check --verify` and `zena build --verify` invoke Zena's integrated SMT
 verifier to prove clauses, eliminate proved runtime checks, enforce strict
 zero-runtime-error mode (`--verify=strict`), and cache proofs in
 `zena-proofs.json`. See [Formal Verification](/guide/verification/) and

@@ -628,11 +628,10 @@ clauses yet ([#1533](https://github.com/elematic/zena/issues/1533)).
 
 Unmarked clauses run in every build, `debug` clauses run under `zena test` and
 `--debug` (`-g`), and `spec` clauses never run. `zena check --verify` and
-`zena build --verify` pass lowered Open ZIR to Zena's self-hosted SAT/SMT
-verifier to prove clauses across all inputs, report counterexamples for broken
-clauses, omit proved runtime checks from output binaries, and record verified
-results in `zena-proofs.json` (see
-[Formal Verification](/guide/verification/)).
+`zena build --verify` pass functions to Zena's integrated SMT verifier to prove
+clauses across all inputs, report counterexamples for broken clauses, omit
+proved runtime checks from output binaries, and record verified results in
+`zena-proofs.json` (see [Formal Verification](/guide/verification/)).
 
 Planned extensions to the specification language include universal and
 existential quantifiers (`forall`, `exists`) and specification-only helper

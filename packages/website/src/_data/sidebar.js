@@ -258,50 +258,71 @@ const guide = [
         ],
       },
       {
-        text: 'Contracts',
-        link: '/guide/contracts/',
-        outline: [
-          'Preconditions with requires',
-          'Postconditions with ensures',
-          'Loop invariants with invariant',
-          'Type narrowing from preconditions',
-          'Test and debug clauses with debug',
-          'Runtime checks and ContractError',
-          'Current limitations and roadmap',
+        text: 'Verification',
+        collapsed: true,
+        items: [
+          {
+            text: 'Formal Verification',
+            link: '/guide/verification/',
+            outline: [
+              'What it looks like in Zena',
+              'Three layers of checking',
+              'Refinement types and template literal types',
+              'Always-on check-time Value Analysis',
+              'Contracts and spec clauses',
+              'Proving with zena check --verify and zena build --verify',
+              'Proof caching (zena-proofs.json)',
+            ],
+          },
+          {
+            text: 'Contracts',
+            link: '/guide/contracts/',
+            outline: [
+              'Preconditions with requires',
+              'Postconditions with ensures',
+              'Loop invariants with invariant',
+              'Type narrowing from preconditions',
+              'Test and debug clauses with debug',
+              'Runtime checks and ContractError',
+              'Specification clauses and static verification',
+            ],
+          },
         ],
       },
       {
-        text: 'Formal Verification',
-        link: '/guide/verification/',
-        outline: [
-          'Three layers of checking',
-          'Refinement types and template literal types',
-          'What is always verified at check time',
-          'Contracts and spec clauses',
-          'Proving with zena check --verify and zena build --verify',
-          'Proof caching (zena-proofs.json)',
-        ],
-      },
-      {
-        text: 'Async Programming',
-        link: '/guide/async/',
-        outline: [
-          'The async/await model',
-          'Execution model: Eager start and concurrency',
-          'Async main',
-          'Futures and combinators',
-          'Structured cancellation',
-        ],
-      },
-      {
-        text: 'Parallelism and Workers',
-        link: '/guide/workers/',
-        outline: [
-          'Running parallel work with WorkerPool',
-          'Typed workers and channels',
-          'Structured concurrency and lifecycle',
-          'Instance isolation and local var',
-          'What is coming next',
+        text: 'Concurrency',
+        collapsed: true,
+        items: [
+          {
+            text: 'Overview',
+            link: '/guide/concurrency/',
+            outline: [
+              'Single-threaded async and multi-core workers',
+              'How they integrate',
+            ],
+          },
+          {
+            text: 'Async Programming',
+            link: '/guide/async/',
+            outline: [
+              'The async/await model',
+              'Execution model: Eager start and concurrency',
+              'Async main',
+              'Futures and combinators',
+              'Structured cancellation',
+            ],
+          },
+          {
+            text: 'Workers',
+            link: '/guide/workers/',
+            outline: [
+              'Running parallel work with WorkerPool',
+              'Typed workers and channels',
+              'Structured concurrency and lifecycle',
+              'Instance isolation and local var',
+              'What is coming next',
+            ],
+          },
         ],
       },
       {

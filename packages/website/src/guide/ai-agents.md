@@ -96,11 +96,11 @@ Contracts improve human-agent collaboration in four concrete ways:
 Zena pairs runtime contracts and refinement types with compile-time
 verification (see [Formal Verification](/guide/verification/)):
 
-- **Check-time flow rules**: Every `zena check` verifies refinement literals,
+- **Value Analysis**: Every `zena check` verifies refinement literals,
   guards, and local arithmetic bounds without invoking a solver.
 - **SMT verification (`zena check --verify`)**: An agent can write both
   implementation code and `spec` clauses or loop invariants while Zena's
-  self-hosted SMT verifier checks them for all inputs, reports concrete
+  integrated SMT verifier checks them for all inputs, reports concrete
   counterexamples when a clause fails, strips proved checks during
   `zena build --verify`, and caches verified results in `zena-proofs.json`.
 

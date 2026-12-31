@@ -134,33 +134,39 @@ To add a page: add it to the sidebar with an `outline`, then run
     - try as an expression
     - Errors versus result values
     - When to use which
-  - ✅ [Contracts](src/guide/contracts.md) — `/guide/contracts/`
-    - Preconditions with requires
-    - Postconditions with ensures
-    - Loop invariants with invariant
-    - Type narrowing from preconditions
-    - Test and debug clauses with debug
-    - Runtime checks and ContractError
-    - Current limitations and roadmap
-  - ✅ [Formal Verification](src/guide/verification.md) — `/guide/verification/`
-    - Three layers of checking
-    - Refinement types and template literal types
-    - What is always verified at check time
-    - Contracts and spec clauses
-    - Proving with zena check --verify and zena build --verify
-    - Proof caching (zena-proofs.json)
-  - ✅ [Async Programming](src/guide/async.md) — `/guide/async/`
-    - The async/await model
-    - Execution model: Eager start and concurrency
-    - Async main
-    - Futures and combinators
-    - Structured cancellation
-  - ✅ [Parallelism and Workers](src/guide/workers.md) — `/guide/workers/`
-    - Running parallel work with WorkerPool
-    - Typed workers and channels
-    - Structured concurrency and lifecycle
-    - Instance isolation and local var
-    - What is coming next
+  - **Verification**
+    - ✅ [Formal Verification](src/guide/verification.md) — `/guide/verification/`
+      - What it looks like in Zena
+      - Three layers of checking
+      - Refinement types and template literal types
+      - Always-on check-time Value Analysis
+      - Contracts and spec clauses
+      - Proving with zena check --verify and zena build --verify
+      - Proof caching (zena-proofs.json)
+    - ✅ [Contracts](src/guide/contracts.md) — `/guide/contracts/`
+      - Preconditions with requires
+      - Postconditions with ensures
+      - Loop invariants with invariant
+      - Type narrowing from preconditions
+      - Test and debug clauses with debug
+      - Runtime checks and ContractError
+      - Specification clauses and static verification
+  - **Concurrency**
+    - ✅ [Overview](src/guide/concurrency.md) — `/guide/concurrency/`
+      - Single-threaded async and multi-core workers
+      - How they integrate
+    - ✅ [Async Programming](src/guide/async.md) — `/guide/async/`
+      - The async/await model
+      - Execution model: Eager start and concurrency
+      - Async main
+      - Futures and combinators
+      - Structured cancellation
+    - ✅ [Workers](src/guide/workers.md) — `/guide/workers/`
+      - Running parallel work with WorkerPool
+      - Typed workers and channels
+      - Structured concurrency and lifecycle
+      - Instance isolation and local var
+      - What is coming next
   - ✅ [Resources and Ownership](src/guide/resources.md) — `/guide/resources/`
     - Managed resources vs ordinary objects
     - The Disposable protocol
@@ -620,6 +626,46 @@ To add a page: add it to the sidebar with an `outline`, then run
 
 - ✅ [Overview](src/api/index.md) — `/api/`
   - Libraries
+- ⚙️ zena:args — `/api/args/`
+- ⚙️ zena:assert — `/api/assert/`
+- ⚙️ zena:async — `/api/async/`
+- ⚙️ zena:bench — `/api/bench/`
+- ⚙️ zena:bigint — `/api/bigint/`
+- ⚙️ zena:cli — `/api/cli/`
+- ⚙️ zena:collections — `/api/collections/`
+- ⚙️ zena:console — `/api/console/`
+- ⚙️ zena:core — `/api/core/`
+- ⚙️ zena:crypto — `/api/crypto/`
+- ⚙️ zena:decimal — `/api/decimal/`
+- ⚙️ zena:encoding — `/api/encoding/`
+- ⚙️ zena:extensions — `/api/extensions/`
+- ⚙️ zena:fetch — `/api/fetch/`
+- ⚙️ zena:fs — `/api/fs/`
+- ⚙️ zena:glob — `/api/glob/`
+- ⚙️ zena:host-setup — `/api/host-setup/`
+- ⚙️ zena:http — `/api/http/`
+- ⚙️ zena:http/client — `/api/http/client/`
+- ⚙️ zena:http/server — `/api/http/server/`
+- ⚙️ zena:json — `/api/json/`
+- ⚙️ zena:math — `/api/math/`
+- ⚙️ zena:memory — `/api/memory/`
+- ⚙️ zena:path — `/api/path/`
+- ⚙️ zena:process — `/api/process/`
+- ⚙️ zena:random — `/api/random/`
+- ⚙️ zena:regex — `/api/regex/`
+- ⚙️ zena:signals — `/api/signals/`
+- ⚙️ zena:simd — `/api/simd/`
+- ⚙️ zena:stream — `/api/stream/`
+- ⚙️ zena:string — `/api/string/`
+- ⚙️ zena:task — `/api/task/`
+- ⚙️ zena:test — `/api/test/`
+- ⚙️ zena:time — `/api/time/`
+- ⚙️ zena:url — `/api/url/`
+- ⚙️ zena:wasi — `/api/wasi/`
+- ⚙️ zena:wasm — `/api/wasm/`
+- ⚙️ zena:web-elements — `/api/web-elements/`
+- ⚙️ zena:web-templates — `/api/web-templates/`
+- ⚙️ zena:worker — `/api/worker/`
 
 ## Development
 
@@ -792,4 +838,4 @@ To add a page: add it to the sidebar with an `outline`, then run
 
 ---
 
-96 of 117 pages written; 21 still placeholders.
+97 of 118 pages written; 21 still placeholders.

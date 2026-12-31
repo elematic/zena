@@ -183,18 +183,19 @@ function withdraw(balance: i32, amount: i32): i32
 }
 ```
 
-Local flow rules verify literals and guards on every check, and
+Value Analysis verifies literals and guards on every check, and
 `zena check --verify` / `zena build --verify` prove clauses with Zena's
-self-hosted SMT verifier. See [Contracts](/guide/contracts/) and
+integrated SMT verifier. See [Contracts](/guide/contracts/) and
 [Formal Verification](/guide/verification/).
 
 ## Concurrency and workers
 
 `async`/`await` with `TaskGroup` provides structured concurrency and
-cancellation on a single thread. For multi-core parallelism, `zena:worker`
-provides `WorkerPool` and typed channels (`Sender<T>`, `Receiver<T>`) across
-isolated instances of the same compiled program. See
-[Async Programming](/guide/async/) and [Parallelism and Workers](/guide/workers/).
+scoped cancellation on a single thread. For multi-core parallelism,
+`zena:worker` provides `WorkerPool` and typed channels (`Sender<T>`,
+`Receiver<T>`) across isolated instances of the same compiled program. See
+[Concurrency Overview](/guide/concurrency/), [Async Programming](/guide/async/),
+and [Workers](/guide/workers/).
 
 ## Libraries
 

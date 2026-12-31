@@ -66,7 +66,7 @@ optimizations for records and tuples.
 resource is not yet released.
 → [Ownership](https://github.com/elematic/zena/blob/main/docs/design/ownership.md)
 
-**Verification.** Expanding the self-hosted SAT/SMT verifier (`zena check --verify`
+**Verification.** Expanding the integrated SMT verifier (`zena check --verify`
 and `zena build --verify`) with broader solver coverage, class invariants, and
 verifying the standard library and compiler.
 → [Formal Verification guide](/guide/verification/) · [Checks, analysis and proof](https://github.com/elematic/zena/blob/main/docs/design/checks-and-proofs.md)
@@ -78,8 +78,8 @@ adding meters to feet is a compile error.
 
 **Workers and parallel compiler.** Extending `zena:worker` with typed remote
 worker object APIs, browser and Node.js host support, zero-copy buffer sharing,
-and parallelizing the self-hosted compiler across worker pools.
-→ [Parallelism and Workers guide](/guide/workers/) · [Concurrency](https://github.com/elematic/zena/blob/main/docs/design/concurrency.md)
+and parallelizing the compiler across worker pools.
+→ [Workers guide](/guide/workers/) · [Concurrency](https://github.com/elematic/zena/blob/main/docs/design/concurrency.md)
 
 **Components.** Writing a component from WIT or from Zena with fewer wrapper
 layers, and loading components into a running program.
