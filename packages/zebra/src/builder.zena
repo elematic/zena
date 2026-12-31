@@ -1,6 +1,7 @@
 import {Future} from 'zena:async';
 import {getEnv} from 'zena:cli';
 import { HashSet } from 'zena:collections';
+import {isFile} from 'zena:fs';
 import {div} from 'zena:math';
 import {Process, checkSignal, runWith, spawnWith} from 'zena:process';
 import {Regex} from 'zena:regex';
@@ -429,6 +430,20 @@ function configFingerprint(
   return new Fingerprint('sha256:' + sha256HexOfString(sb.toString()));
 }
 
+async function hasMissingOutput(
+  root: String,
+  previous: OutputManifest,
+): Future<boolean> {
+  for (let entry in previous.outputs) {
+    if (entry.fingerprint.value.startsWith('sha256:')) {
+      if (!(await isFile(withRoot(root, entry.name)))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 async function cleanOutputs(
   root: String,
   config: TaskConfig,
@@ -437,13 +452,17 @@ async function cleanOutputs(
   if (config.clean == 'false') {
     return;
   }
+  let previous = ctx.previous;
   if (config.clean == 'if-file-deleted') {
     let delta = ctx.delta;
-    if (delta == null || delta.removed.length == 0) {
-      return;
+    if (delta != null && delta.removed.length == 0) {
+      let outputMissing =
+        previous != null && (await hasMissingOutput(root, previous));
+      if (!outputMissing) {
+        return;
+      }
     }
   }
-  let previous = ctx.previous;
   if (previous != null) {
     for (let entry in previous.outputs) {
       if (entry.fingerprint.value.startsWith('sha256:')) {

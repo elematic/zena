@@ -2108,4 +2108,90 @@ export let tests = suite('zebra end to end', () => {
     equal(await readFile(withRoot(root, 'target/release/a')), 'rt-v2\nbin-a\n');
     equal(await readFile(withRoot(root, 'target/release/b')), 'rt-v2\nbin-b\n');
   });
+
+  test('clean: if-file-deleted cleans outputs when a previous output is missing on disk', async (ctx) => {
+    let root = '/tmp/zebra-if-file-deleted-missing-out-' + i64ToString(monotonic() as i64);
+    await ensureDir(root);
+    // Simulate an incremental compiler (like tsc with tsconfig.tsbuildinfo):
+    // when state.info already exists, it skips re-emitting out/b.js and only
+    // updates out/a.js from src/a.txt.
+    await write(
+      root,
+      'zebra.json',
+      `{
+        "locks": [],
+        "scripts": {
+          "build": {
+            "command": "mkdir -p out && if [ ! -f state.info ]; then cp src/b.txt out/b.js && echo built > state.info; fi && cp src/a.txt out/a.js",
+            "files": ["src/**/*.txt"],
+            "output": ["out/*.js", "state.info"],
+            "clean": "if-file-deleted"
+          }
+        }
+      }\n`,
+    );
+    await write(root, 'src/a.txt', 'a-v1\n');
+    await write(root, 'src/b.txt', 'b-v1\n');
+
+    let entry = new TaskRef('', 'build');
+
+    // 1. Initial build emits out/a.js, out/b.js, and state.info.
+    let r1 = await buildTarget(root, entry, {useCache: false});
+    isTrue(r1.result.allSucceeded, formatBuildReport(r1, true));
+    equal(await readFile(withRoot(root, 'out/a.js')), 'a-v1\n');
+    equal(await readFile(withRoot(root, 'out/b.js')), 'b-v1\n');
+    isTrue(await isFile(withRoot(root, 'state.info')));
+
+    // 2. Normal incremental edit keeps state.info intact.
+    await write(root, 'src/a.txt', 'a-v2\n');
+    await write(root, 'state.info', 'kept\n');
+    let r2 = await buildTarget(root, entry, {useCache: false});
+    isTrue(r2.result.allSucceeded, formatBuildReport(r2, true));
+    equal(await readFile(withRoot(root, 'out/a.js')), 'a-v2\n');
+    equal(await readFile(withRoot(root, 'state.info')), 'kept\n');
+
+    // 3. Delete out/b.js while leaving state.info on disk. Rebuilding without
+    // a cache hit cleans state.info so the incremental compiler re-emits out/b.js.
+    await unlink(withRoot(root, 'out/b.js'));
+    let r3 = await buildTarget(root, entry, {useCache: false});
+    isTrue(r3.result.allSucceeded, formatBuildReport(r3, true));
+    isTrue(sourceOf(r3.result, ':build') == StepSource.Ran);
+    isTrue(await isFile(withRoot(root, 'out/b.js')));
+    equal(await readFile(withRoot(root, 'out/b.js')), 'b-v1\n');
+    equal(await readFile(withRoot(root, 'state.info')), 'built\n');
+
+    // 4. Same when an input also changes while out/b.js is missing.
+    await unlink(withRoot(root, 'out/b.js'));
+    await write(root, 'src/a.txt', 'a-v3\n');
+    let r4 = await buildTarget(root, entry, {useCache: false});
+    isTrue(r4.result.allSucceeded, formatBuildReport(r4, true));
+    isTrue(sourceOf(r4.result, ':build') == StepSource.Ran);
+    equal(await readFile(withRoot(root, 'out/a.js')), 'a-v3\n');
+    equal(await readFile(withRoot(root, 'out/b.js')), 'b-v1\n');
+
+    // 5. Same when the task config changes (no delta/previous) while out/b.js
+    // is missing and state.info is still on disk.
+    await unlink(withRoot(root, 'out/b.js'));
+    await write(
+      root,
+      'zebra.json',
+      `{
+        "locks": [],
+        "scripts": {
+          "build": {
+            "command": "mkdir -p out && if [ ! -f state.info ]; then cp src/b.txt out/b.js && echo rebuilt > state.info; fi && cp src/a.txt out/a.js",
+            "files": ["src/**/*.txt"],
+            "output": ["out/*.js", "state.info"],
+            "clean": "if-file-deleted"
+          }
+        }
+      }\n`,
+    );
+    let r5 = await buildTarget(root, entry, {useCache: false});
+    isTrue(r5.result.allSucceeded, formatBuildReport(r5, true));
+    isTrue(sourceOf(r5.result, ':build') == StepSource.Ran);
+    isTrue(await isFile(withRoot(root, 'out/b.js')));
+    equal(await readFile(withRoot(root, 'out/b.js')), 'b-v1\n');
+    equal(await readFile(withRoot(root, 'state.info')), 'rebuilt\n');
+  });
 });
