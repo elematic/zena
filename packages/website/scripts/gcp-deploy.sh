@@ -54,6 +54,16 @@ gcloud run deploy "$SERVICE" \
   ${EXTRA[@]+"${EXTRA[@]}"} \
   --quiet
 
+# A previous preview deploy with --no-traffic pins live traffic to an older
+# revision; explicitly shift traffic to latest on a normal deploy.
+if [ "$MODE" != "preview" ]; then
+  gcloud run services update-traffic "$SERVICE" \
+    --project "$PROJECT" \
+    --region "$REGION" \
+    --to-latest \
+    --quiet
+fi
+
 echo
 if [ "$MODE" = "preview" ]; then
   echo "Preview URL (no live traffic):"

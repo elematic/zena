@@ -68,29 +68,49 @@ Zebra.
 ### Deploying from GitHub Actions
 
 [`.github/workflows/deploy-website.yml`](../../.github/workflows/deploy-website.yml)
-builds the site, builds and pushes the container image directly to Artifact
-Registry, and deploys to Cloud Run using keyless GCP Workload Identity
-Federation (OIDC).
+splits deployment into two jobs:
+
+- **`build`** runs with `contents: read` only, builds `_site/`, `server.wasm`,
+  and `zena-run` via Zebra, and uploads the staged Docker context as an
+  artifact.
+- **`deploy`** runs in the protected `website` GitHub environment with
+  `id-token: write`, authenticates via keyless GCP Workload Identity Federation,
+  builds and pushes the container image directly to Artifact Registry, and
+  deploys to Cloud Run.
 
 #### One-time setup
 
-Run the idempotent setup script once with your Google Cloud project ID:
+1. Create a **`website`** environment in GitHub repository settings with a
+   required reviewer and a `main`-only deployment branch policy (matching the
+   `release` environment).
+2. Run the idempotent setup script once with your Google Cloud project ID (the
+   `zena-website` Cloud Run service must already exist):
 
 ```bash
 export ZENA_GCP_PROJECT=<project-id>
 ./packages/website/scripts/gcp-setup-github.sh
 ```
 
-The script creates the Workload Identity Pool, OIDC provider (scoped to
-`elematic/zena`), and a least-privilege `github-website-deployer` service
-account, then prints the exact `gh variable set` commands to configure your
-GitHub repository variables:
+The script creates:
+
+- A zero-role `zena-website-runtime` service account for running the Cloud Run
+  container.
+- A `github-website-deployer` service account with `roles/artifactregistry.writer`
+  on the image repository, `roles/run.developer` on the `zena-website` service
+  only, and `roles/iam.serviceAccountUser` on `zena-website-runtime` only.
+- A Workload Identity Pool and OIDC provider conditioned on the repository's
+  numeric `repository_id`, binding `roles/iam.workloadIdentityUser` strictly to
+  the `repo:elematic/zena:environment:website` subject.
+
+It then prints the `gh secret set --env website` commands to configure the
+masked environment secrets:
 
 - `ZENA_GCP_PROJECT`
 - `ZENA_GCP_REGION` (optional, defaults to `us-central1`)
 - `ZENA_GCP_REPO` (optional, defaults to `cloud-run-images`)
 - `GCP_WORKLOAD_IDENTITY_PROVIDER`
 - `GCP_SERVICE_ACCOUNT`
+- `GCP_RUNTIME_SERVICE_ACCOUNT`
 
 #### Triggering a deploy
 
@@ -100,14 +120,17 @@ Run the **Deploy Website** workflow from the GitHub Actions UI or with `gh`:
 # Deploy and send live traffic to the new revision
 gh workflow run deploy-website.yml -f mode=deploy
 
-# Deploy a preview revision (no live traffic, tagged `next---`)
+# Deploy a preview revision (no live traffic, tagged `next`)
 gh workflow run deploy-website.yml -f mode=preview
 
 # Promote the latest revision to 100% live traffic (skips the build)
 gh workflow run deploy-website.yml -f mode=promote
 ```
 
-The workflow writes the live or preview URL directly to the run summary.
+The `deploy` job waits for environment approval before authenticating to GCP.
+To keep the project number out of public logs, the workflow does not print the
+`run.app` URL; inspect it locally with `gcloud run services describe` or in the
+Cloud Console.
 
 ### Deploying locally
 

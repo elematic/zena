@@ -18,20 +18,17 @@ concurrency:
   group: deploy-website
   cancel-in-progress: false
 
-permissions:
-  contents: read
-  id-token: write
+permissions: {}
 
 jobs:
-  deploy:
-    name: Deploy Website (${{ inputs.mode }})
+  build:
+    name: Build Website
+    if: ${{ inputs.mode != 'promote' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
     env:
-      GCP_PROJECT: ${{ vars.ZENA_GCP_PROJECT }}
-      GCP_REGION: ${{ vars.ZENA_GCP_REGION || 'us-central1' }}
-      GCP_REPO: ${{ vars.ZENA_GCP_REPO || 'cloud-run-images' }}
-      SERVICE: zena-website
       WORKSPACE_CRATES: |
         target/zena-rust-sources.tsv
         target/release/zena-run
@@ -52,33 +49,120 @@ jobs:
         target/release/deps/counter-*
 
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Nix
+        uses: DeterminateSystems/determinate-nix-action@v3
+
+      - name: Put the dev shell's cargo and rustc on PATH
+        run: nix develop --command bash -c 'dirname "$(command -v rustc)"; dirname "$(command -v cargo)"' >> "$GITHUB_PATH"
+
+      - name: Restore Rust dependencies cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust
+          save-if: false
+
+      - name: Restore workspace crates cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.WORKSPACE_CRATES }}
+          key: rust-workspace-${{ runner.os }}-${{ hashFiles('.github/workflows/test.yml', 'scripts/ci-cargo-freshness.py', 'Cargo.lock', 'flake.lock', 'packages/workspace-hack/**', 'packages/runtime-wasmtime/**', 'packages/zena-run/**', 'packages/cli/Cargo.toml', 'packages/cli/build.rs', 'packages/cli/src/**', 'packages/zenafx-render/Cargo.toml', 'packages/zenafx-render/src/**', 'packages/zenafx-web/engine/Cargo.toml', 'packages/zenafx-web/engine/src/**', 'packages/zenafx/Cargo.toml', 'packages/zenafx/src/**', 'packages/zenafx/tests/**', 'packages/zenafx/wit/**', 'packages/stdlib/zena/host-wit/**') }}
+          restore-keys: rust-workspace-${{ runner.os }}-
+
+      - name: Restore Rust source timestamps
+        run: python3 scripts/ci-cargo-freshness.py restore
+
+      - name: Setup Zebra GitHub Actions Caching
+        uses: ./.github/actions/setup-zebra-cache
+
+      - name: Install npm dependencies
+        run: nix develop --command npm ci
+
+      - name: Build zena CLI host binary
+        run: nix develop --command cargo build --release -p zena
+
+      - name: Build website, server, and stage Docker artifacts
+        env:
+          ZEBRA_PARALLEL: 4
+        run: |
+          nix develop --command ./target/release/zena build ./packages/website:build
+          nix develop --command ./target/release/zena build ./packages/website:build:server
+          nix develop --command ./target/release/zena build ./packages/website:stage:docker
+
+      # Tar preserves file permissions (including +x on zena-run) across artifact transfer.
+      - name: Package Docker build context
+        run: |
+          tar -C packages/website -cf website-docker-context.tar \
+            Dockerfile \
+            _site \
+            server.wasm \
+            zena-run
+
+      - name: Upload Docker build context
+        uses: actions/upload-artifact@v7
+        with:
+          name: website-docker-context
+          path: website-docker-context.tar
+          retention-days: 1
+
+  deploy:
+    name: Deploy Website (${{ inputs.mode }})
+    needs: build
+    if: ${{ always() && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: website
+    permissions:
+      id-token: write
+    env:
+      DEPLOY_MODE: ${{ inputs.mode }}
+      GCP_PROJECT: ${{ secrets.ZENA_GCP_PROJECT }}
+      GCP_REGION: ${{ secrets.ZENA_GCP_REGION || 'us-central1' }}
+      GCP_REPO: ${{ secrets.ZENA_GCP_REPO || 'cloud-run-images' }}
+      GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+      GCP_SERVICE_ACCOUNT: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+      GCP_RUNTIME_SERVICE_ACCOUNT: ${{ secrets.GCP_RUNTIME_SERVICE_ACCOUNT }}
+      SERVICE: zena-website
+
+    steps:
       - name: Validate configuration
         run: |
           missing=0
-          for name in ZENA_GCP_PROJECT GCP_WORKLOAD_IDENTITY_PROVIDER GCP_SERVICE_ACCOUNT; do
-            case "$name" in
-              ZENA_GCP_PROJECT) val="${{ vars.ZENA_GCP_PROJECT }}" ;;
-              GCP_WORKLOAD_IDENTITY_PROVIDER) val="${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}" ;;
-              GCP_SERVICE_ACCOUNT) val="${{ vars.GCP_SERVICE_ACCOUNT }}" ;;
-            esac
-            if [ -z "$val" ]; then
-              echo "::error::Missing repository variable: $name"
+          for name in \
+            GCP_PROJECT \
+            GCP_WORKLOAD_IDENTITY_PROVIDER \
+            GCP_SERVICE_ACCOUNT \
+            GCP_RUNTIME_SERVICE_ACCOUNT; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::Missing website environment secret for $name"
               missing=1
             fi
           done
           if [ "$missing" -ne 0 ]; then
-            echo "Run packages/website/scripts/gcp-setup-github.sh and configure the printed repository variables."
+            echo "Run packages/website/scripts/gcp-setup-github.sh and configure the website environment secrets."
             exit 1
           fi
 
-      - name: Authenticate to Google Cloud
-        uses: google-github-actions/auth@v2
+      - name: Download Docker build context
+        if: ${{ inputs.mode != 'promote' }}
+        # actions/download-artifact@v8.0.2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
-          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          name: website-docker-context
+          path: docker-context
+
+      - name: Authenticate to Google Cloud
+        # google-github-actions/auth@v3.1.0
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
 
       - name: Set up Cloud SDK
-        uses: google-github-actions/setup-gcloud@v2
+        # google-github-actions/setup-gcloud@v3.0.1
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db
 
       - name: Promote latest revision to 100% traffic
         if: ${{ inputs.mode == 'promote' }}
@@ -89,68 +173,11 @@ jobs:
             --to-latest \
             --quiet
 
-          URL="$(gcloud run services describe "$SERVICE" \
-            --project "$GCP_PROJECT" \
-            --region "$GCP_REGION" \
-            --format='value(status.url)')"
-          echo "Live at: $URL"
           {
             echo "### Website promoted"
             echo ""
-            echo "Live at: $URL"
+            echo "Routed 100% of live traffic on \`$SERVICE\` to the latest revision."
           } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Checkout repository
-        if: ${{ inputs.mode != 'promote' }}
-        uses: actions/checkout@v7
-
-      - name: Install Nix
-        if: ${{ inputs.mode != 'promote' }}
-        uses: DeterminateSystems/determinate-nix-action@v3
-
-      - name: Put the dev shell's cargo and rustc on PATH
-        if: ${{ inputs.mode != 'promote' }}
-        run: nix develop --command bash -c 'dirname "$(command -v rustc)"; dirname "$(command -v cargo)"' >> "$GITHUB_PATH"
-
-      - name: Restore Rust dependencies cache
-        if: ${{ inputs.mode != 'promote' }}
-        uses: Swatinem/rust-cache@v2
-        with:
-          prefix-key: v1-rust
-          save-if: false
-
-      - name: Restore workspace crates cache
-        if: ${{ inputs.mode != 'promote' }}
-        uses: actions/cache/restore@v6
-        with:
-          path: ${{ env.WORKSPACE_CRATES }}
-          key: rust-workspace-${{ runner.os }}-${{ hashFiles('.github/workflows/test.yml', 'scripts/ci-cargo-freshness.py', 'Cargo.lock', 'flake.lock', 'packages/workspace-hack/**', 'packages/runtime-wasmtime/**', 'packages/zena-run/**', 'packages/cli/Cargo.toml', 'packages/cli/build.rs', 'packages/cli/src/**', 'packages/zenafx-render/Cargo.toml', 'packages/zenafx-render/src/**', 'packages/zenafx-web/engine/Cargo.toml', 'packages/zenafx-web/engine/src/**', 'packages/zenafx/Cargo.toml', 'packages/zenafx/src/**', 'packages/zenafx/tests/**', 'packages/zenafx/wit/**', 'packages/stdlib/zena/host-wit/**') }}
-          restore-keys: rust-workspace-${{ runner.os }}-
-
-      - name: Restore Rust source timestamps
-        if: ${{ inputs.mode != 'promote' }}
-        run: python3 scripts/ci-cargo-freshness.py restore
-
-      - name: Setup Zebra GitHub Actions Caching
-        if: ${{ inputs.mode != 'promote' }}
-        uses: ./.github/actions/setup-zebra-cache
-
-      - name: Install npm dependencies
-        if: ${{ inputs.mode != 'promote' }}
-        run: nix develop --command npm ci
-
-      - name: Build zena CLI host binary
-        if: ${{ inputs.mode != 'promote' }}
-        run: nix develop --command cargo build --release -p zena
-
-      - name: Build website, server, and stage Docker artifacts
-        if: ${{ inputs.mode != 'promote' }}
-        env:
-          ZEBRA_PARALLEL: 4
-        run: |
-          nix develop --command ./target/release/zena build ./packages/website:build
-          nix develop --command ./target/release/zena build ./packages/website:build:server
-          nix develop --command ./target/release/zena build ./packages/website:stage:docker
 
       - name: Configure Docker for Artifact Registry
         if: ${{ inputs.mode != 'promote' }}
@@ -160,16 +187,19 @@ jobs:
         if: ${{ inputs.mode != 'promote' }}
         id: image
         run: |
+          tar -xf docker-context/website-docker-context.tar -C docker-context
+          rm -f docker-context/website-docker-context.tar
+
           IMAGE_BASE="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT}/${GCP_REPO}/${SERVICE}"
           IMAGE_SHA="${IMAGE_BASE}:${GITHUB_SHA}"
           IMAGE_LATEST="${IMAGE_BASE}:latest"
 
           docker build \
             --platform linux/amd64 \
-            --file packages/website/Dockerfile \
+            --file docker-context/Dockerfile \
             --tag "$IMAGE_SHA" \
             --tag "$IMAGE_LATEST" \
-            packages/website
+            docker-context
 
           docker push "$IMAGE_SHA"
           docker push "$IMAGE_LATEST"
@@ -178,9 +208,11 @@ jobs:
 
       - name: Deploy to Cloud Run
         if: ${{ inputs.mode != 'promote' }}
+        env:
+          IMAGE_REF: ${{ steps.image.outputs.ref }}
         run: |
           EXTRA=()
-          if [ "${{ inputs.mode }}" = "preview" ]; then
+          if [ "$DEPLOY_MODE" = "preview" ]; then
             EXTRA=(--no-traffic --tag next)
           fi
 
@@ -189,33 +221,31 @@ jobs:
             --region "$GCP_REGION" \
             --platform managed \
             --memory 512Mi \
-            --image "${{ steps.image.outputs.ref }}" \
-            --allow-unauthenticated \
+            --service-account "$GCP_RUNTIME_SERVICE_ACCOUNT" \
+            --image "$IMAGE_REF" \
             ${EXTRA[@]+"${EXTRA[@]}"} \
             --quiet
 
-          if [ "${{ inputs.mode }}" = "preview" ]; then
-            URL="$(gcloud run services describe "$SERVICE" \
+          # A previous preview deploy with --no-traffic pins live traffic to an older
+          # revision; explicitly shift traffic to latest on a normal deploy.
+          if [ "$DEPLOY_MODE" = "deploy" ]; then
+            gcloud run services update-traffic "$SERVICE" \
               --project "$GCP_PROJECT" \
               --region "$GCP_REGION" \
-              --format='value(status.traffic.filter("tag:next").extract("url").flatten())')"
-            echo "Preview URL (no live traffic): $URL"
-            {
-              echo "### Website preview deployed"
-              echo ""
-              echo "Preview URL (no live traffic): $URL"
-              echo ""
-              echo "To promote to 100% live traffic, re-run this workflow with \`mode: promote\`."
-            } >> "$GITHUB_STEP_SUMMARY"
-          else
-            URL="$(gcloud run services describe "$SERVICE" \
-              --project "$GCP_PROJECT" \
-              --region "$GCP_REGION" \
-              --format='value(status.url)')"
-            echo "Live at: $URL"
+              --to-latest \
+              --quiet
+
             {
               echo "### Website deployed"
               echo ""
-              echo "Live at: $URL"
+              echo "Deployed commit \`${GITHUB_SHA}\` to \`$SERVICE\` and routed 100% of live traffic to the latest revision."
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            {
+              echo "### Website preview deployed"
+              echo ""
+              echo "Deployed commit \`${GITHUB_SHA}\` to \`$SERVICE\` with tag \`next\` (no live traffic)."
+              echo ""
+              echo "To promote to 100% live traffic, re-run this workflow with \`mode: promote\`."
             } >> "$GITHUB_STEP_SUMMARY"
           fi
