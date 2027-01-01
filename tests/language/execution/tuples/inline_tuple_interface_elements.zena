@@ -1,0 +1,88 @@
+// @mode: run
+// @result: 38
+// An inline tuple stands for an inline tuple whose element is an
+// interface the element's class implements. The element is packed
+// into the interface in each lane conversion: an inline result
+// returned as another inline type, an inline value boxed or a boxed
+// one unboxed, an inline union, a binding and a parameter.
+
+interface Named {
+  name(): String;
+}
+
+interface Tagged extends Named {
+  tag(): i32;
+}
+
+class Bird implements Tagged {
+  name(): String {
+    return 'bird';
+  }
+  tag(): i32 {
+    return 7;
+  }
+}
+
+function pair(): inline (Bird, i32) {
+  return (new Bird(), 1);
+}
+
+function converted(): inline (Named, i32) {
+  return pair();
+}
+
+function unboxed(t: (Bird, i32)): inline (Named, i32) {
+  return t;
+}
+
+function tagged(): inline (Tagged, i32) {
+  return (new Bird(), 2);
+}
+
+function upcast(): inline (Named, i32) {
+  return tagged();
+}
+
+function found(ok: boolean): inline (true, Bird) | (false, _) {
+  if (ok) {
+    return (true, new Bird());
+  }
+  return (false, _);
+}
+
+function foundNamed(ok: boolean): inline (true, Named) | (false, _) {
+  return found(ok);
+}
+
+function take(p: inline (Named, i32)): i32 {
+  let (n, x) = p;
+  return n.name().length + x;
+}
+
+export function main(): i32 {
+  let (a, x) = converted();
+  var total = a.name().length + x; // 5
+
+  let boxed: (Named, i32) = pair();
+  total += boxed[0].name().length + boxed[1]; // +5 = 10
+
+  let (b, y) = unboxed((new Bird(), 3));
+  total += b.name().length + y; // +7 = 17
+
+  let (c, z) = upcast();
+  total += c.name().length + z; // +6 = 23
+
+  if (let (true, n) = foundNamed(true)) {
+    total += n.name().length; // +4 = 27
+  }
+  if (let (true, _) = foundNamed(false)) {
+    total += 100;
+  }
+
+  let held: inline (Named, i32) = pair();
+  let (d, w) = held;
+  total += d.name().length + w; // +5 = 32
+
+  total += take(pair()) + 1; // +6 = 38
+  return total;
+}

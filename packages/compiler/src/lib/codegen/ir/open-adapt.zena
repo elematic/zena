@@ -310,7 +310,8 @@ export function specializeRecordUnionAdapt(
   return resultParam;
 }
 
-function adaptTupleValue(
+/** Copies the tuple `value` of `source` into a tuple of `target`, converting its elements. */
+export function adaptTupleValue(
   b: IrBuilder,
   cx: LoweringContext,
   wasm: WasmModule,
@@ -319,7 +320,7 @@ function adaptTupleValue(
   source: TupleType,
   target: TupleType,
   nullable: boolean,
-) {
+): i32 {
   let sourceVt = typeToValTypeWithSub(wasm, source, func);
   let copy = (tup: i32) => copyAdaptedTuple(
     b, cx, wasm, func, cx.conformToSlot(tup, sourceVt, 'tuple adaptation source'), source, target,
@@ -361,42 +362,10 @@ function copyAdaptedTuple(
     var element = b.emit(
       IrOp.struct_get, from.fields[fromIndex].type, value, b.addRef(new IrRefField(from, name)),
     );
-    let sourceElement = source.elementTypes[elementIndex];
-    let targetElement = target.elementTypes[elementIndex];
-    let elementNullable = isNullableType(sourceElement);
-    let s = getNonNullableType(baseType(unwrapAliases(sourceElement)));
-    let t = getNonNullableType(baseType(unwrapAliases(targetElement)));
-    if (s is ClassType && t is InterfaceType) {
-      let classVt = typeToValTypeWithSub(wasm, sourceElement, func);
-      let instance = cx.conformToSlot(element, classVt, 'tuple adaptation element');
-      let sCt = eraseTypeParameters(wasm, s) as ClassType;
-      let tIt = eraseTypeParameters(wasm, t) as InterfaceType;
-      element = if (elementNullable) {
-        convertNullable(b, cx, instance, 'nullable interface adaptation',
-          (inst) => cx.packInterface(inst, sCt, tIt))
-      } else {
-        cx.packInterface(instance, sCt, tIt)
-      };
-    } else if (s is InterfaceType && t is InterfaceType &&
-        getInterfaceKey(s) != getInterfaceKey(t)) {
-      let ifaceVt = typeToValTypeWithSub(wasm, sourceElement, func);
-      let held = cx.conformToSlot(element, ifaceVt, 'tuple adaptation element');
-      let sIt = eraseTypeParameters(wasm, s) as InterfaceType;
-      let tIt = eraseTypeParameters(wasm, t) as InterfaceType;
-      element = if (elementNullable) {
-        convertNullable(b, cx, held, 'nullable interface adaptation',
-          (h) => cx.repackInterface(h, sIt, tIt))
-      } else {
-        cx.repackInterface(held, sIt, tIt)
-      };
-    } else if (s is RecordType && t is RecordType &&
-        !recordsShareLayout(wasm, s, t, func)) {
-      let recordVt = typeToValTypeWithSub(wasm, sourceElement, func);
-      let held = cx.conformToSlot(element, recordVt, 'tuple adaptation element');
-      element = applyRecordAdaptValue(b, cx, wasm, func, new RecordAdaptation(s, t, elementNullable), held);
-    } else if (s is TupleType && t is TupleType) {
-      element = adaptTupleValue(b, cx, wasm, func, element, s, t, elementNullable);
-    }
+    element = adaptElement(
+      b, cx, wasm, func, element, source.elementTypes[elementIndex],
+      target.elementTypes[elementIndex],
+    );
     elements.push(cx.conformToSlot(element, to.fields[i].type, 'tuple adaptation element'));
   }
   return b.emit(
@@ -405,6 +374,114 @@ function copyAdaptedTuple(
     b.pushArgList(elements),
     b.addRef(new IrRefType(to)),
   );
+}
+
+/**
+ * Whether a value of `source` has to be converted, and not only cast, to
+ * be held as `target`: a class packed into an interface, an interface
+ * repacked into another, a record copied to another layout, or a tuple
+ * with an element that needs one of those.
+ */
+export function elementNeedsAdapt(
+  wasm: WasmModule,
+  func: WasmFunction,
+  source: Type,
+  target: Type,
+): boolean {
+  let s = getNonNullableType(baseType(unwrapAliases(source)));
+  let t = getNonNullableType(baseType(unwrapAliases(target)));
+  if (s is ClassType && t is InterfaceType) {
+    return true;
+  }
+  if (s is InterfaceType && t is InterfaceType) {
+    return getInterfaceKey(s) != getInterfaceKey(t);
+  }
+  if (s is RecordType && t is RecordType) {
+    return !recordsShareLayout(wasm, s, t, func);
+  }
+  if (s is TupleType && t is TupleType) {
+    if (s.elementTypes.length != t.elementTypes.length) {
+      return false;
+    }
+    for (var i = 0; i < s.elementTypes.length; i += 1) {
+      if (elementNeedsAdapt(wasm, func, s.elementTypes[i], t.elementTypes[i])) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Converts `element`, a value of `sourceElement`, to a value of
+ * `targetElement` where `elementNeedsAdapt` says it has to be, and
+ * returns it unchanged otherwise.
+ */
+function adaptElement(
+  b: IrBuilder,
+  cx: LoweringContext,
+  wasm: WasmModule,
+  func: WasmFunction,
+  element: i32,
+  sourceElement: Type,
+  targetElement: Type,
+): i32 {
+  let elementNullable = isNullableType(sourceElement);
+  let s = getNonNullableType(baseType(unwrapAliases(sourceElement)));
+  let t = getNonNullableType(baseType(unwrapAliases(targetElement)));
+  if (s is ClassType && t is InterfaceType) {
+    let classVt = typeToValTypeWithSub(wasm, sourceElement, func);
+    let instance = cx.conformToSlot(element, classVt, 'tuple adaptation element');
+    let sCt = eraseTypeParameters(wasm, s) as ClassType;
+    let tIt = eraseTypeParameters(wasm, t) as InterfaceType;
+    return if (elementNullable) {
+      convertNullable(b, cx, instance, 'nullable interface adaptation',
+        (inst) => cx.packInterface(inst, sCt, tIt))
+    } else {
+      cx.packInterface(instance, sCt, tIt)
+    };
+  } else if (s is InterfaceType && t is InterfaceType &&
+      getInterfaceKey(s) != getInterfaceKey(t)) {
+    let ifaceVt = typeToValTypeWithSub(wasm, sourceElement, func);
+    let held = cx.conformToSlot(element, ifaceVt, 'tuple adaptation element');
+    let sIt = eraseTypeParameters(wasm, s) as InterfaceType;
+    let tIt = eraseTypeParameters(wasm, t) as InterfaceType;
+    return if (elementNullable) {
+      convertNullable(b, cx, held, 'nullable interface adaptation',
+        (h) => cx.repackInterface(h, sIt, tIt))
+    } else {
+      cx.repackInterface(held, sIt, tIt)
+    };
+  } else if (s is RecordType && t is RecordType &&
+      !recordsShareLayout(wasm, s, t, func)) {
+    let recordVt = typeToValTypeWithSub(wasm, sourceElement, func);
+    let held = cx.conformToSlot(element, recordVt, 'tuple adaptation element');
+    return applyRecordAdaptValue(b, cx, wasm, func, new RecordAdaptation(s, t, elementNullable), held);
+  } else if (s is TupleType && t is TupleType) {
+    return adaptTupleValue(b, cx, wasm, func, element, s, t, elementNullable);
+  }
+  return element;
+}
+
+/**
+ * Converts one lane of an inline value, a value of `source`, to a value
+ * of `target`. A lane that a union shares with members that have no
+ * value there can be null where `source` is not, and stays null.
+ */
+export function adaptInlineLane(
+  b: IrBuilder,
+  cx: LoweringContext,
+  wasm: WasmModule,
+  func: WasmFunction,
+  lane: i32,
+  source: Type,
+  target: Type,
+): i32 {
+  if (isNullableType(source) || !(cx.valueTypeOf(lane) is ValTypeRefNull)) {
+    return adaptElement(b, cx, wasm, func, lane, source, target);
+  }
+  return convertNullable(b, cx, lane, 'inline lane adaptation',
+    (value) => adaptElement(b, cx, wasm, func, value, source, target));
 }
 
 /** Specializes `OpenRefTupleAdapt`. */
