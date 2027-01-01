@@ -84,13 +84,13 @@ import {
   OpenExplodeCallKind, OpenExplodeForward, OpenExplodeParam,
   OpenExplosionSummary, OpenFuncAdaptDep, OpenFuncDep, OpenGenericEqDep,
   OpenGenericTestDep, OpenGlobalDep, OpenIfaceCallDep, OpenIfaceCtorDep,
-  OpenIfacePackDep, OpenIfaceRepackDep, OpenIntrinsicDep, OpenIterDep,
-  OpenMemberDep, OpenTemplateCheckDep, OpenTypeTestDep, OpenUnwrapUnionPairDep,
+  OpenIfacePackDep, OpenIfaceRepackDep, OpenInlineConversionDep,
+  OpenIntrinsicDep, OpenIterDep, OpenMemberDep, OpenTemplateCheckDep, OpenTypeTestDep, OpenUnwrapUnionPairDep,
 } from './open-summary.zena';
 import { OpenZirCache } from './open-cache.zena';
 
 /** Current binary `.zir` cache artifact format version. */
-export let OPEN_ZIR_FORMAT_VERSION: i32 = 8;
+export let OPEN_ZIR_FORMAT_VERSION: i32 = 9;
 
 /**
  * Computes a deterministic 64-bit FNV-1a hex cache key over
@@ -3475,6 +3475,11 @@ function writeOpenSummary(
   }
   w.i32(s.inlineEqTypes.length);
   for (let t in s.inlineEqTypes) { w.semType(t, pool); }
+  w.i32(s.inlineConversions.length);
+  for (let ic in s.inlineConversions) {
+    w.semType(ic.fromType, pool);
+    w.semType(ic.toType, pool);
+  }
   w.i32(s.genericTests.length);
   for (let gt in s.genericTests) {
     w.semType(gt.sourceType, pool);
@@ -3815,6 +3820,11 @@ function readOpenSummary(
   let ieqCount = r.i32();
   if (ieqCount < 0) { r.ok = false; return null; }
   for (var i = 0; i < ieqCount; i += 1) { s.inlineEqTypes.push(r.semType(pool)); }
+  let inlineConversionCount = r.i32();
+  if (inlineConversionCount < 0) { r.ok = false; return null; }
+  for (var i = 0; i < inlineConversionCount; i += 1) {
+    s.inlineConversions.push(new OpenInlineConversionDep(r.semType(pool), r.semType(pool)));
+  }
   let gtCount = r.i32();
   if (gtCount < 0) { r.ok = false; return null; }
   for (var i = 0; i < gtCount; i += 1) {

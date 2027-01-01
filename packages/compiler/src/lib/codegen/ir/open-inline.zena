@@ -12,7 +12,7 @@ import {
   sameNumericLiteralRaw,
 } from '../../types.zena';
 import {
-  parseFloatLiteral, presentWordCount, presentWordName,
+  getTypeUniqueKey, parseFloatLiteral, presentWordCount, presentWordName,
 } from '../codegen-utils.zena';
 import {
   InlineLayout, boxedFieldType, boxedRecordWithFields, inlineLayoutOf,
@@ -34,6 +34,7 @@ import { emitReleaseOwned } from './control-flow.zena';
 import { lowerInlineEq, lowerValueEq } from './equality.zena';
 import { IrOp, IrRefField, IrRefType } from './ir.zena';
 import { LoweringContext, ZirUnsupported, noValues, oneValue } from './lowering-context.zena';
+import { adaptInlineLane, elementNeedsAdapt } from './open-adapt.zena';
 import {
   OpenBody, OpenInlineSlots, OpenRefInlineBox, OpenRefInlineConvert,
   OpenRefInlineEq, OpenRefInlineGet, OpenRefInlineIs, OpenRefInlinePresent,
@@ -1310,7 +1311,9 @@ export function specializeInlineConvert(
   if (fromLayout == null || toLayout == null) {
     throw new ZirUnsupported('open-specialize: inline convert layout missing');
   }
-  return convertInlineLayoutLanes(wasm, func, b, cx, fromLayout, toLayout, srcLanes);
+  let plan = laneAdaptations(wasm, func, fromLayout, toLayout);
+  let lanes = if (plan != null) adaptLanes(wasm, func, b, cx, plan, srcLanes) else srcLanes;
+  return convertInlineLayoutLanes(wasm, func, b, cx, fromLayout, toLayout, lanes);
 }
 
 function convertInlineLayoutLanes(
@@ -1510,6 +1513,134 @@ function targetSubTypeAt(
   return new UnionType(members);
 }
 
+/** The element type a slot's values have, and the one they are converted to. */
+final class LaneAdaptation {
+  source: Type;
+  target: Type;
+  new(this.source, this.target);
+}
+
+function sameLaneAdaptation(a: LaneAdaptation | null, b: LaneAdaptation | null) {
+  if (a == null || b == null) {
+    return a == null && b == null;
+  }
+  return getTypeUniqueKey(a.source) == getTypeUniqueKey(b.source) &&
+    getTypeUniqueKey(a.target) == getTypeUniqueKey(b.target);
+}
+
+/**
+ * For each slot of `from`, the conversion its value needs to be held in
+ * `to`, where a cast is not enough: `inline (Bird, i32)` held as
+ * `inline (Named, i32)` packs the `Bird` into a `Named`. Null when no
+ * slot needs one. A slot that union members share has one value, so
+ * the members have to agree on what it converts to.
+ */
+function laneAdaptations(
+  wasm: WasmModule,
+  func: WasmFunction,
+  from: InlineLayout,
+  to: InlineLayout,
+): GrowableArray<LaneAdaptation | null> | null {
+  let plan = new Array<LaneAdaptation | null>(from.slots.length);
+  let seen = new Array<boolean>(from.slots.length);
+  for (var s = 0; s < from.slots.length; s += 1) {
+    plan.push(null);
+    seen.push(false);
+  }
+  var any = false;
+  for (var m = 0; m < from.members.length; m += 1) {
+    let candidates = matchingMembersForOriginal(from, to, m);
+    let paths = from.memberPaths[m];
+    for (var i = 0; i < paths.length; i += 1) {
+      let s = from.memberSlots[m][i];
+      let source = from.members[m].elementTypes[i];
+      if (s < 0 || source is HoleType) {
+        continue;
+      }
+      let dstPath = translatePathBetweenLayouts(from, to, paths[i]);
+      if (dstPath == '') {
+        continue;
+      }
+      var adaptation: LaneAdaptation | null = null;
+      for (var t = 0; t < to.members.length; t += 1) {
+        if (!candidates[t]) {
+          continue;
+        }
+        let j = pathIndex(to.memberPaths[t], dstPath);
+        if (j < 0) {
+          continue;
+        }
+        let target = to.members[t].elementTypes[j];
+        if (target is HoleType || !elementNeedsAdapt(wasm, func, source, target)) {
+          continue;
+        }
+        let candidate = new LaneAdaptation(source, target);
+        if (adaptation == null) {
+          adaptation = candidate;
+        } else if (!sameLaneAdaptation(adaptation, candidate)) {
+          throw new ZirUnsupported(
+            'open-specialize: an inline element converts to one of two types');
+        }
+      }
+      if (!seen[s]) {
+        seen[s] = true;
+        plan[s] = adaptation;
+      } else if (!sameLaneAdaptation(plan[s], adaptation)) {
+        throw new ZirUnsupported(
+          'open-specialize: union members that share an inline slot convert it differently');
+      }
+      if (adaptation != null) {
+        any = true;
+      }
+    }
+  }
+  return if (any) plan else null;
+}
+
+/** `srcLanes` with each lane that `plan` names converted. */
+function adaptLanes(
+  wasm: WasmModule,
+  func: WasmFunction,
+  b: IrBuilder,
+  cx: LoweringContext,
+  plan: GrowableArray<LaneAdaptation | null>,
+  srcLanes: GrowableArray<i32>,
+): GrowableArray<i32> {
+  let out = new Array<i32>(srcLanes.length);
+  for (var s = 0; s < srcLanes.length; s += 1) {
+    let adaptation = plan[s];
+    out.push(if (adaptation != null) {
+      adaptInlineLane(b, cx, wasm, func, srcLanes[s], adaptation.source, adaptation.target)
+    } else {
+      srcLanes[s]
+    });
+  }
+  return out;
+}
+
+/**
+ * The inline form of a boxed tuple, or of a union of them: the same
+ * elements, held in lanes. Null for any other type.
+ */
+function inlineFormOf(t: Type): Type | null {
+  let u = unwrapAliases(t);
+  if (u is TupleType) {
+    return new InlineTupleType(u.elementTypes);
+  }
+  if (u is UnionType) {
+    let members = new Array<Type>(u.types.length);
+    for (let m in u.types) {
+      let mu = unwrapAliases(m);
+      if (!(mu is TupleType)) {
+        return null;
+      }
+      members.push(new InlineTupleType(mu.elementTypes));
+    }
+    return new UnionType(members);
+  }
+  return null;
+}
+
 /** Specializes `OpenRefInlineBox`: boxes an inline slot bundle into a single Wasm value. */
 export function specializeInlineBox(
   openBody: OpenBody,
@@ -1528,6 +1659,22 @@ export function specializeInlineBox(
   let fromSub = unwrapAliases(substituteTypeParamsInFunctionContext(wasm, func, ref.fromType));
   let toSub = unwrapAliases(substituteTypeParamsInFunctionContext(wasm, func, ref.toType));
   let wantVt = vt ?? typeToValTypeWithSub(wasm, toSub, func);
+  // An element that the boxed form holds as an interface is packed while
+  // the value is still in lanes: convert to the inline form of `toSub`,
+  // then box that.
+  let inlineTarget = inlineFormOf(toSub);
+  if (inlineTarget != null) {
+    let fromLayout = inlineLayoutOf(wasm, fromSub);
+    let toLayout = inlineLayoutOf(wasm, inlineTarget);
+    if (fromLayout != null && toLayout != null) {
+      let plan = laneAdaptations(wasm, func, fromLayout, toLayout);
+      if (plan != null) {
+        let lanes = convertInlineLayoutLanes(
+          wasm, func, b, cx, fromLayout, toLayout, adaptLanes(wasm, func, b, cx, plan, srcLanes));
+        return boxInlineLanes(wasm, func, b, cx, inlineTarget, toSub, lanes, wantVt);
+      }
+    }
+  }
   return boxInlineLanes(wasm, func, b, cx, fromSub, toSub, srcLanes, wantVt);
 }
 
@@ -1716,6 +1863,21 @@ export function specializeInlineUnbox(
   let srcVal = valMap[openBody.extra[av + 1]];
   let fromSub = unwrapAliases(substituteTypeParamsInFunctionContext(wasm, func, ref.fromType));
   let toSub = unwrapAliases(substituteTypeParamsInFunctionContext(wasm, func, ref.toType));
+  // An element that `toSub` holds as an interface is packed once the value
+  // is in lanes: unbox to the inline form of `fromSub`, then convert that.
+  let inlineSource = inlineFormOf(fromSub);
+  if (inlineSource != null) {
+    let fromLayout = inlineLayoutOf(wasm, inlineSource);
+    let toLayout = inlineLayoutOf(wasm, toSub);
+    if (fromLayout != null && toLayout != null) {
+      let plan = laneAdaptations(wasm, func, fromLayout, toLayout);
+      if (plan != null) {
+        let lanes = unboxSingleValueToInline(wasm, func, b, cx, srcVal, fromSub, inlineSource);
+        return convertInlineLayoutLanes(
+          wasm, func, b, cx, fromLayout, toLayout, adaptLanes(wasm, func, b, cx, plan, lanes));
+      }
+    }
+  }
   return unboxSingleValueToInline(wasm, func, b, cx, srcVal, fromSub, toSub);
 }
 
