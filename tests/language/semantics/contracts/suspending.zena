@@ -40,12 +40,16 @@ async function wrongType(id: i32): Future<String> ensures (result > 0) { // @err
   return `${id}`;
 }
 
-// An async function may hand back a future for its caller to wait on,
-// but then `result` is not known at the return.
+// An async function may forward a future with `tail return`, but not
+// when it has `ensures` clauses (`result` is not known at the return).
 async function forwards(id: i32): Future<i32> {
-  return load(id);
+  tail return load(id);
 }
 
 async function forwardsWithEnsures(id: i32): Future<i32> ensures (result > 0) {
-  return load(id); // @error: An async function with 'ensures' clauses cannot return a future for its caller to wait on: 'result' is not known yet. 'await' it.
+  tail return load(id); // @error: 'tail return' is not allowed in a function with 'ensures' clauses
+}
+
+async function bareReturnWithEnsures(id: i32): Future<i32> ensures (result > 0) {
+  return load(id); // @error: Type mismatch: cannot return 'Future<i32>' from function expecting 'i32'. 'await' the future to wait for it.
 }

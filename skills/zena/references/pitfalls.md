@@ -110,7 +110,7 @@ compiler!` and a `zir unsupported: …` message instead of a diagnostic.
 | You wrote                                               | Message                                                                         | Write                                             |
 | :------------------------------------------------------ | :------------------------------------------------------------------------------ | :------------------------------------------------ |
 | `for (let _ in 0..3)`                                   | `for-in pattern`                                                                | Name the variable                                 |
-| `async function g(): Future<i32> { return f(); }`       | `return requires conversion`                                                    | `return await f();`                               |
+| `async function g(): Future<i32> { return f(); }`       | `Type mismatch: cannot return 'Future<i32>' from function expecting 'i32'`      | `return await f();` or `tail return f();`         |
 | A static method passed as a value: `xs.map(V.make)`     | `static member not found`                                                       | `xs.map((x) => V.make(x))`                        |
 | `var(#count) count = 0;` and then arithmetic on `count` | `return requires conversion`, or `cannot apply operator '+' to <error> and i32` | Annotate the field: `var(#count) count: i32 = 0;` |
 

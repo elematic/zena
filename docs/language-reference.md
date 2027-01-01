@@ -1714,8 +1714,16 @@ A method has its return type written out. Without one it returns `void`, or
 what the method it overrides returns.
 
 A `return` in a function or method that returns `void` takes no value, except
-one of type `void`, such as a call of a function that returns `void`. In an
-`async` function of type `Future<void>`, a future is a value too: `await` it.
+one of type `void`, such as a call of a function that returns `void`.
+
+In an `async` function returning `Future<T>`, `return e` (and an expression
+body `async (): Future<T> => e`) checks `e` strictly against `T` — it does not
+implicitly `await` or forward a `Future<T>`. This keeps suspension and
+cancellation points visible, prevents `using` resources from being disposed or
+`try`/`catch` handlers from being bypassed before a forwarded future settles,
+and preserves `Future<Future<T>>` as a distinct type. To wait for another
+future in the current frame, write `return await f()`; to forward it in tail
+position without an extra microtask hop, write `tail return f()`.
 
 ```zena
 function log(line: String): void {
@@ -1723,7 +1731,11 @@ function log(line: String): void {
 }
 
 async function saveAll(): Future<void> {
-  return save(); // Error: cannot return 'Future<void>', write 'await save()'
+  return save(); // Error: cannot return 'Future<void>', write 'await save()' or 'tail return save()'
+}
+
+async function loadUser(id: i32): Future<User> {
+  return fetchUser(id); // Error: cannot return 'Future<User>', write 'return await fetchUser(id)' or 'tail return fetchUser(id)'
 }
 ```
 
@@ -1770,8 +1782,11 @@ Rules:
 - The enclosing function declares its return type, and the call returns
   that same type. A conversion would have to run after the callee
   returned, in the frame the tail call discarded.
-- Not in an `async` function or a generator: `return` there completes a
-  future or ends the iteration rather than returning from a frame.
+- Not in a generator: `return` there ends the iteration rather than
+  returning from a frame. In an `async` function returning `Future<T>`,
+  `tail return f()` is allowed and adopts `f` (whose type must be
+  `Future<T>`), settling the caller's future directly from `f` without
+  an extra microtask hop.
 - Not in a constructor, which returns the new instance.
 - Not inside a `try` and not while a `using` binding is live; both owe
   work — a handler, a finalizer, a release — on the way out.
