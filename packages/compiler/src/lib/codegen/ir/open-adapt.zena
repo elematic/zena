@@ -10,7 +10,8 @@ import {
 } from '../../types.zena';
 import { RecordAdaptation } from '../../semantic-model.zena';
 import {
-  getClassKey, getClassMethodKey, getInterfaceKey, presentWordCount, unwrapAliases,
+  getClassKey, getClassMethodKey, getFunctionAdaptationKey, getInterfaceKey,
+  presentWordCount, unwrapAliases,
 } from '../codegen-utils.zena';
 import {
   eraseTypeParameters, getClosureStruct, getNonNullableType, recordWasmFields,
@@ -399,6 +400,9 @@ export function elementNeedsAdapt(
   if (s is RecordType && t is RecordType) {
     return !recordsShareLayout(wasm, s, t, func);
   }
+  if (s is FunctionType && t is FunctionType) {
+    return getClosureStruct(wasm, s) !== getClosureStruct(wasm, t);
+  }
   if (s is TupleType && t is TupleType) {
     if (s.elementTypes.length != t.elementTypes.length) {
       return false;
@@ -459,8 +463,53 @@ function adaptElement(
     return applyRecordAdaptValue(b, cx, wasm, func, new RecordAdaptation(s, t, elementNullable), held);
   } else if (s is TupleType && t is TupleType) {
     return adaptTupleValue(b, cx, wasm, func, element, s, t, elementNullable);
+  } else if (s is FunctionType && t is FunctionType) {
+    let sourceStruct = getClosureStruct(wasm, s);
+    let targetStruct = getClosureStruct(wasm, t);
+    if (sourceStruct === targetStruct) {
+      return element;
+    }
+    let wrapper = if (let (true, w) = wasm.functionAdaptations.get(getFunctionAdaptationKey(s, t))) {
+      w
+    } else {
+      throw new ZirUnsupported('open-adapt: function adaptation wrapper of a tuple element unregistered')
+    };
+    let wrap = (value: i32) => wrapFunctionValue(b, cx, wrapper, value, sourceStruct, targetStruct);
+    return if (elementNullable) {
+      convertNullable(b, cx, element, 'nullable function adaptation', wrap)
+    } else {
+      wrap(element)
+    };
   }
   return element;
+}
+
+/**
+ * A function value of the target type that calls `wrapper` with the
+ * function value `value`, held as `sourceStruct`, as its context.
+ */
+function wrapFunctionValue(
+  b: IrBuilder,
+  cx: LoweringContext,
+  wrapper: WasmFunction,
+  value: i32,
+  sourceStruct: WasmStruct,
+  targetStruct: WasmStruct,
+) {
+  let sourceVt = new ValTypeRef(sourceStruct) as ValType;
+  var pair = value;
+  if (!isValSubtype(cx.valueTypeOf(pair), sourceVt)) {
+    pair = b.emit(IrOp.ref_cast, sourceVt, pair, b.internType(sourceVt));
+  }
+  let funcVal = b.emit(
+    IrOp.ref_func, targetStruct.fields[0].type, -1, b.addRef(new IrRefFunc(wrapper)),
+  );
+  return b.emit(
+    IrOp.struct_new,
+    new ValTypeRef(targetStruct) as ValType,
+    b.pushArgList(growable<i32>([funcVal, pair])),
+    b.addRef(new IrRefType(targetStruct)),
+  );
 }
 
 /**
@@ -637,20 +686,7 @@ export function specializeFuncAdapt(
       getClosureStruct(wasm, substituteTypeParamsInFunctionContext(wasm, func, fa.source) as FunctionType);
   let expectedStruct = wrapper.functionAdaptationResolvedTargetStruct ??
       getClosureStruct(wasm, substituteTypeParamsInFunctionContext(wasm, func, fa.target) as FunctionType);
-  let actualVt = new ValTypeRef(actualStruct) as ValType;
-  var pair = value;
-  if (!isValSubtype(cx.valueTypeOf(pair), actualVt)) {
-    pair = b.emit(IrOp.ref_cast, actualVt, pair, b.internType(actualVt));
-  }
-  let funcVal = b.emit(
-    IrOp.ref_func, expectedStruct.fields[0].type, -1, b.addRef(new IrRefFunc(wrapper)),
-  );
-  return b.emit(
-    IrOp.struct_new,
-    new ValTypeRef(expectedStruct) as ValType,
-    b.pushArgList(growable<i32>([funcVal, pair])),
-    b.addRef(new IrRefType(expectedStruct)),
-  );
+  return wrapFunctionValue(b, cx, wrapper, value, actualStruct, expectedStruct);
 }
 
 /** Specializes `OpenRefBoxAdapt`. */

@@ -6015,6 +6015,52 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
 
   }
 
+  /**
+   * Registers the function-adaptation wrapper that holds a function value
+   * of `src` as one of `tgt` where no expression is converted: an element
+   * of a tuple used as a tuple of another type. Lowering finds it by the
+   * pair (`functionAdaptations`). Two function types with one closure
+   * struct need none.
+   */
+  demandElementFunctionAdaptation(src: FunctionType, tgt: FunctionType,
+      model: SemanticModel): void {
+    this.typeLowerer.discoverType(src, model);
+    this.typeLowerer.discoverType(tgt, model);
+    let sourceStruct = getClosureStruct(this.wasm, src);
+    let targetStruct = getClosureStruct(this.wasm, tgt);
+    this.reachablyNamedClosures.add(sourceStruct);
+    this.reachablyNamedClosures.add(targetStruct);
+    if (sourceStruct === targetStruct) {
+      return;
+    }
+    let adaptKey = getFunctionAdaptationKey(src, tgt);
+    if (let (true, existing) = this.wasm.functionAdaptations.get(adaptKey)) {
+      this.markFunctionReached(existing);
+      return;
+    }
+    let pValTypes = growable<ValType>([new ValTypeStructRef()]); // ctx
+    for (let p in tgt.parameters) {
+      mapParamTypeToWasmParams(this.wasm, p, pValTypes);
+    }
+    let rValTypes = new Array<ValType>();
+    mapReturnTypeToWasmResults(this.wasm, tgt.returnType, rValTypes);
+    let wrapperFunc = new WasmFunction(this.wasm.getSignature(pValTypes, rValTypes), null, model);
+    wrapperFunc.name = `function_adapt_element${i32ToString(this.wasm.functionAdaptations.size)}`;
+    wrapperFunc.isFunctionAdaptation = true;
+    wrapperFunc.isReferenceTaken = true;
+    wrapperFunc.functionAdaptationSource = src;
+    wrapperFunc.functionAdaptationTarget = tgt;
+    wrapperFunc.functionAdaptationResolvedSourceStruct = sourceStruct;
+    wrapperFunc.functionAdaptationResolvedTargetStruct = targetStruct;
+    let packs = this.#functionAdaptationPacks(src, tgt);
+    if (packs.length > 0) {
+      this.wasm.functionAdaptationPacks[wrapperFunc] = packs;
+    }
+    this.wasm.addFunction(wrapperFunc);
+    this.markFunctionReached(wrapperFunc);
+    this.wasm.functionAdaptations[adaptKey] = wrapperFunc;
+  }
+
   getModelPath(model: SemanticModel): String {
     return model.sourcePath;
   }
