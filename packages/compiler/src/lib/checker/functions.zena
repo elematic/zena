@@ -501,23 +501,18 @@ export function checkFunctionExpression(
       // Expression body: validate return type if annotated
       if (returnTypeAnn != null) {
         if (!isAssignableTo(ctx, bodyType, retType)) {
-          // Async return-adoption: the body may produce the declared
-          // Future<T> itself (forwarded, not double-wrapped), when T
-          // is distinguishable from Future<T> (async.md §2).
-          var adopted = false;
-          if (declaredFutureType != null &&
+          let hint = if (declaredFutureType != null &&
               extractFutureValueType(ctx, retType) == null &&
               isAssignableTo(ctx, bodyType, declaredFutureType)) {
-            adopted = true;
-          }
-          if (!adopted) {
-            ctx.error(
-              "Type mismatch: expression body returns '" + typeToString(bodyType) +
-              "' but function expects '" + typeToString(retType) + "'.",
-              DiagnosticCode.TypeMismatch,
-              loc
-            );
-          }
+            " 'await' the future to wait for it."
+          } else {
+            ''
+          };
+          ctx.error(
+            `Type mismatch: expression body returns '${typeToString(bodyType)}' but function expects '${typeToString(retType)}'.${hint}`,
+            DiagnosticCode.TypeMismatch,
+            loc
+          );
         } else {
           // The body's value is the return: it adapts to the declared
           // type the way a `return` statement's argument does — an

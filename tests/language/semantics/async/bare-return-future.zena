@@ -1,0 +1,42 @@
+// @mode: check
+// A bare `return f()` (or expression body `=> f()`) in an async function
+// returning `Future<T>` checks against `T` strictly and does not implicitly
+// await or adopt `Future<T>`. Use `return await f()` to wait in this frame
+// or `tail return f()` to forward in tail position.
+
+async function fetch(id: i32): Future<i32> {
+  return id;
+}
+
+async function work(): Future<void> {}
+
+async function badBlock(id: i32): Future<i32> {
+  return fetch(id); // @error: Type mismatch: cannot return 'Future<i32>' from function expecting 'i32'. 'await' the future to wait for it, or use 'tail return' to forward it.
+}
+
+async function badVoid(): Future<void> {
+  return work(); // @error: Type mismatch: cannot return 'Future<void>' from function expecting 'void'. 'await' the future to wait for it, or use 'tail return' to forward it.
+}
+
+let badExpr = async (id: i32): Future<i32> => fetch(id); // @error: Type mismatch: expression body returns 'Future<i32>' but function expects 'i32'. 'await' the future to wait for it.
+
+// Explicit `return await` and `tail return` are accepted.
+async function goodAwait(id: i32): Future<i32> {
+  return await fetch(id);
+}
+
+async function goodTail(id: i32): Future<i32> {
+  tail return fetch(id);
+}
+
+async function goodVoidTail(): Future<void> {
+  tail return work();
+}
+
+let goodExpr = async (id: i32): Future<i32> => await fetch(id);
+
+// `Future<Future<T>>` is a distinct type: returning `Future<i32>` as the
+// value of `Future<Future<i32>>` is allowed without `await`.
+async function nested(id: i32): Future<Future<i32>> {
+  return fetch(id);
+}

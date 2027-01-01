@@ -13,8 +13,6 @@ iteration ([async-iteration.md](async-iteration.md)) and streams
 
 Not built:
 
-- A bare `return f()` that forwards a future (§2): #250. `tail return`
-  is the explicit form, and it is implemented (the last section).
 - Zero-width locals, so `let v = await f` works at `Future<void>`: #238.
 - A report of a failed future that nothing observes (open question 3):
   #1864.
@@ -175,50 +173,48 @@ Two API stances, decided here:
   `T` is itself a future; separate methods work for every
   instantiation), chaining is one level (the type says which level),
   and `Future<Future<T>>` stays a real type with `await` as its
-  unwrap. The same adoption applies in async bodies:
-  `return e` accepts `T | Future<T>` under the same
-  distinguishability rule as `await`'s union — `return fetchUser(id);`
-  without an `await` forwards the future's result (and skips a
-  suspension state doing it). Designed, not yet implemented (#250): today
-  that return bails in lowering ("return requires conversion"), so
-  every future-forwarding return currently spells the `await`. Plain
-  values never need one — `return 7` is the async wrapping itself.
+  unwrap.
 
-  That distinguishable case is the whole extent of return-position
-  adoption; an async `return` deliberately does NOT do a general
-  "one implicit await" the way JS's `resolve()` does. Three reasons,
-  each about something JS does not have:
-  - `Future<Future<T>>` is representable, so general adoption must be
-    type-directed — `return f` would adopt when the declared value
-    type is `X` and pass through when it is `Future<X>` — and in a
-    generic body the direction VARIES PER INSTANTIATION: `return x`
-    at `x: R` against a declared `Awaited<R>` adopts at
-    `R = Future<U>` and not at `R = i32`, so the template cannot say
-    which it means. The explicit `await` is that per-specialization
-    answer, written down (`then`'s body is the worked example: its
-    `await onValue(v)` IS the flattening `Awaited<R>` promises).
-  - Suspension points are where cancellation is delivered, and they
-    are kept visible everywhere else (`for await` is explicit for
-    exactly this). An implicit await at return is a hidden
-    checkpoint — and implementing it as future FORWARDING instead
-    (settle the frame's future from `f`'s, without resuming the
-    frame) changes structured-concurrency semantics: the frame's
-    finalizers have already run at `return`, so there is no frame
-    left to deliver a later cancellation to, and the chained future's
-    place in the scope tree becomes a real question rather than a
-    syntax preference.
-  - The division of labor is signature/body: `Awaited<R>` in a
-    signature declares THAT one level flattens; the body's `await`
-    says WHERE. Removing the keyword saves one word and erases the
-    location of the suspension.
+  In an `async` body returning `Future<T>`, a bare `return e` (and an
+  expression body `async (): Future<T> => e`) checks `e` strictly against
+  `T` and **never** implicitly awaits or forwards a `Future<T>`. Plain
+  values need no `await` — `return 7` is the async wrapping itself —
+  while returning another future must say which semantics is meant:
+  `return await f()` suspends and resumes in this frame, and
+  `tail return f()` (§8) explicitly adopts `f` in tail position.
+
+  An async `return` deliberately does NOT do implicit adoption or an
+  implicit `await` the way JS's `resolve()` does, for four reasons:
+  - **Enclosing `using` / `try` / `finally` / `ensures` safety:**
+    Implicit forwarding exits the frame immediately before `f` settles,
+    which would dispose `using` resources while `f` is still running,
+    let `f`'s errors bypass enclosing `catch` blocks, and leave `ensures`
+    clauses without `result`. `tail return` enforces tail position so
+    none of those can be active.
+  - **Visible suspension and cancellation checkpoints:** Suspension points
+    are where cancellation is delivered, and they are kept visible
+    everywhere else (`await`, `for await`, `tail return`). An implicit
+    `await` at `return` would hide a cancellation checkpoint.
+  - **`Future<Future<T>>` and generic clarity:** `Future<Future<T>>` is
+    representable, so implicit adoption would have to be type-directed —
+    `return f` would adopt when the declared value type is `X` and pass
+    through when it is `Future<X>` — and in a generic body the direction
+    would vary per instantiation (`return x` at `x: R` against
+    `Awaited<R>` adopts at `R = Future<U>` and not at `R = i32`). The
+    explicit `await` is that per-specialization answer, written down
+    (`then`'s body is the worked example: its `await onValue(v)` IS the
+    flattening `Awaited<R>` promises).
+  - **Signature/body division of labor:** `Awaited<R>` in a signature
+    declares THAT one level flattens; the body's `await` says WHERE.
+    Removing the keyword saves one word and erases the location of the
+    suspension.
 
   Dropping the `await` is an error at the definition: the checker
-  rejects `R` where `Awaited<R>` is expected
-  (`tests/language/semantics/async/missing-await-flatten.zena`). Still
-  open is the optimization that captures
-  adoption's performance without its implicitness: lowering
-  `return await f` to forwarding where the semantics above are
-  provably undisturbed.
+  rejects `Future<T>` where `T` is expected (including `Future<void>`
+  where `void` is expected, and `R` where `Awaited<R>` is expected in
+  `tests/language/semantics/async/missing-await-flatten.zena`). To avoid
+  the extra microtask hop when in tail position, write `tail return f()`
+  (§8).
 
 - **Combinators need no primitives.** `then`/`map`/`flatMap`/`all`/
   `race` are ordinary library code over `subscribe` — which is why
