@@ -5,10 +5,11 @@
 #   scripts/gcp-deploy.sh            deploy and send traffic to the new revision
 #   scripts/gcp-deploy.sh preview    deploy with no traffic, reachable at a tag
 #
-# Run it through `npm run deploy -w @zena-lang/website` or `deploy:preview`.
+# Run it through `./target/release/zena run ./packages/website:deploy` or
+# `./target/release/zena run ./packages/website:deploy:preview`.
 #
 # Every prompt is answered by a flag, and --quiet turns off the rest. This runs
-# under wireit, which pipes the child's stdio: an interactive prompt still
+# under Zebra, which pipes the child's stdio: an interactive prompt still
 # prints, but keystrokes never reach gcloud, so the terminal echoes your answer
 # and the command hangs forever waiting for input it cannot receive.
 
@@ -52,6 +53,16 @@ gcloud run deploy "$SERVICE" \
   "$AUTH_FLAG" \
   ${EXTRA[@]+"${EXTRA[@]}"} \
   --quiet
+
+# A previous preview deploy with --no-traffic pins live traffic to an older
+# revision; explicitly shift traffic to latest on a normal deploy.
+if [ "$MODE" != "preview" ]; then
+  gcloud run services update-traffic "$SERVICE" \
+    --project "$PROJECT" \
+    --region "$REGION" \
+    --to-latest \
+    --quiet
+fi
 
 echo
 if [ "$MODE" = "preview" ]; then

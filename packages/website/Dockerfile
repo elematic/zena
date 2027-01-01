@@ -3,9 +3,9 @@
 # Packages the pre-built site (_site/), the compiled Zena HTTP server component
 # (server.wasm), and the zena-run host binary into a minimal runtime image.
 #
-#   Build locally:          npm run docker:build -w @zena-lang/website
-#   Run locally:            npm run docker:run -w @zena-lang/website
-#   Deploy to Cloud Run:    npm run deploy -w @zena-lang/website
+#   Build locally:          ./target/release/zena run ./packages/website:docker:build
+#   Run locally:            ./target/release/zena run ./packages/website:docker:run
+#   Deploy to Cloud Run:    ./target/release/zena run ./packages/website:deploy
 
 FROM debian:trixie-slim
 

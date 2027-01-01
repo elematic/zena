@@ -5,9 +5,10 @@ The Zena documentation site: [Eleventy](https://www.11ty.dev/) for the build,
 [VitePress](https://vitepress.dev/) default theme for the design.
 
 ```bash
-npm run serve -w @zena-lang/website        # serve _site/ with zena:http
-npm run build -w @zena-lang/website        # production build into _site/
-npm run start -w @zena-lang/website        # serve _site/ with the Node fallback server
+./target/release/zena run ./packages/website:serve   # serve _site/ with zena:http
+./target/release/zena build ./packages/website:build # production build into _site/
+./target/release/zena run ./packages/website:start   # serve _site/ with the Node fallback server
+./target/release/zena run ./packages/website:test    # run website unit tests
 ```
 
 ## Running with Docker Locally
@@ -18,11 +19,11 @@ binary inside `debian:trixie-slim` (`linux/amd64`).
 ### On Linux (`x86_64`)
 
 ```bash
-# 1. Build the Docker image (Wireit runs `build`, `build:server`, and `stage:docker` first)
-npm run docker:build -w @zena-lang/website
+# 1. Build the Docker image (Zebra runs `build`, `build:server`, and `stage:docker` first)
+./target/release/zena run ./packages/website:docker:build
 
 # 2. Run the container locally at http://localhost:8080
-npm run docker:run -w @zena-lang/website
+./target/release/zena run ./packages/website:docker:run
 ```
 
 ### On macOS
@@ -34,14 +35,14 @@ automatically cross-compiles `zena-run` for `x86_64-unknown-linux-gnu` using
 In the Nix dev shell (`direnv allow` or `nix develop`), `flake.nix` provides
 `cargo-zigbuild`, `zig`, and a `rustc` sysroot containing the
 `x86_64-unknown-linux-gnu` standard library out of the box — no `rustup` or
-`brew` packages need to be installed manually. The same npm scripts work
+`brew` packages need to be installed manually. The same Zebra commands work
 directly (using Docker Desktop's `linux/amd64` emulation on Apple Silicon, or
 you can point `ZENA_LINUX_RUNNER=/path/to/zena-run` at any prebuilt Linux
 `x86_64` binary):
 
 ```bash
-npm run docker:build -w @zena-lang/website
-npm run docker:run -w @zena-lang/website
+./target/release/zena run ./packages/website:docker:build
+./target/release/zena run ./packages/website:docker:run
 ```
 
 ### Direct Docker Commands
@@ -49,9 +50,9 @@ npm run docker:run -w @zena-lang/website
 If you prefer invoking `docker` directly after staging the build artifacts:
 
 ```bash
-npm run build -w @zena-lang/website
-npm run build:server -w @zena-lang/website
-npm run stage:docker -w @zena-lang/website
+./target/release/zena build ./packages/website:build
+./target/release/zena build ./packages/website:build:server
+./target/release/zena build ./packages/website:stage:docker
 docker build --platform linux/amd64 -t zena-website packages/website
 docker run --platform linux/amd64 --rm --init -p 8080:8080 zena-website
 ```
@@ -61,11 +62,83 @@ Press `Ctrl-C` to stop (or run `docker stop zena-website`).
 ## Deploying
 
 The site runs on Google Cloud Run, built from [`Dockerfile`](Dockerfile) in this
-package. Every command is a wireit script here, so there is nothing to remember
-beyond `npm run <script> -w @zena-lang/website`.
+package. You can deploy from **GitHub Actions** (recommended) or locally via
+Zebra.
+
+### Deploying from GitHub Actions
+
+[`.github/workflows/deploy-website.yml`](../../.github/workflows/deploy-website.yml)
+splits deployment into two jobs:
+
+- **`build`** runs with `contents: read` only, builds `_site/`, `server.wasm`,
+  and `zena-run` via Zebra, and uploads the staged Docker context as an
+  artifact.
+- **`deploy`** runs in the protected `website` GitHub environment with
+  `id-token: write`, authenticates via keyless GCP Workload Identity Federation,
+  builds and pushes the container image directly to Artifact Registry, and
+  deploys to Cloud Run.
+
+#### One-time setup
+
+1. Create a **`website`** environment in GitHub repository settings with a
+   required reviewer and a `main`-only deployment branch policy (matching the
+   `release` environment).
+2. Run the idempotent setup script once with your Google Cloud project ID (the
+   `zena-website` Cloud Run service must already exist):
+
+```bash
+export ZENA_GCP_PROJECT=<project-id>
+./packages/website/scripts/gcp-setup-github.sh
+```
+
+The script creates:
+
+- A zero-role `zena-website-runtime` service account for running the Cloud Run
+  container.
+- A `github-website-deployer` service account with `roles/artifactregistry.writer`
+  on the image repository, `roles/run.developer` on the `zena-website` service
+  only, and `roles/iam.serviceAccountUser` on `zena-website-runtime` only.
+- A Workload Identity Pool and OIDC provider conditioned on the repository's
+  numeric `repository_id`, binding `roles/iam.workloadIdentityUser` strictly to
+  the `repo:elematic/zena:environment:website` subject.
+
+It then prints the `gh secret set --env website` commands to configure the
+masked environment secrets:
+
+- `ZENA_GCP_PROJECT`
+- `ZENA_GCP_REGION` (optional, defaults to `us-central1`)
+- `ZENA_GCP_REPO` (optional, defaults to `cloud-run-images`)
+- `GCP_WORKLOAD_IDENTITY_PROVIDER`
+- `GCP_SERVICE_ACCOUNT`
+- `GCP_RUNTIME_SERVICE_ACCOUNT`
+
+#### Triggering a deploy
+
+Run the **Deploy Website** workflow from the GitHub Actions UI or with `gh`:
+
+```bash
+# Deploy and send live traffic to the new revision
+gh workflow run deploy-website.yml -f mode=deploy
+
+# Deploy a preview revision (no live traffic, tagged `next`)
+gh workflow run deploy-website.yml -f mode=preview
+
+# Promote the latest revision to 100% live traffic (skips the build)
+gh workflow run deploy-website.yml -f mode=promote
+```
+
+The `deploy` job waits for environment approval before authenticating to GCP.
+To keep the project number out of public logs, the workflow does not print the
+`run.app` URL; inspect it locally with `gcloud run services describe` or in the
+Cloud Console.
+
+### Deploying locally
+
+Every local deploy command is a Zebra task in [`zebra.json`](zebra.json), invoked
+with `./target/release/zena run ./packages/website:<script>`.
 
 Set the project once — everything reads it, and every script fails with a
-message before calling gcloud if it is missing:
+message before calling `gcloud` if it is missing:
 
 ```bash
 export ZENA_GCP_PROJECT=<project-id>   # required
@@ -81,17 +154,17 @@ export ZENA_GCP_REPO=cloud-run-images  # optional, this is the default
 | `deploy:preview` | Same build, but the revision goes up with no traffic and a `next---` URL to check first.                                                                                    |
 | `deploy:promote` | Sends traffic to the newest revision.                                                                                                                                       |
 
-### Preview & Promote Workflow (Deploy Without Moving Live Traffic)
+#### Preview & Promote Workflow (Deploy Without Moving Live Traffic)
 
 To deploy a new image to Cloud Run without directing live traffic to it:
 
 ```bash
-npm run deploy:preview -w @zena-lang/website
+./target/release/zena run ./packages/website:deploy:preview
 ```
 
 This:
 
-1. Builds `_site/` on the host via Wireit and packages/pushes the image via Cloud Build.
+1. Builds `_site/` on the host via Zebra and packages/pushes the image via Cloud Build.
 2. Deploys the revision to Cloud Run with `--no-traffic --tag next`.
 3. Outputs a preview URL dedicated to the new revision:
    ```
@@ -100,21 +173,19 @@ This:
    ```
 4. Live traffic to `https://zena-website-<hash>-<region>.a.run.app` continues serving the previous revision uninterrupted.
 
-#### Promoting the New Image
-
 Once you have verified the preview URL, route 100% of live traffic to the new revision:
 
 ```bash
-npm run deploy:promote -w @zena-lang/website
+./target/release/zena run ./packages/website:deploy:promote
 ```
 
 #### Equivalent Direct `gcloud` Commands
 
-If you prefer running raw `gcloud` CLI commands instead of npm scripts:
+If you prefer running raw `gcloud` CLI commands instead of Zebra tasks:
 
 ```bash
 # 1. Build and push image:
-npm run deploy:image -w @zena-lang/website
+./target/release/zena run ./packages/website:deploy:image
 
 # 2. Deploy preview revision (no live traffic):
 gcloud run deploy zena-website \
@@ -133,7 +204,7 @@ gcloud run services update-traffic zena-website \
   --quiet
 ```
 
-_(Note: Cloud Run requires at least one initial deploy to the service before `--no-traffic` can be used. If the service does not exist yet, the very first deploy must be `npm run deploy`.)_
+_(Note: Cloud Run requires at least one initial deploy to the service before `--no-traffic` can be used. If the service does not exist yet, the very first deploy must be `./target/release/zena run ./packages/website:deploy`.)_
 
 The service is deployed public (`--allow-unauthenticated`), which is what a docs
 site for testers needs — the alternative requires every reader to hold a Google
@@ -141,11 +212,11 @@ account and an IAM grant. Set `ZENA_GCP_ALLOW_UNAUTH` to anything other than
 `true` to keep it private.
 
 Nothing prompts. `gcloud` is passed `--quiet` and every prompt is answered by a
-flag, because these run under wireit, which pipes the child's stdio: a prompt
+flag, because these run under Zebra, which pipes the child's stdio: a prompt
 still prints, but keystrokes never reach gcloud, so the terminal echoes the
 answer and the command waits forever.
 
-If a deploy fails at the push step with
+If a local deploy fails at the push step with
 `Permission 'artifactregistry.repositories.uploadArtifacts' denied`, re-run
 `deploy:setup`. `gcloud builds submit` pushes as Cloud Build's service account
 rather than as you, so being able to push from your own machine says nothing
@@ -158,8 +229,8 @@ grants whichever of the two exist rather than guessing.
 
 ### How deployment works
 
-The site is built on the host first via Wireit (`npm run build -w @zena-lang/website`),
-which leverages your local Wireit and Cargo caches so incremental builds take
+The site is built on the host first via Zebra (`./target/release/zena build ./packages/website:build`),
+which leverages your local Zebra and Cargo caches so incremental builds take
 only seconds. The output (`_site/`) contains static HTML, CSS, client JavaScript
 bundles, `lsp.wasm`, and pre-compressed `.br` and `.gz` sidecar files.
 
@@ -173,9 +244,11 @@ The Docker container packages `_site/`, `server.wasm`, and `zena-run` into
 `docker build` so `server.cwasm` is ahead-of-time compiled inside the image and
 container startup needs no JIT compilation.
 
-[`cloudbuild.yaml`](cloudbuild.yaml) only packages and pushes the image; the Cloud Run
-deploy is a separate step under your own credentials. That way the Cloud Build
-service account needs no `run.admin` or `iam.serviceAccountUser`.
+In GitHub Actions, the runner builds and pushes the Docker image directly to
+Artifact Registry. For local deploys, [`cloudbuild.yaml`](cloudbuild.yaml)
+packages and pushes the image, while the Cloud Run deploy is a separate step
+under your own credentials so the Cloud Build service account needs no
+`run.admin` or `iam.serviceAccountUser`.
 
 `docker:build` also packages `_site/`, `server.wasm`, and `zena-run` locally for testing.
 
@@ -192,17 +265,17 @@ The build context for `Dockerfile` and `cloudbuild.yaml` is this package directo
 (`packages/website`), with `.dockerignore` and `.gcloudignore` excluding everything
 except `_site/`, `server.wasm`, and `zena-run`.
 
-Both `docker:build` and `deploy:image` declare Wireit dependencies on `build`,
+Both `docker:build` and `deploy:image` declare Zebra dependencies on `build`,
 `build:server`, and `stage:docker`, so running either one automatically ensures
 `_site/`, `server.wasm`, and `zena-run` are fresh before packaging.
 
 Servers in this package:
 
 - [`zena/server.zena`](zena/server.zena) is the `zena:http` static server
-  (`npm run serve -w @zena-lang/website`), compiled to `server.wasm` and run
+  (`./target/release/zena run ./packages/website:serve`), compiled to `server.wasm` and run
   under `zena-run` locally and in the container.
 - [`serve-static.js`](serve-static.js) is the standalone Node fallback server
-  (`npm run start -w @zena-lang/website`).
+  (`./target/release/zena run ./packages/website:start`).
 
 ## Layout
 
@@ -239,7 +312,7 @@ cover — which makes the sidebar the content plan as well as the navigation.
 To add a page:
 
 1. Add it to the sidebar with an `outline`.
-2. `npm run scaffold -w @zena-lang/website` — creates the stub and updates
+2. `./target/release/zena run ./packages/website:scaffold` — creates the stub and updates
    [`CONTENT.md`](CONTENT.md). Existing files are never modified.
 3. Write it, and drop the `status: Draft` front matter when it's real.
 
