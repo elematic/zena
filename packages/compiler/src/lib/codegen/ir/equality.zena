@@ -25,7 +25,7 @@ import {
 } from '../codegen-utils.zena';
 import {
   InlineLayout, boxedTupleUnionLayout, classHasActiveMemberInCodegen,
-  eraseTypeParameters, getClassTypeParameters, getNonNullableType, isTupleOrTupleUnion,
+  eraseTypeParameters, getClassTypeParameters, getNonNullableType, isErasedCaseField, isTupleOrTupleUnion,
   recordWasmFields, sortedOptionalNames, substituteTypeParamsInCodegen,
   unwrapExtensionForEq, unwrapExtensionType,
 } from '../type-mapping.zena';
@@ -512,11 +512,9 @@ export function lowerExtensionEquality(cx: LoweringContext, a: i32, b2: i32,
 
 /**
  * The type of the synthesized function's class's field `name`, as the
- * instantiation sees it, when it is a record or tuple; else null. The
- * derived `==` and `hashCode` treat such a field by value, like any `==`
- * on it, which its wasm type alone (a reference) cannot tell.
+ * instantiation sees it, or null when the class has no such field.
  */
-function caseValueFieldType(cx: LoweringContext, name: String): Type | null {
+function caseFieldType(cx: LoweringContext, name: String): Type | null {
   let owner = cx.func.classType;
   if (owner == null) {
     return null;
@@ -524,14 +522,21 @@ function caseValueFieldType(cx: LoweringContext, name: String): Type | null {
   let ct = owner as ClassType;
   if (let (true, member) = ct.members.get(name)) {
     if (member is FieldInfo && !member.isStatic) {
-      let t = substituteTypeParamsInCodegen(cx.wasm, getClassTypeParameters(ct),
+      return substituteTypeParamsInCodegen(cx.wasm, getClassTypeParameters(ct),
           ct.typeArguments, member.type);
-      if (valueEqOperand(t) != null) {
-        return t;
-      }
     }
   }
   return null;
+}
+
+/**
+ * `caseFieldType` when it is a record or tuple, or null. The derived
+ * `hashCode` hashes such a field by value, which its wasm type alone (a
+ * reference) cannot tell.
+ */
+function caseValueFieldType(cx: LoweringContext, name: String): Type | null {
+  let t = caseFieldType(cx, name);
+  return if (t != null && valueEqOperand(t) != null) t else null;
 }
 
 /** Field-wise equality for the synthesized case-class ==. */
@@ -672,8 +677,8 @@ function synthFieldHash(cx: LoweringContext, st: WasmStruct, f: WasmField,
  * generator): `other` must ref.test as this struct, then every
  * field compares equal — numerics by value, Strings by content and
  * classes through a DEVIRTUALIZED operator== (both null-safely),
- * other references by identity. Virtual dispatch bails to
- * streaming.
+ * an interface or `anyref` value through the erased comparison, other
+ * references by identity. Virtual dispatch bails to streaming.
  */
 export function lowerCaseClassEq(cx: LoweringContext): IrBody {
   let sig = cx.func.signature;
@@ -720,9 +725,13 @@ export function lowerCaseClassEq(cx: LoweringContext): IrBody {
     let fieldRef = cx.b.addRef(new IrRefField(st, f.name as String));
     let a = cx.b.emit(IrOp.struct_get, f.type, selfC, fieldRef);
     let b2 = cx.b.emit(IrOp.struct_get, f.type, otherC, fieldRef);
-    let valueType = caseValueFieldType(cx, f.name as String);
-    let fe = if (valueType != null)
-        lowerValueEq(cx, valueType as Type, a, valueType as Type, b2)
+    // A record or tuple compares by value, and a field whose type does not
+    // name the class of its value through the erased comparison. The wasm
+    // type says enough about the others.
+    let fieldType = caseFieldType(cx, f.name as String);
+    let fe = if (fieldType != null &&
+        (valueEqOperand(fieldType) != null || isErasedCaseField(cx.wasm, fieldType)))
+        valueFieldEq(cx, fieldType, a, fieldType, b2)
         else synthFieldEq(cx, f, a, b2);
     acc = if (acc == -1) fe else cx.b.binary(IrOp.i32_and, i32vt, acc, fe);
   }

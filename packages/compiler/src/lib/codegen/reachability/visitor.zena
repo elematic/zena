@@ -49,7 +49,7 @@ import {
   getClassKey, getClassMethodKey, classMethodSlotName, getInterfaceKey, getClassInterfaceKey, getMixinKeyFromSymbol, getSpecializedFunctionKey, getSpecializedFunctionKeyName, getSpecializedName, overloadSlotName, getFunctionValueWrapperKey, functionIdWrapperKey, sendableClosureFunction, sendableFunctionFunction, sendableConverterKey, getStaticMethodWrapperKeyName, getOverloadedFunctionKey, getSignatureKey, collectMixinMembers, mixinScopeOfNode, MixinKey, isConcrete, ExportKey, ExportGlobalKey, getTypeUniqueKey, templateConvertHelperName, containsErasedType, pendingSomeTuple, pendingNoneTuple, parseBigIntLiteralLimbs, bigIntLiteralCacheKey, unwrapAliases, holdsAnyInterfaceValue,
 } from '../codegen-utils.zena';
 import {
-  allClassMembers, typeToValType, typeToStorageValType, mapReturnTypeToWasmResults, mapParamTypeToWasmParams, substituteTypeParamsInCodegen, getClosureStruct, getClassTypeParameters, getInterfaceTypeParameters, substituteTypeParamsInClassContext, eraseTypeParameters, findImplementedWellKnownInterface, findImplementedInterfaceType, findExtendedWellKnownInterface, recordWasmFields, recordsShareLayout, sortedOptionalNames, asyncIteratorPendingFuture, getNonNullableType, boxedRecordWithFields, InlineLayout, inlineLayoutOf, boxedTupleUnionLayout, isTupleOrTupleUnion, unwrapExtensionForEq, unwrapExtensionType, classCanBeHeldIn,
+  allClassMembers, typeToValType, typeToStorageValType, mapReturnTypeToWasmResults, mapParamTypeToWasmParams, substituteTypeParamsInCodegen, getClosureStruct, getClassTypeParameters, getInterfaceTypeParameters, substituteTypeParamsInClassContext, eraseTypeParameters, findImplementedWellKnownInterface, findImplementedInterfaceType, findExtendedWellKnownInterface, recordWasmFields, recordsShareLayout, sortedOptionalNames, asyncIteratorPendingFuture, getNonNullableType, boxedRecordWithFields, InlineLayout, inlineLayoutOf, boxedTupleUnionLayout, isTupleOrTupleUnion, unwrapExtensionForEq, unwrapExtensionType, isErasedOperand, classCanBeHeldIn,
 } from '../type-mapping.zena';
 
 import { dirName, normalizePath } from '../../module-resolver.zena';
@@ -727,20 +727,6 @@ function declaredPattern(stmt: Node): IdentifierPattern | null {
   return null;
 }
 
-function isInterfaceOperand(t: Type): boolean {
-  if (t is InterfaceType) {
-    return true;
-  }
-  if (t is UnionType) {
-    for (let m in t.types) {
-      if (m is InterfaceType) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
 export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
   pass: ReachabilityContext;
   #discoveringOnDemand = new Set<SymbolId>();
@@ -1134,9 +1120,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     if (t !== rawT) {
       this.pass.typeLowerer.discoverType(t, model);
     }
-    let vt = typeToValType(this.pass.wasm, t);
-    if (vt is ValTypeAnyRef || vt is ValTypeEqRef || vt is ValTypeStructRef ||
-        isInterfaceOperand(t)) {
+    if (isErasedOperand(this.pass.wasm, t)) {
       this.pass.useEqualityDispatch();
     }
     this.#rootEqOperator(t, model);
