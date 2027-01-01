@@ -45,6 +45,7 @@ import {
 } from '../wasm-module.zena';
 import {
   InlineLayout, getClosureKey, getClosureStruct, inlineLayoutOf, layoutMemberOrder,
+  mapParamTypeToWasmParams,
   nestedInlineRecord, nestedInlineTuple, nestedInlineUnion, pathIndex,
   recordFieldsTuple, recordWasmFields, sortedOptionalNames,
   substituteTypeParamsInClassContext, typeToValTypeWithSub,
@@ -81,6 +82,8 @@ import {
   lowerValueEqFunction, lowerValueHashFunction,
 } from './equality.zena';
 import { lowerMessageDecodeFunction, lowerMessageEncodeFunction } from './message-codec.zena';
+import { adaptElement, elementNeedsAdapt } from './open-adapt.zena';
+import { adaptInlineLanes, inlineConversionNeedsAdapt } from './open-inline.zena';
 import { lowerExistentialForward } from './existential.zena';
 import { emitReleaseOwned, lowerSyntheticRelease } from './control-flow.zena';
 
@@ -179,6 +182,9 @@ function lowerFunctionAdaptation(wasm: WasmModule, func: WasmFunction) {
   }
   let lowerer = new FunctionLowerer(wasm, func);
   let b = lowerer.b;
+  let cx = lowerer.loweringContext();
+  let targetFt = func.functionAdaptationTarget;
+  let conversions = argumentConversions(wasm, func, actualFt, targetFt, actualSig.params.length);
   let entry = b.newBlock();
   let params = new Array<i32>();
   for (let vt in func.signature.params) {
@@ -199,8 +205,11 @@ function lowerFunctionAdaptation(wasm: WasmModule, func: WasmFunction) {
     var v = params[i];
     let want = actualSig.params[i];
     let pack = adaptationPackAt(wasm, func, i);
+    let conversion = conversions[i];
     if (pack != null) {
       v = applyAdaptationPack(wasm, b, v, pack);
+    } else if (conversion != null) {
+      v = adaptElement(b, cx, wasm, func, v, conversion.from, conversion.to);
     } else if (!isValSubtype(b.body.resultType(v) as ValType, want)) {
       if (!(want is ValTypeRef || want is ValTypeRefNull)) {
         throw new ZirUnsupported('adaptation param shape');
@@ -230,8 +239,22 @@ function lowerFunctionAdaptation(wasm: WasmModule, func: WasmFunction) {
   }
   let resultPack = adaptationPackAt(wasm, func, -1);
   if (resultPack == null) {
-    let targetFt = func.functionAdaptationTarget;
     if (targetFt != null) {
+      // A result that is copied to be held as the target's result: a
+      // record of another layout, a tuple with an element packed into an
+      // interface, a function value wrapped in turn.
+      if (inlineConversionNeedsAdapt(wasm, func, actualFt.returnType, targetFt.returnType)) {
+        let projs = b.callRefMulti(funcVal, args, actualSig.returns);
+        b.retMulti(adaptInlineLanes(
+            wasm, func, b, cx, actualFt.returnType, targetFt.returnType, projs) as GrowableArray<i32>);
+        return b.finish();
+      }
+      if (actualSig.returns.length == 1 &&
+          elementNeedsAdapt(wasm, func, actualFt.returnType, targetFt.returnType)) {
+        let raw = b.callRef(funcVal, args, actualSig.returns[0]);
+        b.ret(adaptElement(b, cx, wasm, func, raw, actualFt.returnType, targetFt.returnType));
+        return b.finish();
+      }
       let srcRet = unwrapAliases(actualFt.returnType);
       let tgtRet = unwrapAliases(targetFt.returnType);
       let srcLayout = inlineLayoutOf(wasm, srcRet);
@@ -285,6 +308,46 @@ function lowerFunctionAdaptation(wasm: WasmModule, func: WasmFunction) {
   let raw = b.callRef(funcVal, args, actualSig.returns[0]);
   b.ret(applyAdaptationPack(wasm, b, raw, resultPack));
   return b.finish();
+}
+
+/** An argument a function-adaptation wrapper converts on its way to the source. */
+final class ArgumentConversion {
+  /** The target's parameter type, which the argument arrives as. */
+  from: Type;
+  /** The source's parameter type, which it leaves as. */
+  to: Type;
+  new(this.from, this.to);
+}
+
+/**
+ * For each of the source's `count` wasm parameters (0 is the context),
+ * the conversion its argument needs (`elementNeedsAdapt`), or null. An
+ * argument that lowers to several wasm parameters gets none.
+ */
+function argumentConversions(
+  wasm: WasmModule,
+  func: WasmFunction,
+  source: FunctionType,
+  target: FunctionType | null,
+  count: i32,
+): GrowableArray<ArgumentConversion | null> {
+  let out = new Array<ArgumentConversion | null>(count);
+  for (var i = 0; i < count; i += 1) {
+    out.push(null);
+  }
+  if (target == null) {
+    return out;
+  }
+  let lowered = growable<ValType>([new ValTypeStructRef()]); // ctx
+  for (var p = 0; p < source.parameters.length && p < target.parameters.length; p += 1) {
+    let index = lowered.length;
+    mapParamTypeToWasmParams(wasm, source.parameters[p], lowered);
+    if (lowered.length == index + 1 && index < count &&
+        elementNeedsAdapt(wasm, func, target.parameters[p], source.parameters[p])) {
+      out[index] = new ArgumentConversion(target.parameters[p], source.parameters[p]);
+    }
+  }
+  return out;
 }
 
 /** The pack `func` makes at parameter `index` (-1: the result), if any. */
@@ -2961,6 +3024,11 @@ final class FunctionLowerer {
     return result;
   }
 
+
+  /** The lowering context of the function being lowered. */
+  loweringContext(): LoweringContext {
+    return this.#cx();
+  }
 
   #cx(): LoweringContext {
     let cached = this.#cxCache;

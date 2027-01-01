@@ -5972,6 +5972,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
       if (actualClosureStruct === resolvedTargetStruct && btRet == null) {
         continue;
       }
+      this.#demandWrapperConversions(src, tgt, model);
 
       let adaptKey = getFunctionAdaptationKey(src, tgt);
       let existingWrapper: WasmFunction | null = if (this.wasm.functionAdaptations.has(adaptKey)) {
@@ -6016,6 +6017,26 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
   }
 
   /**
+   * Demands what a function-adaptation wrapper from `src` to `tgt`
+   * converts beyond the interface packs (`#functionAdaptationPacks`): a
+   * record copied to another layout, a tuple copied with its elements
+   * converted, a function value wrapped in a wrapper of its own. An
+   * argument arrives as the target's parameter type and leaves as the
+   * source's; the result goes the other way.
+   */
+  #demandWrapperConversions(src: FunctionType, tgt: FunctionType, model: SemanticModel): void {
+    let shared = if (src.parameters.length < tgt.parameters.length) {
+      src.parameters.length
+    } else {
+      tgt.parameters.length
+    };
+    for (var i = 0; i < shared; i += 1) {
+      this.visitor.demandConversion(tgt.parameters[i], src.parameters[i], model);
+    }
+    this.visitor.demandConversion(src.returnType, tgt.returnType, model);
+  }
+
+  /**
    * Registers the function-adaptation wrapper that holds a function value
    * of `src` as one of `tgt` where no expression is converted: an element
    * of a tuple used as a tuple of another type. Lowering finds it by the
@@ -6033,6 +6054,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
     if (sourceStruct === targetStruct) {
       return;
     }
+    this.#demandWrapperConversions(src, tgt, model);
     let adaptKey = getFunctionAdaptationKey(src, tgt);
     if (let (true, existing) = this.wasm.functionAdaptations.get(adaptKey)) {
       this.markFunctionReached(existing);

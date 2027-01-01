@@ -1619,6 +1619,49 @@ function adaptLanes(
 }
 
 /**
+ * Whether an inline value of `fromType` held as `toType` has an element
+ * that needs a conversion a cast cannot make (`adaptInlineLanes`).
+ */
+export function inlineConversionNeedsAdapt(
+  wasm: WasmModule,
+  func: WasmFunction,
+  fromType: Type,
+  toType: Type,
+): boolean {
+  let fromLayout = inlineLayoutOf(wasm, unwrapAliases(fromType));
+  let toLayout = inlineLayoutOf(wasm, unwrapAliases(toType));
+  return fromLayout != null && toLayout != null &&
+    laneAdaptations(wasm, func, fromLayout, toLayout) != null;
+}
+
+/**
+ * The lanes of an inline value of `fromType` converted to lanes of
+ * `toType`, when an element needs a conversion a cast cannot make (a
+ * class packed into an interface, say), or null when none does.
+ */
+export function adaptInlineLanes(
+  wasm: WasmModule,
+  func: WasmFunction,
+  b: IrBuilder,
+  cx: LoweringContext,
+  fromType: Type,
+  toType: Type,
+  lanes: GrowableArray<i32>,
+): GrowableArray<i32> | null {
+  let fromLayout = inlineLayoutOf(wasm, unwrapAliases(fromType));
+  let toLayout = inlineLayoutOf(wasm, unwrapAliases(toType));
+  if (fromLayout == null || toLayout == null) {
+    return null;
+  }
+  let plan = laneAdaptations(wasm, func, fromLayout, toLayout);
+  if (plan == null) {
+    return null;
+  }
+  return convertInlineLayoutLanes(
+    wasm, func, b, cx, fromLayout, toLayout, adaptLanes(wasm, func, b, cx, plan, lanes));
+}
+
+/**
  * The inline form of a boxed tuple, or of a union of them: the same
  * elements, held in lanes. Null for any other type.
  */
