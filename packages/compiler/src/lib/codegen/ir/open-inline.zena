@@ -1252,9 +1252,10 @@ export function specializeInlineConvert(
   if (fromRec != null && toRec != null) {
     let toVts = inlineSlotValTypes(wasm, func, toSub);
     if (srcLanes.length == toVts.length) {
+      let lanes = adaptRecordLanes(wasm, func, b, cx, fromRec, toRec, srcLanes) ?? srcLanes;
       let out = new Array<i32>(toVts.length);
       for (var i = 0; i < toVts.length; i += 1) {
-        out.push(coerceLane(b, cx, srcLanes[i], toVts[i]));
+        out.push(coerceLane(b, cx, lanes[i], toVts[i]));
       }
       return out;
     }
@@ -1619,6 +1620,58 @@ function adaptLanes(
 }
 
 /**
+ * The lanes of an inline record of `fromRec` with each field that `toRec`
+ * holds as another type converted (a class packed into an interface,
+ * say), or null when no field needs it. A record with a nested inline
+ * field is laid out by leaves, which this does not follow: a field there
+ * that needs converting fails the compile.
+ */
+function adaptRecordLanes(
+  wasm: WasmModule,
+  func: WasmFunction,
+  b: IrBuilder,
+  cx: LoweringContext,
+  fromRec: RecordType,
+  toRec: RecordType,
+  lanes: GrowableArray<i32>,
+): GrowableArray<i32> | null {
+  var any = false;
+  for (let {key as name, value as source} in fromRec.properties) {
+    if (toRec.properties.has(name) &&
+        elementNeedsAdapt(wasm, func, source, toRec.properties[name])) {
+      any = true;
+    }
+  }
+  if (!any) {
+    return null;
+  }
+  if (inlineRecordFieldsLayout(wasm, fromRec) != null) {
+    throw new ZirUnsupported(
+      'open-specialize: a nested inline record field that converts to another type');
+  }
+  let fields = recordWasmFields(wasm, fromRec, func);
+  if (fields.length != lanes.length) {
+    throw new ZirUnsupported('open-specialize: inline record lanes');
+  }
+  let out = new Array<i32>(lanes.length);
+  for (var i = 0; i < fields.length; i += 1) {
+    let name = fields[i].name ?? '';
+    if (fromRec.properties.has(name) && toRec.properties.has(name)) {
+      let source = fromRec.properties[name];
+      let target = toRec.properties[name];
+      out.push(if (elementNeedsAdapt(wasm, func, source, target)) {
+        adaptInlineLane(b, cx, wasm, func, lanes[i], source, target)
+      } else {
+        lanes[i]
+      });
+    } else {
+      out.push(lanes[i]);
+    }
+  }
+  return out;
+}
+
+/**
  * Whether an inline value of `fromType` held as `toType` has an element
  * that needs a conversion a cast cannot make (`adaptInlineLanes`).
  */
@@ -1702,6 +1755,15 @@ export function specializeInlineBox(
   let fromSub = unwrapAliases(substituteTypeParamsInFunctionContext(wasm, func, ref.fromType));
   let toSub = unwrapAliases(substituteTypeParamsInFunctionContext(wasm, func, ref.toType));
   let wantVt = vt ?? typeToValTypeWithSub(wasm, toSub, func);
+  // A field that the boxed record holds as an interface is packed while
+  // the record is in lanes, which are then boxed as the target's.
+  let fromRec = inlineRecordParamOf(fromSub);
+  if (fromRec != null && toSub is RecordType) {
+    let adapted = adaptRecordLanes(wasm, func, b, cx, fromRec, toSub, srcLanes);
+    if (adapted != null) {
+      return boxInlineLanes(wasm, func, b, cx, new InlineRecordType(toSub), toSub, adapted, wantVt);
+    }
+  }
   // An element that the boxed form holds as an interface is packed while
   // the value is still in lanes: convert to the inline form of `toSub`,
   // then box that.
@@ -1945,7 +2007,14 @@ function unboxSingleValueToInline(
       let out = new Array<i32>(fields.length);
       for (let f in fields) {
         let fname = f.name ?? '';
-        let v = cx.recordDispatchRead(dispatch, fname, recv);
+        var v = cx.recordDispatchRead(dispatch, fname, recv);
+        if (fromSub.properties.has(fname) && toRec.properties.has(fname)) {
+          let source = fromSub.properties[fname];
+          let target = toRec.properties[fname];
+          if (elementNeedsAdapt(wasm, func, source, target)) {
+            v = adaptInlineLane(b, cx, wasm, func, v, source, target);
+          }
+        }
         out.push(coerceLane(b, cx, v, f.type));
       }
       return out;
